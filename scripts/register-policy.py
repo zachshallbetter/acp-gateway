@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """register-policy.py -- put one repository under an ACP policy.
 
-    scripts/register-policy.py --owner O --name N [--board O:N ...] [--apply]
-    scripts/register-policy.py --from candidate.json [--apply]
+    scripts/register-policy.py --local policies.json --owner O --name N [--board O:N ...] [--apply]
+    scripts/register-policy.py --local policies.json --from candidate.json [--apply]
 
 Until a policy names a repository, ACP has nothing to enforce there: inside
 ACP_POLICY_SCOPE every protected action is refused with POLICY_NOT_FOUND, and
@@ -11,23 +11,23 @@ declares itself fail-closed is therefore not actually governed until this runs.
 
 What it does:
 
-  1. Reads the deployment's current ACP_POLICY (Railway, or --local FILE).
+  1. Reads the current policy document from a required local file.
   2. Builds the policy for this repository -- or takes the candidate a
      formal-project-bootstrap project emits with `scripts/acp.py policy` --
      and replaces any existing policy for the same repository at version+1.
-  3. Signs it when the deployment holds ACP_POLICY_SIGNING_KEY, because a
-     deployment that has a key refuses unsigned policy (fail-closed, INVALID).
+  3. Signs it with ACP_POLICY_SIGNING_KEY when provided.
   4. Validates the whole document with the gateway's own loader, so what is
      written is exactly what `main()` will accept at startup.
-  5. Prints the summary. Nothing is written without --apply.
+  5. Prints the summary. --apply changes only the local file; it never updates
+     or deploys a remote ACP service.
 
-Setting ACP_POLICY on Railway redeploys the service; that is how the new
-policy is loaded. No secret is ever printed: the signing key is read into
+Publish policy changes only through the reviewed release path for the active
+Vercel/Titan runtime. No secret is ever printed: the signing key is read into
 memory and used there.
 """
 from __future__ import annotations
 
-import argparse, copy, hashlib, hmac, json, os, subprocess, sys
+import argparse, copy, hashlib, hmac, json, os, sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -35,16 +35,6 @@ HERE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HERE))
 os.environ.setdefault("ACP_GATEWAY_TOKEN", "register-policy-offline")
 import gateway  # noqa: E402
-
-
-def railway_vars(service, environment):
-    out = subprocess.run(["railway", "variable", "list", "--service", service, "--environment", environment,
-                          "--json"], capture_output=True, text=True)
-    if out.returncode != 0:
-        raise SystemExit("error: could not read Railway variables "
-                         f"({service}/{environment}): {out.stderr.strip()[:200]}\n"
-                         "remedy: `railway link` to the agent-control-plane project first")
-    return json.loads(out.stdout)
 
 
 def load_document(text):
@@ -148,24 +138,15 @@ def main():
     parser.add_argument("--board", action="append", default=[], help="OWNER:NUMBER; gates the board read")
     parser.add_argument("--actions", help="comma-separated protected actions (default: ACP's defaults)")
     parser.add_argument("--from", dest="source", help="a candidate policy JSON, or - for stdin (e.g. from `acp.py policy`)")
-    parser.add_argument("--local", help="read and write this JSON file instead of Railway")
-    parser.add_argument("--service", default=os.getenv("ACP_RAILWAY_SERVICE", "acp-gateway"))
-    parser.add_argument("--environment", default=os.getenv("ACP_RAILWAY_ENV", "production"))
+    parser.add_argument("--local", required=True, help="versioned local policy JSON file")
     parser.add_argument("--sign-all", action="store_true",
                         help="re-sign every policy, e.g. when ACP_POLICY_SIGNING_KEY is first introduced")
     parser.add_argument("--apply", action="store_true", help="write it; without this nothing changes")
     args = parser.parse_args()
 
-    if args.local:
-        path = Path(args.local)
-        current = path.read_text(encoding="utf-8") if path.exists() else ""
-        key, key_id = os.getenv("ACP_POLICY_SIGNING_KEY", ""), os.getenv("ACP_POLICY_SIGNING_KEY_ID", "")
-    else:
-        variables = railway_vars(args.service, args.environment)
-        current = variables.get("ACP_POLICY", "")
-        key, key_id = variables.get("ACP_POLICY_SIGNING_KEY", ""), variables.get("ACP_POLICY_SIGNING_KEY_ID", "")
-        if variables.get("ACP_POLICY_FILE"):
-            raise SystemExit("error: this deployment loads ACP_POLICY_FILE, which this tool does not edit")
+    path = Path(args.local)
+    current = path.read_text(encoding="utf-8") if path.exists() else ""
+    key, key_id = os.getenv("ACP_POLICY_SIGNING_KEY", ""), os.getenv("ACP_POLICY_SIGNING_KEY_ID", "")
 
     try:
         existing = load_document(current)
@@ -183,24 +164,17 @@ def main():
         raise SystemExit(f"error: the result would not load: {exc}")
 
     target = merged[-1]
-    print(json.dumps({"target": f"{args.local or args.service + '/' + args.environment}",
+    print(json.dumps({"target": str(path),
                       "policy_id": target["policy_id"], "version": target["version"],
                       "replaces_version": (replaced or {}).get("version"),
                       "signed": "signature" in target,
                       "registry": summary}, indent=2))
     document = json.dumps(merged, sort_keys=True, separators=(",", ":"))
     if not args.apply:
-        print("dry run: nothing written. Re-run with --apply to register it.", file=sys.stderr)
+        print("dry run: nothing written. Re-run with --apply to update this local policy file.", file=sys.stderr)
         return 0
-    if args.local:
-        Path(args.local).write_text(document + "\n", encoding="utf-8")
-    else:
-        out = subprocess.run(["railway", "variable", "set", "ACP_POLICY", "--service", args.service,
-                              "--environment", args.environment, "--stdin"],
-                             input=document, capture_output=True, text=True)
-        if out.returncode != 0:
-            raise SystemExit(f"error: railway refused the update: {out.stderr.strip()[:300]}")
-    print(f"registered {target['policy_id']} v{target['version']}", file=sys.stderr)
+    path.write_text(document + "\n", encoding="utf-8")
+    print(f"updated local policy file: {target['policy_id']} v{target['version']}", file=sys.stderr)
     return 0
 
 

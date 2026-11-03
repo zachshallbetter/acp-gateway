@@ -66,6 +66,14 @@ def request(action, **overrides):
     return body
 
 
+def github_mutation_request(action, **context):
+    body = request(action)
+    body["schema_version"] = gateway.GITHUB_MUTATION_SCHEMA
+    body["context"] = {"operation_id": "op_0123456789abcdef0123456789",
+                       "payload_sha256": "a" * 64, **context}
+    return body
+
+
 def verifier(available=True, installed=True, notice=NOTICE, ref_sha=None, fast_forward=None, reason=None, **extra):
     """A stand-in for GitHub. Absent one, ACP has no independent evidence."""
     def verify(claimed, context=None, policy_body=None):
@@ -75,6 +83,21 @@ def verifier(available=True, installed=True, notice=NOTICE, ref_sha=None, fast_f
                 "ref": {"name": (context or {}).get("ref"), "sha": ref_sha} if ref_sha else None,
                 "fast_forward": fast_forward, **extra}
     return verify
+
+
+def assert_explanation(result):
+    explanation = result["explanation"]
+    assert explanation["authorization"] == {
+        "decision": result["decision"], "reason": result["reason"],
+        "state": result["authorization_state"], "policy_effect": result["policy_effect"]}
+    assert explanation["project_readiness"]["status"] == "NOT_EVALUATED"
+    assert explanation["github_review_and_deployment"]["status"] == "NOT_EVALUATED"
+    assert explanation["evidence_checked"]
+    assert explanation["responsible_role"]
+    assert explanation["next_step"]
+    assert isinstance(explanation["unmet_conditions"], list)
+    if result["decision"] in ("ALLOW", "RECOVERY_AUTHORIZED"):
+        assert explanation["unmet_conditions"] == []
 
 
 # ---- 1. the existing read side is untouched -------------------------------
@@ -138,6 +161,17 @@ def test_authorize_requires_the_acp_bearer_token():
         assert status == 401 and body["error"] == "UNAUTHORIZED", body
         status, body = served.post(request("repository.read"), token="wrong-token-entirely")
         assert status == 401, body
+
+
+def test_github_mutation_requires_idempotency_header_for_both_action_envelopes():
+    fresh()
+    with env(), Served() as served:
+        for body in (github_mutation_request("github.issue.create"),
+                     {**github_mutation_request("github.issue.create"),
+                      "action": None,
+                      "operation": {"normalized_operation": "github.issue.create"}}):
+            status, response = served.post(body)
+            assert status == 400 and response["error"] == "IDEMPOTENCY_KEY_REQUIRED", response
         status, body = served.post(request("repository.read"))
         assert status == 200 and body["decision"] == "ALLOW", body
 
@@ -193,6 +227,7 @@ def test_local_work_needs_no_github_verification():
             assert out["decision"] == "ALLOW" and out["reason"] == "NOT_PROTECTED_ACTION", out
             assert out["action_class"] == "local"
             assert out["repository_trust"] == "SELF_REPORTED", out
+            assert_explanation(out)
 
 
 def test_self_reported_cannot_authorize_a_protected_ref_update():
@@ -205,6 +240,7 @@ def test_self_reported_cannot_authorize_a_protected_ref_update():
     assert out["reason"] == "PROTECTED_ACTION_REQUIRES_VERIFICATION"
     assert out["repository_trust"] == "SELF_REPORTED"
     assert out["policy_effect"] == "FAIL_CLOSED_FOR_PROTECTED_ACTIONS"
+    assert_explanation(out)
 
 
 def test_verified_may_authorize_a_permitted_protected_action():
@@ -219,6 +255,7 @@ def test_verified_may_authorize_a_permitted_protected_action():
     # an ALLOW authorizes exactly one thing
     assert out["authorized_action"] == {"action": "git.protected_ref.update", "ref": "refs/heads/main",
                                         "old_sha": "abc123", "new_sha": "def456"}
+    assert_explanation(out)
 
 
 def test_a_moved_ref_is_reverified_not_allowed():
@@ -229,6 +266,7 @@ def test_a_moved_ref_is_reverified_not_allowed():
                                                  "new_sha": "def456"}),
                                 verifier=verifier(ref_sha="999999", fast_forward=True))
     assert out["decision"] == "REVERIFY_REQUIRED" and out["reason"] == "STALE_REF_STATE", out
+    assert_explanation(out)
 
 
 # ---- 8-9. losing GitHub downgrades trust; it does not remove policy --------
@@ -278,6 +316,31 @@ def test_github_auth_requirement_is_returned_structurally():
                                                         "user_code": "ABCD-1234", "expires_in": 900}))
     assert out["decision"] == "AUTH_REQUIRED" and out["auth"]["provider"] == "github", out
     assert out["policy_effect"] == "AUTHENTICATION_REQUIRED_BEFORE_RETRY"
+    assert_explanation(out)
+
+
+def test_explanation_keeps_out_of_scope_allow_distinct_from_governed_authorization():
+    fresh()
+    with env(ACP_POLICY_SCOPE="different-owner"):
+        out = gateway.authorize(request("production.deploy", repository_claim={
+            "owner": "outside-owner", "name": "unrelated", "remote_url":
+                "https://github.com/outside-owner/unrelated.git"}), verifier=None)
+    assert out["decision"] == "ALLOW" and out["policy_effect"] == "NOT_GOVERNED"
+    assert out["explanation"]["responsible_role"] == "none"
+    assert out["explanation"]["project_readiness"]["status"] == "NOT_EVALUATED"
+    assert_explanation(out)
+
+
+def test_policy_not_found_explains_who_can_propose_and_activate_it():
+    fresh()
+    with env(ACP_POLICY_SCOPE=OWNER):
+        out = gateway.authorize(request("production.deploy", repository_claim={
+            "owner": OWNER, "name": "missing-policy", "remote_url":
+                f"https://github.com/{OWNER}/missing-policy.git"}), verifier=None)
+    assert out["decision"] == "DENY" and out["reason"] == "POLICY_NOT_FOUND"
+    assert out["explanation"]["responsible_role"] == "project_policy_maintainer"
+    assert "proposal PR" in out["explanation"]["next_step"]
+    assert_explanation(out)
 
 
 # ---- 10-11. the claim is evidence, and it has to line up -------------------
@@ -401,6 +464,109 @@ def test_a_recovery_authorization_cannot_reach_another_ref_or_sha():
     assert out["decision"] == "DENY" and "expired" in out["detail"], out
 
 
+def test_database_migration_capability_binds_source_target_and_work_item():
+    fresh()
+    migration_actions = sorted(set(gateway.DEFAULT_PROTECTED_ACTIONS) | {"database.migrate"})
+    migration_policy = signed(policy(protected_actions=migration_actions))
+    target_sha = "a" * 40
+    context = {"source_database": "zach-core/production", "target_database": "zach-core-data/production",
+               "work_item": "#6", "environment": "production",
+               "ref": "refs/heads/main", "new_sha": target_sha}
+    body = request("database.migrate", context=context,
+                   repository_claim=claim(head_sha=target_sha))
+    with env(ACP_POLICY=json.dumps(migration_policy), ACP_CAPABILITY_SIGNING_KEY="test-capability-signing-key"):
+        out = gateway.authorize(body, verifier=verifier(ref_sha=target_sha))
+        assert out["decision"] == "ALLOW", out
+        assert out["authorized_action"] == {"action": "database.migrate", **context}, out
+        checked = gateway.verify_capability(out["capability_token"])
+        assert checked["valid"] is True, checked
+        assert checked["capability"]["operation"] == "database.migrate"
+        assert checked["capability"]["scope"] == context
+        assert gateway.AUDIT[-1]["action_context"] == context
+        assert out["explanation"]["evidence_checked"][-1] == {
+            "check": "migration_revision", "status": "CHECKOUT_AND_GITHUB_REF_MATCH"}
+
+
+def test_database_migrate_is_added_only_to_the_site_policy_proposal():
+    import runpy
+
+    module = runpy.run_path(str(root / "scripts" / "prepare-policy-approval.py"),
+                            run_name="policy_proposal_test")
+    proposals = [module["proposal"](target, sorted(set(gateway.DEFAULT_PROTECTED_ACTIONS)
+                                                   | set(target.get("additional_actions", []))))["policy"]
+                 for target in module["TARGETS"]]
+    migration_policies = [policy for policy in proposals
+                          if "database.migrate" in policy["protected_actions"]]
+    assert len(migration_policies) == 1, migration_policies
+    assert migration_policies[0]["repository"]["name"] == "zachshallbetter.com"
+    assert set(migration_policies[0]["protected_actions"]) == \
+        set(gateway.DEFAULT_PROTECTED_ACTIONS) | {"database.migrate"}
+    assert set(next(policy for policy in proposals if policy["repository"]["name"] == "acp-gateway")[
+        "protected_actions"]) == set(gateway.DEFAULT_PROTECTED_ACTIONS)
+    module["_REGISTRATION"]["validate"](proposals, "", "")
+
+
+def test_database_migration_rejects_missing_or_secret_context():
+    target_sha = "a" * 40
+    base = {"source_database": "zach-core/production", "target_database": "zach-core-data/production",
+            "work_item": "#6", "environment": "production", "ref": "refs/heads/main",
+            "new_sha": target_sha}
+    invalid_contexts = [
+        {key: value for key, value in base.items() if key != "new_sha"},
+        {**base, "source_database": "postgresql://user:secret@source/db"},
+        {**base, "source_database": "source", "target_database": "source"},
+        {**base, "target_database": "https://example.test/target"},
+        {**base, "environment": "production-eu"},
+        {**base, "work_item": "ready"},
+        {**base, "ref": "main"},
+        {**base, "ref": "refs/heads/../main"},
+        {**base, "ref": "refs/heads/release.lock"},
+        {**base, "new_sha": "abc123"},
+    ]
+    for context in invalid_contexts:
+        try:
+            gateway.authorize(request("database.migrate", context=context,
+                                      repository_claim=claim(head_sha=target_sha)), verifier=verifier(ref_sha=target_sha))
+        except gateway.TargetError as error:
+            assert error.code == "INVALID_REQUEST", error
+        else:
+            raise AssertionError(f"database.migrate accepted invalid context: {list(context)}")
+
+
+def test_database_migration_requires_exact_checkout_and_provider_ref():
+    fresh()
+    migration_actions = sorted(set(gateway.DEFAULT_PROTECTED_ACTIONS) | {"database.migrate"})
+    migration_policy = signed(policy(protected_actions=migration_actions))
+    target_sha = "a" * 40
+    context = {"source_database": "zach-core/production", "target_database": "zach-core-data/production",
+               "work_item": "#6", "environment": "production", "ref": "refs/heads/main",
+               "new_sha": target_sha}
+    with env(ACP_POLICY=json.dumps(migration_policy), ACP_CAPABILITY_SIGNING_KEY="test-capability-signing-key"):
+        for checked_out_sha, observed_ref in (
+                ("b" * 40, {"name": "refs/heads/main", "sha": target_sha}),
+                (target_sha, {"name": "refs/heads/release", "sha": target_sha}),
+                (target_sha, {"name": "refs/heads/main", "sha": "c" * 40}),
+                (target_sha, None)):
+            fresh()
+            body = request("database.migrate", context=context,
+                           repository_claim=claim(head_sha=checked_out_sha))
+            out = gateway.authorize(body, verifier(ref=observed_ref))
+            assert out["decision"] == "REVERIFY_REQUIRED", out
+            assert out["reason"] in ("STALE_CHECKOUT", "STALE_REF_STATE", "MIGRATION_REF_UNVERIFIED"), out
+            assert not out.get("capability_token"), out
+
+
+def test_database_migration_cannot_use_generic_owner_override():
+    fresh()
+    target_sha = "a" * 40
+    context = {"source_database": "zach-core/production", "target_database": "zach-core-data/production",
+               "work_item": "#6", "environment": "production", "ref": "refs/heads/main",
+               "new_sha": target_sha, "owner_override_id": "owner-grant"}
+    out = gateway.authorize(request("database.migrate", context=context,
+                                    repository_claim=claim(head_sha=target_sha)), verifier=verifier(ref_sha=target_sha))
+    assert out["decision"] == "DENY" and out["reason"] == "OWNER_OVERRIDE_ACTION_FORBIDDEN", out
+
+
 def test_an_agent_cannot_supply_its_own_authorization():
     fresh()
     with env():
@@ -442,6 +608,10 @@ def test_policy_modification_requires_administrative_authorization():
         assert credential["reason"] == "CREDENTIAL_MODIFICATION_FORBIDDEN", credential
         allowed = gateway.authorize(request("policy.modify"), verifier=verifier(), admin=True)
         assert allowed["decision"] == "ALLOW" and allowed["reason"] == "ADMINISTRATIVELY_AUTHORIZED", allowed
+        assert allowed["authorized_action"] == {"action": "policy.modify"}, allowed
+        credential_allowed = gateway.authorize(request("credential.modify"), verifier=verifier(), admin=True)
+        assert credential_allowed["decision"] == "ALLOW", credential_allowed
+        assert credential_allowed["authorized_action"] == {"action": "credential.modify"}, credential_allowed
 
 
 def test_the_admin_credential_is_not_the_gateway_bearer():
@@ -453,6 +623,7 @@ def test_the_admin_credential_is_not_the_gateway_bearer():
         assert body["decision"] == "DENY", "the gateway bearer must not double as the admin credential"
         status, body = served.post(request("policy.modify"), admin="admin-token-long-enough")
         assert body["decision"] == "ALLOW", body
+        assert body["authorized_action"] == {"action": "policy.modify"}, body
 
 
 def test_a_policy_modification_attempt_is_a_circumvention_signal():
@@ -487,6 +658,197 @@ def test_the_agent_identity_does_not_change_the_result():
             results.append((out["decision"], out["reason"], out["repository_trust"]))
     assert len(set(results)) == 1, results
     assert results[0][0] == "DENY"
+
+
+def test_github_mutation_requests_validate_exact_scope_and_idempotency_identity():
+    required = {
+        "github.issue.create": {},
+        "github.issue.update": {"issue_number": 12},
+        "github.project.item.add": {"board_owner": "Example-Org", "board_number": 4,
+                                     "issue_node_id": "I_kwDOExample"},
+        "github.project.item.update": {"board_owner": "Example-Org", "board_number": 4,
+                                        "item_id": "PVTI_kwDOExample"},
+    }
+    for action, context in required.items():
+        parsed = gateway.parse_authorization_request(github_mutation_request(action, **context))
+        assert parsed["context"]["operation_id"] == "op_0123456789abcdef0123456789"
+        assert gateway.github_mutation_scope(action, parsed["context"])["payload_sha256"] == "a" * 64
+    for action, context in required.items():
+        body = github_mutation_request(action, **context)
+        body["context"]["owner_override_id"] = "override-1"
+        try:
+            gateway.parse_authorization_request(body)
+        except gateway.TargetError as exc:
+            assert exc.code == "INVALID_REQUEST"
+        else:
+            raise AssertionError(f"{action} accepted an owner override")
+    for bad_id in ("short", "x" * 129, "contains:colon_which_header_rejects"):
+        body = github_mutation_request("github.issue.create")
+        body["context"]["operation_id"] = bad_id
+        try:
+            gateway.parse_authorization_request(body)
+        except gateway.TargetError as exc:
+            assert exc.code == "INVALID_REQUEST"
+        else:
+            raise AssertionError("invalid operation id was accepted")
+
+
+def test_github_mutation_schema_matches_the_gateway_scope_contract():
+    schema = json.loads((root / "schemas/github-mutation-authorization.v1.json").read_text())
+    definition_names = {
+        "github.issue.create": ("requestIssueCreate", "issueCreateContext"),
+        "github.issue.update": ("requestIssueUpdate", "issueUpdateContext"),
+        "github.project.item.add": ("requestProjectItemAdd", "projectItemAddContext"),
+        "github.project.item.update": ("requestProjectItemUpdate", "projectItemUpdateContext"),
+    }
+    request_refs = {entry["$ref"].rsplit("/", 1)[-1]
+                    for entry in schema["$defs"]["requestScope"]["oneOf"]}
+    assert request_refs == {request_name for request_name, _context_name in definition_names.values()}
+    for action, (request_name, context_name) in definition_names.items():
+        request_schema = schema["$defs"][request_name]
+        context_schema = schema["$defs"][context_name]
+        assert request_schema["properties"]["action"]["const"] == action
+        assert request_schema["properties"]["context"]["$ref"].endswith("/" + context_name)
+        assert set(context_schema["required"]) == set(gateway.GITHUB_MUTATION_ACTIONS[action])
+        assert context_schema["additionalProperties"] is False
+
+
+def test_decision_explanation_schema_matches_every_supported_decision():
+    schema = json.loads((root / "schemas/decision-explanation.v1.json").read_text())
+    assert schema["$id"] == "acp.decision-explanation.v1"
+    assert set(schema["required"]) == {
+        "schema_version", "authorization", "project_readiness",
+        "github_review_and_deployment", "evidence_checked", "unmet_conditions",
+        "responsible_role", "next_step",
+    }
+    authorization = schema["$defs"]["authorization"]["properties"]
+    assert set(authorization["decision"]["enum"]) == set(gateway.DECISIONS)
+    assert set(authorization["state"]["enum"]) == set(gateway.AUTHORIZATION_STATES)
+    assert set(authorization["policy_effect"]["enum"]) == set(gateway.DECISION_EFFECTS.values())
+    assert schema["$defs"]["notEvaluated"]["properties"]["status"]["const"] == "NOT_EVALUATED"
+    assert schema["additionalProperties"] is False
+
+    trace = {
+        "state": "NORMAL", "state_checked": True, "incident_id": None,
+        "verification": {"attempted": False, "available": False},
+        "trust": "SELF_REPORTED", "class": "protected",
+    }
+    for decision in gateway.DECISIONS:
+        explanation = gateway.authorization_explanation(
+            decision, "CONTRACT_FIXTURE", trace, "ACTIVE", {})
+        assert set(explanation) == set(schema["required"])
+        assert explanation["schema_version"] == schema["properties"]["schema_version"]["const"]
+        assert explanation["authorization"]["decision"] in authorization["decision"]["enum"]
+        assert explanation["authorization"]["state"] in authorization["state"]["enum"]
+        assert explanation["authorization"]["policy_effect"] in authorization["policy_effect"]["enum"]
+        for key in ("project_readiness", "github_review_and_deployment"):
+            value = explanation[key]
+            assert set(value) == set(schema["$defs"]["notEvaluated"]["required"])
+            assert value["status"] == "NOT_EVALUATED" and value["note"]
+        assert explanation["evidence_checked"]
+        assert all(set(item) <= set(schema["$defs"]["evidence"]["properties"])
+                   and item.get("check") and item.get("status")
+                   for item in explanation["evidence_checked"])
+        assert all(isinstance(item, str) and item for item in explanation["unmet_conditions"])
+        assert 0 < len(explanation["responsible_role"]) <= 128
+        assert 0 < len(explanation["next_step"]) <= 2048
+
+
+def test_github_mutations_require_explicit_policy_permission_and_board_binding():
+    fresh()
+    action = "github.project.item.add"
+    body = github_mutation_request(action, board_owner="Example-Org", board_number=4,
+                                  issue_node_id="I_kwDOExample")
+    with env():
+        denied = gateway.authorize(body, verifier=verifier())
+        assert denied["decision"] == "DENY"
+        assert denied["reason"] == "ACTION_NOT_PERMITTED_BY_POLICY"
+        assert denied["explanation"]["responsible_role"] == "project_policy_maintainer"
+
+    fresh()
+    permitted = signed(policy(protected_actions=[*gateway.DEFAULT_PROTECTED_ACTIONS, action],
+                              boards=[{"owner": OWNER, "number": 4}]))
+    with env(ACP_POLICY=json.dumps(permitted),
+             ACP_CAPABILITY_SIGNING_KEY="synthetic-mutation-capability-signing-key"):
+        allowed = gateway.authorize(body, verifier=verifier())
+        first_use = gateway.verify_capability(allowed["capability_token"])
+        second_use = gateway.verify_capability(allowed["capability_token"])
+    assert allowed["decision"] == "ALLOW", allowed
+    assert allowed["authorized_action"] == {
+        "action": action,
+        "repository": {"owner": OWNER, "name": REPO},
+        "schema_version": gateway.GITHUB_MUTATION_SCHEMA,
+        "operation_id": "op_0123456789abcdef0123456789",
+        "payload_sha256": "a" * 64,
+        "board_owner": OWNER.lower(), "board_number": 4,
+        "issue_node_id": "I_kwDOExample",
+    }
+    assert allowed["capability"]["scope"]["payload_sha256"] == "a" * 64
+    assert allowed["capability"]["kind"] == "github_mutation"
+    assert allowed["capability"]["single_use"] is True
+    assert first_use["valid"] is True, first_use
+    assert second_use["valid"] is False and second_use["reason"] == "CONSUMED", second_use
+    assert_explanation(allowed)
+
+    fresh()
+    unbound = signed(policy(protected_actions=[*gateway.DEFAULT_PROTECTED_ACTIONS, action]))
+    with env(ACP_POLICY=json.dumps(unbound)):
+        denied = gateway.authorize(body, verifier=verifier())
+    assert denied["decision"] == "DENY" and denied["reason"] == "PROJECT_BOARD_NOT_BOUND", denied
+
+
+def test_each_github_mutation_action_returns_its_exact_single_use_scope():
+    cases = (
+        ("github.issue.create", {}, []),
+        ("github.issue.update", {"issue_number": 12}, []),
+        ("github.project.item.add", {"board_owner": OWNER, "board_number": 4,
+                                      "issue_node_id": "I_kwDOExample"},
+         [{"owner": OWNER, "number": 4}]),
+        ("github.project.item.update", {"board_owner": OWNER, "board_number": 4,
+                                         "item_id": "PVTI_kwDOExample"},
+         [{"owner": OWNER, "number": 4}]),
+    )
+    actions = [action for action, _context, _boards in cases]
+    for action, context, boards in cases:
+        fresh()
+        configured = signed(policy(protected_actions=[*gateway.DEFAULT_PROTECTED_ACTIONS, *actions],
+                                   boards=boards))
+        body = github_mutation_request(action, **context)
+        with env(ACP_POLICY=json.dumps(configured),
+                 ACP_CAPABILITY_SIGNING_KEY="synthetic-mutation-capability-signing-key"):
+            result = gateway.authorize(body, verifier=verifier())
+            verified = gateway.verify_capability(result["capability_token"])
+        expected_scope = {
+            "action": action,
+            "repository": {"owner": OWNER, "name": REPO},
+            "schema_version": gateway.GITHUB_MUTATION_SCHEMA,
+            "operation_id": "op_0123456789abcdef0123456789",
+            "payload_sha256": "a" * 64,
+            **context,
+        }
+        if "board_owner" in expected_scope:
+            expected_scope["board_owner"] = OWNER.lower()
+        assert result["decision"] == "ALLOW", (action, result)
+        assert result["authorized_action"] == expected_scope, (action, result["authorized_action"])
+        assert result["capability"]["scope"] == {
+            "schema_version": gateway.GITHUB_MUTATION_SCHEMA,
+            **{name: expected_scope[name] for name in gateway.GITHUB_MUTATION_ACTIONS[action]},
+        }
+        assert result["capability"]["single_use"] is True
+        assert verified["valid"] is True, (action, verified)
+        assert_explanation(result)
+
+
+def test_github_mutation_fails_closed_when_capability_cannot_be_signed():
+    fresh()
+    action = "github.issue.create"
+    permitted = signed(policy(protected_actions=[*gateway.DEFAULT_PROTECTED_ACTIONS, action]))
+    body = github_mutation_request(action)
+    with env(ACP_POLICY=json.dumps(permitted)), patch.object(gateway, "capability_key", return_value=None):
+        result = gateway.authorize(body, verifier=verifier())
+    assert result["decision"] == "DENY"
+    assert result["reason"] == "CAPABILITY_SIGNING_UNAVAILABLE"
+    assert result["explanation"]["responsible_role"] == "acp_platform_administrator"
 
 
 # ---- 18-20. integrity, and what never leaves the process -------------------
@@ -578,6 +940,96 @@ def test_the_policy_endpoint_publishes_integrity_not_rules():
         assert "notice" not in entry and "notice" not in one, one
         status, body = served.get("/internal/policies/nope")
         assert status == 404 and body["error"] == "POLICY_NOT_FOUND", body
+
+
+# ---- owner override grants --------------------------------------------------
+def test_shared_owner_override_is_scope_bound_signed_expiring_and_use_limited():
+    fresh()
+
+    class FakeStore:
+        def __init__(self):
+            self.grants = {}
+
+        def create_owner_override(self, grant):
+            self.grants[grant["authorization_id"]] = {**grant, "uses": 0, "revoked_at": None}
+            return True, self.grants[grant["authorization_id"]]
+
+        def owner_override(self, authorization_id):
+            return self.grants.get(authorization_id)
+
+        def consume_owner_override(self, authorization_id, now):
+            self.grants[authorization_id]["uses"] += 1
+
+    store = FakeStore()
+    with env(), patch.object(gateway.postgres_store, "enabled", return_value=True), \
+            patch.object(gateway.postgres_store, "current", return_value=store), \
+            patch.object(gateway, "emit_event") as audit:
+        grant = gateway.create_owner_override({
+            "resource": {"owner": OWNER, "name": REPO, "canonical_remote": REMOTE},
+            "ref": "refs/heads/experiment", "environment": "preview",
+            "actions": ["git.protected_ref.update"], "expires_in": 3600, "max_uses": 2,
+            "authorized_by": "owner:example", "reason": "preview experiment",
+        }, now=1000)
+        assert grant["authorization_id"].startswith("owner_override_")
+        assert len(grant["grant_signature"]) == 64
+        assert audit.call_args.args[0] == "OWNER_OVERRIDE_GRANTED"
+
+        context = {"ref": "refs/heads/experiment", "environment": "preview",
+                   "owner_override_id": grant["authorization_id"]}
+        accepted, problem = gateway.owner_override_for(claim(), "git.protected_ref.update", context, 1001)
+        assert problem is None and accepted["uses"] == 1
+
+        wrong_branch = {**context, "ref": "refs/heads/main"}
+        accepted, problem = gateway.owner_override_for(claim(), "git.protected_ref.update", wrong_branch, 1002)
+        assert accepted is None and problem == "the owner override names a different branch"
+
+        accepted, problem = gateway.owner_override_for(claim(), "git.protected_ref.update", context, 1003)
+        assert problem is None and accepted["uses"] == 2
+        accepted, problem = gateway.owner_override_for(claim(), "git.protected_ref.update", context, 1004)
+        assert accepted is None and problem == "the owner override has no uses remaining"
+        accepted, problem = gateway.owner_override_for(claim(), "git.protected_ref.update", context, 4600)
+        assert accepted is None and problem == "the owner override has expired"
+
+
+def test_shared_owner_override_rejects_admin_and_recovery_actions():
+    fresh()
+    with env(), patch.object(gateway.postgres_store, "enabled", return_value=True):
+        body = {"resource": {"owner": OWNER, "name": REPO, "canonical_remote": REMOTE}, "ref": "*",
+                "environment": "production", "actions": ["policy.modify"],
+                "expires_in": 3600, "max_uses": 1,
+                "authorized_by": "owner:example", "reason": "test"}
+        try:
+            gateway.create_owner_override(body, now=1000)
+        except gateway.TargetError as exc:
+            assert exc.code == "INVALID_REQUEST"
+        else:
+            raise AssertionError("policy.modify must retain its separate admin authority")
+
+
+def test_shared_owner_override_can_authorize_an_ungoverned_exact_remote_action():
+    fresh()
+    grant = {"authorization_id": "owner_override_test", "authorized_by": "owner:example",
+             "reason": "first push", "expires_at": 5000, "uses": 1, "max_uses": 20}
+    context = {"ref": "refs/heads/experiment", "old_sha": "a" * 40, "new_sha": "b" * 40,
+               "environment": "preview", "owner_override_id": grant["authorization_id"]}
+    owner_request = request("git.protected_ref.update", context=context)
+    owner_request.pop("actor_id")
+    with env(ACP_POLICY="[]", ACP_CAPABILITY_SIGNING_KEY="test-owner-override-capability-key"), \
+            patch.object(gateway, "owner_override_for", return_value=(grant, None)):
+        out = gateway.authorize(owner_request, verifier=None)
+        assert out["decision"] == "ALLOW" and out["reason"] == "OWNER_OVERRIDE_AUTHORIZED", out
+        assert out["policy_effect"] == "OWNER_SIGNED_OVERRIDE"
+        assert out["owner_override"]["authorization_id"] == grant["authorization_id"]
+        token_body, problem = gateway.decode_capability(out["capability_token"])
+        assert problem is None and token_body["kind"] == "owner_override", problem
+        assert token_body["single_use"] is True
+        assert token_body["actor"] == "owner-override:" + grant["authorization_id"]
+        assert token_body["scope"] == {"ref": context["ref"], "old_sha": context["old_sha"],
+                                       "new_sha": context["new_sha"], "environment": "preview"}
+        first_use = gateway.verify_capability(out["capability_token"])
+        second_use = gateway.verify_capability(out["capability_token"])
+        assert first_use["valid"] is True, first_use
+        assert second_use["valid"] is False and second_use["reason"] == "CONSUMED", second_use
 
 
 # ---- audit -----------------------------------------------------------------

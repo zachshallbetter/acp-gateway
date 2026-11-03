@@ -1,0 +1,49 @@
+name: Validate ACP policy proposal
+
+on:
+  workflow_call:
+    inputs:
+      acp_ref:
+        description: Reviewed ACP commit or release tag containing the validator.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the proposing repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          path: project
+      - name: Check out the pinned ACP validator
+        uses: actions/checkout@v4
+        with:
+          repository: zachshallbetter/acp-gateway
+          ref: ${{ inputs.acp_ref }}
+          fetch-depth: 1
+          path: acp
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ACP's pinned runtime dependencies
+        run: python -m pip install -r acp/requirements.txt
+      - name: Validate changed policy proposals
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          mapfile -d '' -t proposals < <(git -C project diff -z --name-only --diff-filter=ACMR "$BASE_SHA...$HEAD_SHA" -- 'policy-proposals/**/*.json')
+          if ((${#proposals[@]} == 0)); then
+            echo "No policy proposal JSON files changed."
+            exit 0
+          fi
+          for proposal in "${proposals[@]}"; do
+            python acp/scripts/validate-policy-proposal.py "project/$proposal"
+          done

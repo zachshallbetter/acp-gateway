@@ -6,6 +6,20 @@ The gateway reads GitHub through one GitHub App. Agents never hold its key; they
 hold a gateway bearer token, and the gateway mints short-lived installation tokens
 on their behalf.
 
+The GitHub App homepage points to the ACP Console at
+`https://acp-gateway.vercel.app/console/`. Configure its user authorization
+callback URL as `https://acp-gateway.vercel.app/console/auth/github/callback`.
+Enable expiring user authorization tokens so ACP can rotate refresh tokens and
+keep server-side sessions bounded.
+The console uses GitHub App user authorization to identify a person and list
+only installations and repositories available to that person. It never accepts
+gateway or administrator credentials. Organization owners still control App
+installation and repository selection. A GitHub repository administrator may
+grant or revoke ACP project roles for an installed repository; the role catalog
+does not give the grantee GitHub access. Policy activation, exception approval,
+audit retrieval, and recovery remain unavailable until their own scoped
+authorization checks and workflows are implemented.
+
 | | |
 |---|---|
 | Name | **ACP Agent Control Plane** (`acp-agent-control-plane`) |
@@ -83,8 +97,9 @@ The App was created by hand, so its settings have drifted from this definition.
 GitHub has no API for editing an App's settings; do it at
 `https://github.com/settings/apps/<current-slug>`:
 
-1. **General** → name `Agent Control Plane`, description and homepage from
-   `manifest.json`, logo `github-app/logo.png`. Webhook: uncheck **Active**.
+1. **General** → name `Agent Control Plane`, description and homepage URL from
+   `manifest.json` (`https://acp-gateway.vercel.app/console/`), logo
+   `github-app/logo.png`. Webhook: uncheck **Active**.
 2. **Permissions & events** → set exactly the table above; set `repository_hooks` and
    Projects (classic) to *No access*; subscribe to no events.
 3. Each installation must **accept** the new permissions (GitHub emails the owner and
@@ -114,15 +129,15 @@ terminal or transcript — and otherwise on a schedule.
 
 1. App settings → **Private keys** → *Generate a private key* (the old one keeps
    working until you delete it).
-2. `railway variable set ACP_GITHUB_PRIVATE_KEY --service acp-gateway --environment production --stdin < <new-key>.pem` — this redeploys.
-3. `GET /internal/app-probe` must return `installation_token: minted`.
+2. Add the new key through the approved secret manager and reviewed release path
+   for the active ACP instance. Do not place it in the repository, terminal
+   history, or command arguments.
+3. `GET /internal/app-probe` must return `installation_token: minted` before
+   proceeding.
 4. Delete the old key in App settings, then delete the downloaded `.pem`.
 
 Generate the key in a browser that saves downloads to disk: GitHub offers each key
 for download exactly once, and a key whose file was never saved can only be deleted.
-Load it with `railway variable set ACP_GITHUB_PRIVATE_KEY --stdin < key.pem` rather than
-`--set "…$(cat …)"`, so the PEM never appears in a command line.
-
-Never read the Railway variables with line-oriented tools (`cut`, `grep` on the
-plain listing): the PEM is multi-line and its body prints. Use `--json` and select
-key names only.
+Railway is offline and is not an available source, runtime, or failover target.
+Do not configure ACP production secrets there. Never print secret values from a
+provider's variable listing.

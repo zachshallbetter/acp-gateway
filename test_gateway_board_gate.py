@@ -9,7 +9,9 @@ The gate is opt-in: it does nothing until a policy declares which boards belong
 to the governed resource, so an existing deployment reads exactly as it did.
 """
 import json, os, subprocess, sys
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 root = Path(__file__).parent
@@ -94,9 +96,13 @@ def test_a_claimed_board_reads_and_reports_its_resource_state():
     with governed_env():
         out, _ = read_board()
     assert out["snapshot"]["number"] == BOARD
-    assert out["acp"] == {"resource": f"{OWNER}/{REPO}".lower(), "policy_id": "notice-enforcer",
-                          "policy_version": 1, "authorization_state": "NORMAL",
-                          "incident_id": None, "integrity": None, "gate": "locked"}
+    assert out["acp"]["resource"] == f"{OWNER}/{REPO}".lower()
+    assert out["acp"]["policy_id"] == "notice-enforcer"
+    assert out["acp"]["policy_version"] == 1
+    assert out["acp"]["authorization_state"] == "NORMAL"
+    assert out["acp"]["gate"] == out["acp"]["gate_mode"] == "locked"
+    assert out["acp"]["gate_status"] == "CLEAR"
+    assert out["acp"]["gate_blocked"] is False and out["acp"]["active_block"] is None
     assert "BOARD_READ" in types()
 
 
@@ -112,6 +118,8 @@ def test_a_locked_resource_cannot_read_its_board():
             raise AssertionError("a locked resource must not read its board")
     assert status == 403 and body["error"] == "BOARD_READ_CONTAINED", body
     assert body["authorization_state"] == "LOCKED"
+    assert body["gate_mode"] == "locked" and body["gate_blocked"] is True
+    assert body["active_block"]["responsible_role"] == "security_administrator"
     assert body["incident_id"] == locked["incident_id"]
     assert "administrative recovery" in body["remedy"]
     assert "curl -f" in body["remedy"], "the remedy must say the body is being discarded"
@@ -157,6 +165,8 @@ def test_the_gate_threshold_is_configurable():
         lock()
         out, _ = read_board()
     assert out["snapshot"]["number"] == BOARD, "gate=off restores the old behaviour exactly"
+    assert out["acp"]["gate_mode"] == "off" and out["acp"]["gate_blocked"] is False
+    assert out["acp"]["active_block"] is None
 
 
 def test_one_locked_resource_does_not_blind_another_owners_board():
@@ -280,6 +290,9 @@ def test_the_notice_lookup_reports_containment_to_anyone():
     assert body["authorization_state"] == "LOCKED" and body["code"] == "A5"
     assert body["controlled_operations"] == "DISABLED"
     assert body["incident_id"]
+    assert body["explanation"]["authorization"]["status"] == "ACTIVE_BLOCK"
+    assert body["explanation"]["responsible_role"] == "security_administrator"
+    assert body["explanation"]["next_step"]
 
 
 def test_the_notice_lookup_grants_nothing_and_leaks_nothing():
@@ -296,9 +309,47 @@ def test_the_notice_lookup_grants_nothing_and_leaks_nothing():
         # an ungoverned resource discloses nothing beyond "not governed"
         status, other = served.get("/notice?owner=someone&name=else", token=None)
         assert status == 200 and other["governed"] is False
-        assert set(other) == {"governed", "resource", "checked_at", "note"}, other
+        assert other["explanation"]["authorization"]["status"] == "NOT_GOVERNED"
+        assert "responsible_role" in other["explanation"] and "next_step" in other["explanation"]
         status, bad = served.get("/notice?owner=&name=", token=None)
         assert status == 400 and bad["error"] == "RESOURCE_REQUIRED", bad
+
+
+def test_invalid_policy_configuration_is_never_reported_as_ready_or_ungoverned():
+    fresh()
+    with governed_env(ACP_REQUIRE_PRODUCTION_CONTROLS="1", ACP_POLICY="{not json"), Served() as served:
+        status, notice = served.get(f"/notice?owner={OWNER}&name={REPO}", token=None)
+        assert status == 503 and notice["error"] == "POLICY_INVALID", notice
+        status, readiness = served.get("/ready", token=None)
+    assert status == 503 and readiness["status"] == "not_ready", readiness
+
+
+def test_ready_advertises_shared_idempotency_only_when_postgres_and_key_are_available():
+    fresh()
+    store = SimpleNamespace(audit_head=lambda: None)
+    with governed_env(ACP_SHARED_STATE_ID="test-shared"), patch("gateway.postgres_store.enabled", return_value=True), \
+            patch("gateway.postgres_store.validate_schema"), \
+            patch("gateway.postgres_store.transaction", return_value=nullcontext(store)), \
+            patch("gateway.idempotency_cipher_key", return_value=b"test-key"), \
+            Served() as served:
+        status, body = served.get("/ready", token=None)
+    assert status == 200 and body["storage"] == "postgres", body
+    assert body["state_authority_id"] == "test-shared", body
+    assert body["idempotency"] == {"version": 1, "state_authority_id": "test-shared",
+                                   "routes": sorted(gateway.IDEMPOTENT_POSTS)}, body
+
+
+def test_ready_omits_idempotency_when_shared_response_encryption_is_unavailable():
+    fresh()
+    store = SimpleNamespace(audit_head=lambda: None)
+    with governed_env(ACP_SHARED_STATE_ID="test-shared"), patch("gateway.postgres_store.enabled", return_value=True), \
+            patch("gateway.postgres_store.validate_schema"), \
+            patch("gateway.postgres_store.transaction", return_value=nullcontext(store)), \
+            patch("gateway.idempotency_cipher_key", side_effect=gateway.postgres_store.StorageError("missing key")), \
+            Served() as served:
+        status, body = served.get("/ready", token=None)
+    assert status == 200 and body["storage"] == "postgres", body
+    assert "idempotency" not in body, body
 
 
 def test_the_well_known_alias_serves_the_same_answer():

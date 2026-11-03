@@ -1,0 +1,31 @@
+[Unit]
+Description=ACP Gateway on Titan
+Wants=network-online.target
+Requires=docker.service tailscaled.service
+After=network-online.target docker.service tailscaled.service
+ConditionPathExists=/etc/acp-gateway/acp.env
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+UMask=0077
+EnvironmentFile=/etc/acp-gateway/acp.env
+ExecStartPre=/usr/bin/docker image inspect acp-gateway:0.1.0-candidate
+ExecStart=/usr/bin/docker run --rm --name acp-gateway --network host --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m --mount type=bind,src=/etc/acp-gateway/policy.json,dst=/app/policy.json,readonly --cap-drop=ALL --security-opt=no-new-privileges --pids-limit=64 --memory=512m --cpus=1 --log-driver=local --log-opt max-size=10m --log-opt max-file=3 -e ACP_STORAGE_BACKEND -e ACP_DATABASE_URL -e ACP_DATABASE_POOL_MAX -e ACP_DATABASE_TIMEOUT_SECONDS -e ACP_AUDIT_HASH_CHAIN -e ACP_REQUIRE_PRODUCTION_CONTROLS -e ACP_BIND_HOST -e PORT -e ACP_GATEWAY_TOKEN -e ACP_POLICY_ADMIN_TOKEN -e ACP_CAPABILITY_SIGNING_KEY -e ACP_POLICY_SIGNING_KEY -e ACP_POLICY_FILE=/app/policy.json -e ACP_PROJECT_ALLOWLIST -e ACP_GITHUB_APP_ID -e ACP_GITHUB_PRIVATE_KEY -e ACP_GITHUB_TOKEN_ZACHSHALLBETTER acp-gateway:0.1.0-candidate
+ExecStop=-/usr/bin/docker stop --time 10 acp-gateway
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=45s
+TimeoutStopSec=20s
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+StandardOutput=null
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

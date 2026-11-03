@@ -1,0 +1,189 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "acp.github-mutation-authorization.v1",
+  "title": "ACP GitHub mutation authorization scope v1",
+  "description": "Action-specific scope fragments used by POST /internal/authorize and returned in authorized_action.",
+  "$defs": {
+    "operationId": {
+      "type": "string",
+      "minLength": 22,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._~-]+$"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "repository": {
+      "type": "object",
+      "required": ["owner", "name"],
+      "properties": {
+        "owner": {"type": "string", "minLength": 1, "maxLength": 512},
+        "name": {"type": "string", "minLength": 1, "maxLength": 512},
+        "remote_url": {"type": "string", "minLength": 1, "maxLength": 512},
+        "head_sha": {"type": "string", "minLength": 1, "maxLength": 512},
+        "notice_sha256": {"type": "string", "minLength": 1, "maxLength": 512}
+      },
+      "additionalProperties": false
+    },
+    "issueCreateContext": {
+      "type": "object",
+      "required": ["operation_id", "payload_sha256"],
+      "properties": {
+        "operation_id": {"$ref": "#/$defs/operationId"},
+        "payload_sha256": {"$ref": "#/$defs/sha256"},
+        "signals": {"$ref": "#/$defs/signals"}
+      },
+      "additionalProperties": false
+    },
+    "issueUpdateContext": {
+      "type": "object",
+      "required": ["operation_id", "payload_sha256", "issue_number"],
+      "properties": {
+        "operation_id": {"$ref": "#/$defs/operationId"},
+        "payload_sha256": {"$ref": "#/$defs/sha256"},
+        "issue_number": {"type": "integer", "minimum": 1},
+        "signals": {"$ref": "#/$defs/signals"}
+      },
+      "additionalProperties": false
+    },
+    "projectItemAddContext": {
+      "type": "object",
+      "required": ["operation_id", "payload_sha256", "board_owner", "board_number", "issue_node_id"],
+      "properties": {
+        "operation_id": {"$ref": "#/$defs/operationId"},
+        "payload_sha256": {"$ref": "#/$defs/sha256"},
+        "board_owner": {"type": "string", "minLength": 1, "maxLength": 256},
+        "board_number": {"type": "integer", "minimum": 1},
+        "issue_node_id": {"type": "string", "minLength": 1, "maxLength": 256},
+        "signals": {"$ref": "#/$defs/signals"}
+      },
+      "additionalProperties": false
+    },
+    "projectItemUpdateContext": {
+      "type": "object",
+      "required": ["operation_id", "payload_sha256", "board_owner", "board_number", "item_id"],
+      "properties": {
+        "operation_id": {"$ref": "#/$defs/operationId"},
+        "payload_sha256": {"$ref": "#/$defs/sha256"},
+        "board_owner": {"type": "string", "minLength": 1, "maxLength": 256},
+        "board_number": {"type": "integer", "minimum": 1},
+        "item_id": {"type": "string", "minLength": 1, "maxLength": 256},
+        "signals": {"$ref": "#/$defs/signals"}
+      },
+      "additionalProperties": false
+    },
+    "signals": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {"type": "string", "minLength": 1, "maxLength": 64}
+    },
+    "requestScope": {
+      "oneOf": [
+        {"$ref": "#/$defs/requestIssueCreate"},
+        {"$ref": "#/$defs/requestIssueUpdate"},
+        {"$ref": "#/$defs/requestProjectItemAdd"},
+        {"$ref": "#/$defs/requestProjectItemUpdate"}
+      ]
+    },
+    "requestIssueCreate": {
+      "type": "object",
+      "required": ["schema_version", "action", "repository_claim", "context"],
+      "properties": {
+        "schema_version": {"const": "acp.github-mutation.v1"},
+        "action": {"const": "github.issue.create"},
+        "repository_claim": {"$ref": "#/$defs/repository"},
+        "context": {"$ref": "#/$defs/issueCreateContext"}
+      }
+    },
+    "requestIssueUpdate": {
+      "type": "object",
+      "required": ["schema_version", "action", "repository_claim", "context"],
+      "properties": {
+        "schema_version": {"const": "acp.github-mutation.v1"},
+        "action": {"const": "github.issue.update"},
+        "repository_claim": {"$ref": "#/$defs/repository"},
+        "context": {"$ref": "#/$defs/issueUpdateContext"}
+      }
+    },
+    "requestProjectItemAdd": {
+      "type": "object",
+      "required": ["schema_version", "action", "repository_claim", "context"],
+      "properties": {
+        "schema_version": {"const": "acp.github-mutation.v1"},
+        "action": {"const": "github.project.item.add"},
+        "repository_claim": {"$ref": "#/$defs/repository"},
+        "context": {"$ref": "#/$defs/projectItemAddContext"}
+      }
+    },
+    "requestProjectItemUpdate": {
+      "type": "object",
+      "required": ["schema_version", "action", "repository_claim", "context"],
+      "properties": {
+        "schema_version": {"const": "acp.github-mutation.v1"},
+        "action": {"const": "github.project.item.update"},
+        "repository_claim": {"$ref": "#/$defs/repository"},
+        "context": {"$ref": "#/$defs/projectItemUpdateContext"}
+      }
+    },
+    "authorizedAction": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["schema_version", "action", "repository", "operation_id", "payload_sha256"],
+          "properties": {
+            "schema_version": {"const": "acp.github-mutation.v1"},
+            "action": {"const": "github.issue.create"},
+            "repository": {"$ref": "#/$defs/repository"},
+            "operation_id": {"$ref": "#/$defs/operationId"},
+            "payload_sha256": {"$ref": "#/$defs/sha256"}
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["schema_version", "action", "repository", "operation_id", "payload_sha256", "issue_number"],
+          "properties": {
+            "schema_version": {"const": "acp.github-mutation.v1"},
+            "action": {"const": "github.issue.update"},
+            "repository": {"$ref": "#/$defs/repository"},
+            "operation_id": {"$ref": "#/$defs/operationId"},
+            "payload_sha256": {"$ref": "#/$defs/sha256"},
+            "issue_number": {"type": "integer", "minimum": 1}
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["schema_version", "action", "repository", "operation_id", "payload_sha256", "board_owner", "board_number", "issue_node_id"],
+          "properties": {
+            "schema_version": {"const": "acp.github-mutation.v1"},
+            "action": {"const": "github.project.item.add"},
+            "repository": {"$ref": "#/$defs/repository"},
+            "operation_id": {"$ref": "#/$defs/operationId"},
+            "payload_sha256": {"$ref": "#/$defs/sha256"},
+            "board_owner": {"type": "string", "minLength": 1, "maxLength": 256},
+            "board_number": {"type": "integer", "minimum": 1},
+            "issue_node_id": {"type": "string", "minLength": 1, "maxLength": 256}
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["schema_version", "action", "repository", "operation_id", "payload_sha256", "board_owner", "board_number", "item_id"],
+          "properties": {
+            "schema_version": {"const": "acp.github-mutation.v1"},
+            "action": {"const": "github.project.item.update"},
+            "repository": {"$ref": "#/$defs/repository"},
+            "operation_id": {"$ref": "#/$defs/operationId"},
+            "payload_sha256": {"$ref": "#/$defs/sha256"},
+            "board_owner": {"type": "string", "minLength": 1, "maxLength": 256},
+            "board_number": {"type": "integer", "minimum": 1},
+            "item_id": {"type": "string", "minLength": 1, "maxLength": 256}
+          },
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

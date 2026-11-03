@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "acp.decision-explanation.v1",
+  "title": "ACP decision explanation v1",
+  "description": "The explanation object returned with every POST /internal/authorize decision.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "authorization",
+    "project_readiness",
+    "github_review_and_deployment",
+    "evidence_checked",
+    "unmet_conditions",
+    "responsible_role",
+    "next_step"
+  ],
+  "properties": {
+    "schema_version": {"const": "acp.decision-explanation.v1"},
+    "authorization": {"$ref": "#/$defs/authorization"},
+    "project_readiness": {"$ref": "#/$defs/notEvaluated"},
+    "github_review_and_deployment": {"$ref": "#/$defs/notEvaluated"},
+    "evidence_checked": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"$ref": "#/$defs/evidence"}
+    },
+    "unmet_conditions": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1, "maxLength": 256}
+    },
+    "responsible_role": {"type": "string", "minLength": 1, "maxLength": 128},
+    "next_step": {"type": "string", "minLength": 1, "maxLength": 2048}
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "authorization": {
+      "type": "object",
+      "required": ["decision", "reason", "state", "policy_effect"],
+      "properties": {
+        "decision": {
+          "enum": ["ALLOW", "DENY", "AUTH_REQUIRED", "REVERIFY_REQUIRED", "QUARANTINE", "LOCKED", "RECOVERY_AUTHORIZED", "VERIFY_RECOVERY"]
+        },
+        "reason": {"type": "string", "minLength": 1, "maxLength": 128},
+        "state": {"enum": ["NORMAL", "QUARANTINED", "LOCKED", "RECOVERY_AUTHORIZED", "VERIFY_RECOVERY"]},
+        "policy_effect": {
+          "enum": ["AUTHORIZED_FOR_THIS_EXACT_ACTION", "FAIL_CLOSED_FOR_PROTECTED_ACTIONS", "AUTHENTICATION_REQUIRED_BEFORE_RETRY", "CONTAINMENT_NO_AUTOMATIC_REPAIR", "CONTROLLED_OPERATIONS_DISABLED", "SINGLE_RECOVERY_OPERATION_AUTHORIZED", "AWAITING_INDEPENDENT_RECOVERY_VERIFICATION"]
+        }
+      },
+      "additionalProperties": false
+    },
+    "notEvaluated": {
+      "type": "object",
+      "required": ["status", "note"],
+      "properties": {
+        "status": {"const": "NOT_EVALUATED"},
+        "note": {"type": "string", "minLength": 1, "maxLength": 256}
+      },
+      "additionalProperties": false
+    },
+    "evidence": {
+      "type": "object",
+      "required": ["check", "status"],
+      "properties": {
+        "check": {"type": "string", "minLength": 1, "maxLength": 128},
+        "status": {"type": "string", "minLength": 1, "maxLength": 128},
+        "reference": {"type": "string", "minLength": 1, "maxLength": 256}
+      },
+      "additionalProperties": false
+    }
+  }
+}

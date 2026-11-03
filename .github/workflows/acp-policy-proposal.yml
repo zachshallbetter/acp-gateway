@@ -1,0 +1,19 @@
+name: ACP policy proposal
+
+on:
+  pull_request:
+    paths:
+      - "policy-proposals/**/*.json"
+      - ".github/workflows/acp-policy-proposal.yml"
+      - ".github/workflows/validate-policy-proposal.yml"
+      - "scripts/validate-policy-proposal.py"
+      - "gateway.py"
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    uses: ./.github/workflows/validate-policy-proposal.yml
+    with:
+      acp_ref: ${{ github.event.pull_request.base.sha }}

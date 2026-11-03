@@ -1,0 +1,47 @@
+name: Project policy proposal
+description: Propose a project-scoped ACP policy change for human review.
+title: "Policy proposal: "
+body:
+  - type: markdown
+    attributes:
+      value: "Filing this issue does not authorize or activate a policy change. Link the reviewed proposal pull request when one exists."
+  - type: input
+    id: repository
+    attributes:
+      label: Governed repository
+      placeholder: owner/repository
+    validations:
+      required: true
+  - type: textarea
+    id: change
+    attributes:
+      label: Proposed change
+      description: Describe the specific policy fields and desired values.
+    validations:
+      required: true
+  - type: textarea
+    id: rationale
+    attributes:
+      label: Rationale and evidence
+      description: State the problem this closes and the evidence checked.
+    validations:
+      required: true
+  - type: textarea
+    id: consequence
+    attributes:
+      label: Consequence and reversibility
+      description: Describe the effect, recovery path, and what would change the decision.
+    validations:
+      required: true
+  - type: input
+    id: proposal-pr
+    attributes:
+      label: Proposal pull request
+      description: Link the PR that changes policy-proposals/*.json after it is opened.
+  - type: checkboxes
+    id: acknowledgment
+    attributes:
+      label: Authority
+      options:
+        - label: I understand this issue or its PR cannot activate ACP policy; an ACP operator must validate, sign, and activate it.
+          required: true

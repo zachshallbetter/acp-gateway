@@ -25,7 +25,7 @@ def test_the_manifest_and_the_gateway_define_the_same_permissions():
 def test_the_app_is_read_only_and_listens_to_nothing():
     assert set(MANIFEST["default_permissions"].values()) == {"read"}, "the gateway never writes to GitHub"
     assert MANIFEST["default_events"] == [], "the gateway has no webhook endpoint"
-    assert MANIFEST["hook_attributes"]["active"] is False
+    assert "hook_attributes" not in MANIFEST, "the read-only App has no webhook receiver"
     assert MANIFEST["public"] is False, "only its owner installs it"
 
 

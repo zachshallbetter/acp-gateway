@@ -1,0 +1,21 @@
+FROM python@sha256:6dd8b6dab6b3adc7812bab69eca5dbdc1a5cc690ad28306d234ffb4ef8ac9753
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    ACP_STORAGE_BACKEND=postgres \
+    ACP_DATABASE_POOL_MAX=1 \
+    ACP_AUDIT_HASH_CHAIN=1 \
+    ACP_REQUIRE_PRODUCTION_CONTROLS=1 \
+    PORT=8650
+
+WORKDIR /app
+COPY requirements.txt gateway.py postgres_store.py db_migrations.py ./
+COPY migrations/ ./migrations/
+RUN python -m pip install --no-cache-dir --requirement requirements.txt
+
+USER 10001:10001
+EXPOSE 8650/tcp
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD python -c "import os,urllib.request; host=os.getenv('ACP_BIND_HOST','127.0.0.1'); port=os.getenv('PORT','8650'); urllib.request.urlopen(f'http://{host}:{port}/ready',timeout=3).read()"
+
+CMD ["python", "gateway.py"]

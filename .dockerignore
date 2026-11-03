@@ -1,0 +1,9 @@
+# Only the runtime files required by Dockerfile.titan enter its build context.
+**
+!requirements.txt
+!gateway.py
+!postgres_store.py
+!db_migrations.py
+!migrations/
+!migrations/*.sql
+migrations/._*

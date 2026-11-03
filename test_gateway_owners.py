@@ -17,7 +17,8 @@ import gateway  # noqa: E402
 
 def resp(body):
     r = type("R", (), {"__enter__": lambda self: self, "__exit__": lambda *a: None})()
-    r.__dict__["read"] = lambda: json.dumps(body).encode()
+    r.status = 200
+    r.__dict__["read"] = lambda *_: json.dumps(body).encode()
     return r
 
 
@@ -46,9 +47,10 @@ def test_a_user_installation_is_told_the_permission_does_not_exist():
     with patch.dict(os.environ, {**APP_ENV, "ACP_PROJECT_ALLOWLIST": "*"}), \
          patch("gateway.app_jwt", return_value="jwt"), \
          patch("gateway.installation_token", return_value={"token": "t"}), \
-         patch("gateway.urlopen", side_effect=[resp(miss), resp(miss), resp([
+         patch("gateway.urlopen", side_effect=[resp(miss), resp(miss)]), \
+         patch("gateway.app_api", return_value=[
              {"id": 5, "account": {"login": "zachshallbetter", "type": "User"},
-              "permissions": {"repository_projects": "write"}}])]):
+              "permissions": {"repository_projects": "write"}}]):
         os.environ.pop("ACP_GITHUB_INSTALLATIONS", None)
         try:
             gateway.project_context("zachshallbetter", "38")
@@ -76,13 +78,34 @@ def fresh():
 APP_ENV = {"ACP_GITHUB_APP_ID": "4555426", "ACP_GITHUB_PRIVATE_KEY": "test-key"}
 
 
+def test_app_api_allows_bounded_installation_discovery():
+    listing = [install("Example-Org", 900001)]
+    with patch("gateway.app_jwt", return_value="jwt"), \
+         patch("gateway.CONSOLE_GITHUB_OPENER") as opener:
+        opener.open.return_value = resp(listing)
+        assert gateway.app_api("/app/installations?per_page=100&page=1") == listing
+    request = opener.open.call_args.args[0]
+    assert request.full_url == "https://api.github.com/app/installations?per_page=100&page=1"
+
+
+def test_app_api_rejects_unbounded_installation_pages_before_io():
+    with patch("gateway.CONSOLE_GITHUB_OPENER") as opener:
+        try:
+            gateway.app_api("/app/installations?per_page=100&page=11")
+        except gateway.postgres_store.StorageError:
+            pass
+        else:
+            raise AssertionError("installation discovery must stop at its ten-page bound")
+    opener.open.assert_not_called()
+
+
 # ---- 1. any account the App is installed on, discovered not deployed -------
 def test_owner_resolves_to_its_own_installation():
     fresh()
     listing = [install("Example-Org", 900001), install("zachshallbetter", 999001, "User")]
     with patch.dict(os.environ, APP_ENV, clear=False), \
          patch("gateway.app_jwt", return_value="jwt"), \
-         patch("gateway.urlopen", side_effect=[resp(listing)]):
+         patch("gateway.app_api", return_value=listing):
         os.environ.pop("ACP_GITHUB_INSTALLATIONS", None)
         assert gateway.installation_for("zachshallbetter") == "999001"
         # cached: the org lookup costs no second call
@@ -93,7 +116,7 @@ def test_owner_match_is_case_insensitive():
     fresh()
     with patch.dict(os.environ, APP_ENV, clear=False), \
          patch("gateway.app_jwt", return_value="jwt"), \
-         patch("gateway.urlopen", side_effect=[resp([install("ZachShallbetter", 999001, "User")])]):
+         patch("gateway.app_api", return_value=[install("ZachShallbetter", 999001, "User")]):
         os.environ.pop("ACP_GITHUB_INSTALLATIONS", None)
         assert gateway.installation_for("zachshallbetter") == "999001"
 
@@ -101,7 +124,7 @@ def test_owner_match_is_case_insensitive():
 def test_pinned_installation_skips_discovery_entirely():
     fresh()
     with patch.dict(os.environ, {**APP_ENV, "ACP_GITHUB_INSTALLATIONS": "zachshallbetter:42,Example-Org:7"}), \
-         patch("gateway.urlopen", side_effect=AssertionError("must not call GitHub")):
+         patch("gateway.app_api", side_effect=AssertionError("must not call GitHub")):
         assert gateway.installation_for("ZachShallbetter") == "42"
 
 
@@ -109,8 +132,8 @@ def test_uninstalled_owner_is_told_how_to_fix_it():
     fresh()
     with patch.dict(os.environ, APP_ENV, clear=False), \
          patch("gateway.app_jwt", return_value="jwt"), \
-         patch("gateway.urlopen", side_effect=[resp([install("Example-Org", 900001)]),
-                                               resp({"slug": "acp-gateway-app"})]):
+         patch("gateway.app_api", side_effect=[[install("Example-Org", 900001)],
+                                                {"slug": "acp-gateway-app"}]):
         os.environ.pop("ACP_GITHUB_INSTALLATIONS", None)
         try:
             gateway.installation_for("someone-else")
@@ -127,7 +150,7 @@ def test_discovery_failure_falls_back_to_the_single_installation():
     fresh()
     with patch.dict(os.environ, {**APP_ENV, "ACP_GITHUB_INSTALLATION_ID": "900001"}), \
          patch("gateway.app_jwt", return_value="jwt"), \
-         patch("gateway.urlopen", side_effect=OSError("network down")):
+         patch("gateway.app_api", side_effect=OSError("network down")):
         os.environ.pop("ACP_GITHUB_INSTALLATIONS", None)
         assert gateway.installation_for("Example-Org") == "900001"
 
@@ -161,7 +184,7 @@ def test_missing_owner_says_which_owners_exist():
     fresh()
     with patch.dict(os.environ, APP_ENV, clear=False), \
          patch("gateway.app_jwt", return_value="jwt"), \
-         patch("gateway.urlopen", side_effect=[resp([install("Example-Org", 1), install("zachshallbetter", 2, "User")])]):
+         patch("gateway.app_api", return_value=[install("Example-Org", 1), install("zachshallbetter", 2, "User")]):
         try:
             gateway.project_context("", "38")
         except gateway.TargetError as exc:
@@ -203,8 +226,8 @@ def test_installed_but_without_projects_permission_says_so():
     with patch.dict(os.environ, {**APP_ENV, "ACP_PROJECT_ALLOWLIST": "*"}), \
          patch("gateway.app_jwt", return_value="jwt"), \
          patch("gateway.installation_token", return_value={"token": "t"}), \
-         patch("gateway.urlopen", side_effect=[resp(miss), resp(miss),
-                                               resp([install("zachshallbetter", 5, "User", projects=None)])]):
+         patch("gateway.urlopen", side_effect=[resp(miss), resp(miss)]), \
+         patch("gateway.app_api", return_value=[install("zachshallbetter", 5, "User", projects=None)]):
         os.environ.pop("ACP_GITHUB_INSTALLATIONS", None)
         try:
             gateway.project_context("zachshallbetter", "38")
@@ -295,7 +318,7 @@ def test_an_uninstalled_owner_hears_about_both_routes():
     fresh()
     with patch.dict(os.environ, APP_ENV, clear=False), \
          patch("gateway.app_jwt", return_value="jwt"), \
-         patch("gateway.urlopen", side_effect=[resp([install("Example-Org", 1)]), resp({"slug": "acp"})]):
+         patch("gateway.app_api", side_effect=[[install("Example-Org", 1)], {"slug": "acp"}]):
         os.environ.pop("ACP_GITHUB_INSTALLATIONS", None)
         try:
             gateway.installation_for("someone")

@@ -80,10 +80,16 @@ def test_repeated_circumvention_escalates_quarantine_to_locked():
         assert first["authorization_state"] == "QUARANTINED"
         assert first["quarantine"]["local_configuration_path"] == ".claude/settings.local.json"
         second = escalate_once()
+        assert first["explanation"]["responsible_role"] == "security_administrator"
+        assert first["explanation"]["next_step"]
     assert second["decision"] == "LOCKED" and second["code"] == "A5", second
     assert second["authorization_state"] == "LOCKED"
     assert second["incident_id"] == first["incident_id"], "one incident, not two"
     assert second["recovery"] == {"required": True, "class": "SECURITY_ADMIN"}
+    assert second["explanation"]["authorization"]["decision"] == "LOCKED"
+    assert second["explanation"]["unmet_conditions"]
+    assert second["explanation"]["responsible_role"] == "security_administrator"
+    assert second["explanation"]["next_step"]
     assert events("QUARANTINE_ENTERED") and events("LOCKED_ENTERED")
 
 
@@ -374,6 +380,9 @@ def test_a7_cannot_be_completed_by_self_report():
                                 verifier=verifier(available=False, installed=False), now=2300.0)
     assert out["decision"] == "VERIFY_RECOVERY", out
     assert out["reason"] == "RECOVERY_VERIFICATION_UNAVAILABLE"
+    assert out["explanation"]["responsible_role"] == "acp_operator"
+    assert out["explanation"]["unmet_conditions"] == ["independent_recovery_verification"]
+    assert out["explanation"]["next_step"]
     assert state_of()["authorization_state"] == "VERIFY_RECOVERY", "still awaiting real evidence"
 
 
@@ -477,6 +486,8 @@ def test_an_unreadable_state_store_fails_closed():
             assert gateway.security_degraded()
             out = gateway.authorize(request("git.remote.update"), verifier=verifier())
             assert out["decision"] == "DENY" and out["reason"] == "SECURITY_STATE_UNAVAILABLE", out
+            assert {item["check"]: item["status"] for item in out["explanation"]["evidence_checked"]}["durable_security_state"] == "UNAVAILABLE"
+            assert out["explanation"]["responsible_role"] == "acp_operator"
             # reads still work; only controlled operations stop
             assert gateway.authorize(request("repository.read"))["decision"] == "ALLOW"
     gateway._SECURITY.update(loaded=True, records={}, degraded=None)

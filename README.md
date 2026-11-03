@@ -1,15 +1,18 @@
 # acp-gateway
 
-A small, dependency-free gateway with two jobs. It lets agents read a GitHub
+A small gateway with two jobs. It lets agents read a GitHub
 Projects (ProjectsV2) board without ever holding a GitHub App private key
 themselves, and it is the **authoritative policy decision service** for the
 repositories it governs: an agent asks ACP whether a protected action is
-authorized, and ACP answers. One Python stdlib file (`gateway.py`), no
-framework, no third-party packages.
+authorized, and ACP answers. The HTTP layer uses the Python standard library;
+PostgreSQL state and encrypted idempotent responses use pinned dependencies.
+No framework.
 
-The two halves share a process and a bearer token, and nothing else. Losing
-GitHub takes the read side offline; it does **not** take the policy side
-offline. That asymmetry is the point of the design.
+The evidence and policy paths share a process and gateway bearer token. The
+public console uses a separate, server-side GitHub user session and receives no
+gateway or administrator credential. Losing GitHub takes evidence lookup and
+the console offline; it does **not** take policy enforcement offline. That
+asymmetry is the point of the design.
 
 Originally built inside `Infinite-Verse` (`docs/ACP_GATEWAY_DEPLOYMENT.md`),
 moved out here 2026-08-26 to be reused across every project that wants this
@@ -42,9 +45,24 @@ pattern, not just that one ecosystem.
   agent holds cannot rewrite the policy that binds it.
 - **Refusals explain themselves.** Each carries a stable code, a detail, a
   remedy and the data needed to retry, so an agent can correct itself instead
-  of guessing. See [Error contract](#error-contract).
-- **Deliberately small.** No board writes, no webhooks, no board caching:
-  every board read goes to GitHub fresh. See
+  of guessing. Authorization responses also carry a structured explanation;
+  project readiness and GitHub delivery are separate. See
+  [`docs/GOVERNANCE_CONTRACT.md`](docs/GOVERNANCE_CONTRACT.md).
+- **The console uses GitHub identity, not ACP admin credentials.** People can
+  see installations and repositories available to their GitHub account and
+  check governance status. Project-scoped roles govern project administration;
+  a separate ACP operator role controls signed policy activation. Agents have
+  no approval authority. See [`docs/GOVERNANCE_CONTRACT.md`](docs/GOVERNANCE_CONTRACT.md).
+- **Policy PRs are proposals.** CI validates unsigned proposals against the
+  protected-action baseline. Merge does not activate policy. An authenticated
+  ACP operator can activate a merged proposal through the console after ACP
+  verifies the exact merge commit and a current project maintainer's approval.
+  The signed policy version, receipt, head update, and audit event are committed
+  atomically in PostgreSQL. `policy.modify` authorizes no registry mutation,
+  and the local registration script changes only its local file.
+- **Open-source terms.** ACP is distributed under the MIT License.
+- **Deliberately small.** No board writes or board caching: every board read
+  goes to GitHub fresh. See
   [What it deliberately does not do](#what-it-deliberately-does-not-do).
 
 ## What it does
@@ -52,9 +70,10 @@ pattern, not just that one ecosystem.
 - Holds the GitHub App credentials (`ACP_GITHUB_APP_ID`,
   `ACP_GITHUB_PRIVATE_KEY`) as the *only* place they live. They never reach an
   agent or leave this process.
-- Mints a short-lived installation token per request (RS256-signed JWT,
-  exchanged via the GitHub Apps API) — nothing is minted client-side or cached
-  beyond the request.
+- For board evidence reads, mints a short-lived installation token per request
+  (RS256-signed JWT, exchanged via the GitHub Apps API) — nothing is minted
+  client-side or cached beyond the request. The separate console session stores
+  encrypted, expiring GitHub user tokens for interactive repository discovery.
 - **Serves every account the App is installed on.** The gateway asks the App
   for its own installations and picks the right one per `owner`, so adding an
   org — or your personal account — is an App install, not an env edit and a
@@ -87,15 +106,20 @@ pattern, not just that one ecosystem.
   verifying the App credentials are configured and can actually mint a token)
   round out the surface.
 
-Deployment verification is read-only: `python3 scripts/validate-deployment.py --url "$ACP_GATEWAY_URL"` checks both contracts and emits only sanitized status fields. Add `--require-security` after production signing keys, durable state, and audit storage are enabled. Set `ACP_REQUIRE_PRODUCTION_CONTROLS=1` on the service only after those variables and a durable Railway volume are ready; the gateway then refuses to start if any control is absent.
+Deployment verification is read-only: `python3 scripts/validate-deployment.py --url "$ACP_GATEWAY_URL"` checks both contracts and emits only sanitized status fields. Add `--require-security` after production signing keys, shared durable state, and audit storage are enabled. The legacy Railway hardening procedure is archived and is not an active deployment path; see [`docs/PRODUCTION_HARDENING.md`](docs/PRODUCTION_HARDENING.md).
 
-The complete staged transition is documented in [`docs/PRODUCTION_HARDENING.md`](docs/PRODUCTION_HARDENING.md).
-`scripts/harden-railway.py` performs that transition with a read-only default; production mutation requires the explicit pair `--apply --confirm-production`.
+The active ACP endpoint is Vercel at `https://acp-gateway.vercel.app`.
+Railway is offline and is not a runtime, migration source, or failover target.
+The remaining shared-state, endpoint, and outage-verification work is tracked in
+[`docs/FAILOVER_PLAN.md`](docs/FAILOVER_PLAN.md). The snapshot-based local
+standby below is a legacy emergency procedure and does not provide shared-state
+failover.
 
 ## What it deliberately does not do
 
-- No webhook receiving, no event queue. This is pull-only. (A companion
-  webhook receiver is a separate service by design — see "Boundary" below.)
+- The evidence gateway does not receive GitHub webhooks or create check runs.
+  A least-privilege companion Checks App remains a separate integration and
+  must never be confused with authorization. See "Boundary" below.
 - No board writes. Claiming an item, setting a field, or mutating Project
   state happens through the agent's own scoped credentials, never through this
   gateway.
@@ -116,6 +140,43 @@ events. `GET /internal/installations` reports each installation's
 `permissions_missing` / `permissions_excess` against that definition. Why each
 permission, installing, personal boards, bringing the live App in line, and key
 rotation: [`docs/GITHUB_APP.md`](docs/GITHUB_APP.md).
+
+The manifest homepage points to the
+[ACP Console](https://acp-gateway.vercel.app/console/). Console sign-in uses
+GitHub App user authorization with PKCE. A signed-in person can list only
+accounts where the ACP App is installed and only repositories in that
+installation that the person can access. Organization owners must install the
+App and choose its repository scope; sign-in does not expand that scope. A
+signed-in repository administrator can grant or revoke project-scoped ACP roles
+for repositories in that installation. These roles do not grant GitHub access,
+activate policy, approve exceptions, or administer ACP.
+Keep `ACP_GATEWAY_TOKEN` and `ACP_POLICY_ADMIN_TOKEN` out of browser code. The
+GitHub Checks integration remains separate and is not a required check unless a
+repository owner opts in through a ruleset.
+
+For a self-hosted console, configure the GitHub App's user authorization
+callback URL as `https://<console-origin>/console/auth/github/callback`, enable
+expiring user authorization tokens in the App settings, set the variables
+below, and apply the versioned PostgreSQL migrations through the documented
+migration runner. Set `ACP_GITHUB_APP_SLUG` or the installation URL so people
+can add organizations and choose repository scope from the console. The console uses GitHub's dark Primer theme and
+Primer React components. `npm test` covers empty, malformed, HTML, and valid
+JSON API responses; an empty API response now reports its HTTP status and
+deployment remediation instead of exposing a browser JSON parser exception.
+
+Repositories that want proposal validation can call the reusable workflow at
+`.github/workflows/validate-policy-proposal.yml` from a pull-request workflow.
+Pin both `uses:` and the `acp_ref` input to a reviewed ACP commit or release
+tag; the reusable workflow has read-only repository permission and does not
+authorize actions or activate policy. Example:
+
+```yaml
+jobs:
+  validate-acp-policy:
+    uses: zachshallbetter/acp-gateway/.github/workflows/validate-policy-proposal.yml@<reviewed-acp-ref>
+    with:
+      acp_ref: <reviewed-acp-ref>
+```
 
 ## Boundary
 
@@ -211,6 +272,32 @@ body is never echoed back.
 `repository_claim` is **evidence, not authority**. Nothing in it grants
 anything; it is the thing ACP checks.
 
+For `database.migrate`, `context` must bind `source_database`,
+`target_database`, `work_item` (a GitHub issue such as `#7`), `environment`,
+full Git ref, and full target commit SHA. Database identifiers must be distinct
+and contain no credentials or connection URLs. ACP requires the claimed local
+checkout and independently read GitHub ref to match the target SHA; the exact
+six-field scope is included in the signed capability and audit record. A
+generic owner override cannot authorize a migration. This authorization does
+not prove that the issue is Ready or that writes are paused; those remain
+separate migration preconditions and must be independently established before
+requesting the protected action.
+
+For a bounded retry of a stateful POST, clients may send one unpredictable
+`Idempotency-Key` containing at least 128 bits of unpredictable randomness,
+encoded in 22–128 URL-safe characters and unique across clients. PostgreSQL-backed ACP
+stores the validated request digest and an authenticated-encrypted response in
+the shared database for five minutes; the same key and request replay the same
+HTTP status and body, while a different request with that key receives `409
+IDEMPOTENCY_KEY_REUSED`. The response is committed with the state transition.
+The key namespace is shared across ACP instances so a retry can use the same
+key even when its endpoint-specific bearer differs. This works only when
+instances share the database and capability signing key. File-backed mode
+refuses keyed requests with 503. Do not retry
+`/internal/verify-capability`: consuming a one-use capability is itself the
+protected-boundary action and must not be replayed. Without an idempotency key,
+stateful POST requests are not safe for automatic retry.
+
 ### The response
 
 ```json
@@ -226,12 +313,24 @@ anything; it is the thing ACP checks.
   "request_id": "1f4c…",
   "evaluated_at": "2026-09-06T18:00:00Z",
   "verification": {"provider": "github", "attempted": true, "available": false, "installed": false},
-  "detail": "…"
+  "detail": "…",
+  "explanation": {
+    "authorization": {"decision": "REVERIFY_REQUIRED", "reason": "GITHUB_INSTALLATION_REMOVED", "state": "NORMAL", "policy_effect": "FAIL_CLOSED_FOR_PROTECTED_ACTIONS"},
+    "project_readiness": {"status": "NOT_EVALUATED"},
+    "github_review_and_deployment": {"status": "NOT_EVALUATED"},
+    "evidence_checked": [{"check": "repository_verification", "status": "UNAVAILABLE"}],
+    "unmet_conditions": ["GITHUB_INSTALLATION_REMOVED"],
+    "responsible_role": "repository_administrator",
+    "next_step": "Restore the GitHub App installation and required read permissions, then request fresh verification."
+  }
 }
 ```
 
-Read `decision` and `reason`; `detail` is for a human. An `ALLOW` carries
-`authorized_action` and permits **only** that exact action, ref and SHA pair.
+Read `decision` and `reason`; `detail` is for a human, while `explanation`
+provides structured evidence, unmet conditions, a responsible role and the next
+step. The two `NOT_EVALUATED` states are explicit boundaries, not failures.
+An `ALLOW` carries `authorized_action` and permits **only** that exact action,
+ref and SHA pair.
 
 | `decision` | `code` | Meaning |
 |---|---|---|
@@ -1037,7 +1136,11 @@ GitHub call, so it costs nothing upstream:
 
 A successful read of a claimed board carries an `acp` advisory block —
 `resource`, `policy_id`, `policy_version`, `authorization_state`, `incident_id`,
-`integrity`, `gate` — which existing `jq` filters ignore.
+`integrity`, and `gate`. `gate` remains the configured mode for old clients;
+`gate_mode` is its explicit name, while `gate_status`, `gate_blocked`, and
+`active_block` report whether the current authorization state actually blocks
+the read. A configured `locked` gate with a normal resource state is `CLEAR`,
+not an active lock. Existing `jq` filters ignore the added fields.
 
 ### Clients that use `curl -f`
 
@@ -1087,15 +1190,26 @@ Everything above stays on the server. The instruction an agent needs is small:
 | `ACP_GATEWAY_TOKEN` | yes | Bearer token every caller must present. Startup fails without it. |
 | `ACP_GITHUB_APP_ID` | for App reads | The GitHub App's numeric ID. |
 | `ACP_GITHUB_PRIVATE_KEY` | for App reads | The App's PEM private key, as a literal env value (not a file path). |
+| `ACP_GITHUB_CLIENT_ID` | for console sign-in | The GitHub App client ID (`Iv1.…`), used only by the server-side OAuth flow. |
+| `ACP_GITHUB_CLIENT_SECRET` | for console sign-in | GitHub App client secret; never returned to the browser. |
+| `ACP_CONSOLE_ENCRYPTION_KEY` | for console sign-in | 32-byte key encoded as unpadded base64url. Encrypts OAuth PKCE verifiers and user access/refresh tokens; use a separate key from policy and idempotency keys. |
+| `ACP_CONSOLE_BASE_URL` | for console sign-in | Exact HTTPS origin, such as `https://acp-gateway.vercel.app`; localhost HTTP is accepted only for local development. |
+| `ACP_GITHUB_APP_INSTALL_URL` | recommended for console sign-in | GitHub App installation URL, such as `https://github.com/apps/<slug>/installations/new`, shown to add an organization or repository scope. |
+| `ACP_GITHUB_APP_SLUG` | alternative to installation URL | Validated GitHub App slug used to construct the installation URL. |
 | `ACP_PROJECT_ALLOWLIST` | no | Which boards may be read; see below. Defaults to empty: no board is readable until this is set. |
 | `ACP_GITHUB_INSTALLATIONS` | no | `owner:id,owner:id` — pin an owner to an installation, skipping discovery. Only needed to override. |
 | `ACP_GITHUB_INSTALLATION_ID` | no | Legacy single installation. Used as a fallback if the installation list can't be fetched, or when a call names no owner. |
 | `ACP_GITHUB_TOKEN_<OWNER>` | for user boards | A classic PAT with `read:project` for one owner, e.g. `ACP_GITHUB_TOKEN_ZACHSHALLBETTER`. Takes precedence over the App for that owner. Required for **user-owned** boards — see below. |
 | `PORT` | no | Defaults to `8080`. |
+| `ACP_BIND_HOST` | no | Listen address. Defaults to `0.0.0.0`; the local launcher forces `127.0.0.1`. |
+| `ACP_STORAGE_BACKEND` | no | `file` by default for local development; Vercel defaults to `postgres` and refuses file-backed authority. |
+| `ACP_DATABASE_URL` | for PostgreSQL mode | Preferred runtime DSN. If absent, `POSTGRES_URL` then `DATABASE_URL` is used for hosted PostgreSQL integrations. Remote connections require hostname-verifying TLS and use the bundled Certifi CA set unless a custom `sslrootcert` is provided. |
+| `ACP_DATABASE_POOL_MAX` | no | Maximum connections per process; defaults to 2 locally and 1 on Vercel. Vercel permits at most 2 per instance; local mode permits 4. This does not cap total platform scale-out. |
+| `ACP_DATABASE_TIMEOUT_SECONDS` | no | Pool/connect timeout; defaults to 5 seconds and is capped at 15. |
 | `ACP_POLICY` | for policy | The policy document as literal JSON. |
 | `ACP_POLICY_FILE` | for policy | Path to the same, if you prefer a mounted file. Takes precedence over `ACP_POLICY`. |
 | `ACP_POLICY_SIGNING_KEY` | recommended | HMAC-SHA256 key for policy signatures. Set it and every policy must carry a valid `signature`. |
-| `ACP_REQUIRE_PRODUCTION_CONTROLS` | no | `1`/`true`/`yes` makes startup fail unless policy signing, capability signing, durable security state, audit logging, and audit hash chaining are enabled. |
+| `ACP_REQUIRE_PRODUCTION_CONTROLS` | no | `1`/`true`/`yes` makes startup fail unless policy and capability signing plus the selected durable state and audit controls are enabled. PostgreSQL mode always requires signed policy/capabilities and hash chaining. |
 | `ACP_POLICY_SIGNING_KEY_ID` | no | Published key identifier. Defaults to `acp-policy-hmac-sha256`. |
 | `ACP_POLICY_SCOPE` | no | Owners this deployment governs, comma-separated, or `*`. Defaults to `*`. |
 | `ACP_POLICY_ADMIN_TOKEN` | for `policy.modify` | Separate bearer, sent as `X-ACP-Admin-Authorization`, for actions that change ACP itself. Without it those actions are always denied. |
@@ -1194,6 +1308,10 @@ not `-f`, which throws it away).
 | `UNSUPPORTED_MEDIA_TYPE` | 415 | Send `Content-Type: application/json`. |
 | `LENGTH_REQUIRED` | 411 | Send an integer `Content-Length`; chunked bodies are not accepted. |
 | `REQUEST_TOO_LARGE` | 413 | Body over 16 KiB; body carries `max_bytes`. |
+| `INVALID_IDEMPOTENCY_KEY` | 400 | Send one 22–128 character URL-safe key with at least 128 random bits. |
+| `IDEMPOTENCY_NOT_SUPPORTED` | 400 | This POST operation cannot be retried through request idempotency. |
+| `IDEMPOTENCY_KEY_REUSED` | 409 | Use a new unpredictable key for a different request. |
+| `IDEMPOTENCY_REQUIRES_SHARED_STORE` | 503 | Keyed retries require PostgreSQL shared state and readiness. |
 | `INVALID_JSON` / `INCOMPLETE_BODY` | 400 | The body did not parse or was truncated. It is not echoed back. |
 | `INVALID_REQUEST` | 400 | The authorize request shape is wrong; the body names the field, never its value. |
 | `POLICY_NOT_FOUND` | 404 | No such `policy_id` at `/internal/policies/<id>`. |
@@ -1225,9 +1343,110 @@ docker run -p 8080:8080 \
 
 Or directly: `python3 gateway.py` with the same environment variables set.
 
-Deploy to Railway (or any container host) as its own service/project — do not
-attach it to a project that also hosts a webhook receiver or the product
-services it reads Project state for.
+### Vercel Function adapter
+
+`api/index.py` adapts Vercel's Python Function request handler to the same ACP
+HTTP routes used by the long-lived local/Titan server. `vercel.json` rewrites
+incoming paths through `/api` and carries the original route in the reserved
+`__acp_path` query parameter. The adapter does not start the development HTTP
+server or persist data on the function filesystem. Vercel database pools
+default to one connection per warm instance.
+
+The adapter has been built locally with the linked Vercel project. The live
+production endpoint is `https://acp-gateway.vercel.app`; `/health` and `/ready`
+return 200 with PostgreSQL storage. The shared database has migrations
+0001–0002 and the validated Railway backup (2 security records, 143 audit
+events). The one-time restore credential and route were removed after import.
+The active signed 13-policy registry governs both `zachshallbetter/acp-gateway`
+and `zachshallbetter/zachshallbetter.com`. Production readiness fails closed on
+an empty or invalid signed policy registry. The build excludes local environment
+files, private agent instructions, docs, scripts, tests, and the migration
+importer. Vercel credentials are Production-only Secrets. Titan now runs the
+same policy and shared database through a Tailscale-only endpoint using a
+one-connection pool and a SQL-created runtime role with no elevated role
+attributes. A report written through Titan was visible in Vercel’s valid audit
+chain with the same head hash.
+
+Automatic client failover, the local operator endpoint, independent database
+failure domains, and outage/restore drills remain incomplete. Vercel and Titan
+therefore still share Neon as a common availability dependency. The earlier
+Neon CLI-created `acp_runtime` role has elevated privileges and remains present;
+confirm that Vercel does not depend on it before revoking it through the approved
+credential-change path. See [`docs/FAILOVER_PLAN.md`](docs/FAILOVER_PLAN.md) for
+current deployment evidence and remaining gates.
+
+### Local operator endpoint
+
+The local endpoint is a peer ACP instance, not a snapshot restore. It requires
+`ACP_STORAGE_BACKEND=postgres` and connects to the same transactional database,
+signed policy, and compatible key set used by Vercel and Titan. It refuses
+file-backed security, trust, or audit settings and binds only to loopback.
+Railway is never a failover target.
+
+Create a git-ignored `.env.local.json` with mode `600` containing the local
+operator's least-privilege ACP token, signed policy, policy and capability
+signing keys, GitHub read credentials, and a database DSN reachable through an
+explicitly approved network path. Titan is reachable over Tailscale; Neon is a
+separate managed endpoint, so Tailscale ACLs do not control a direct laptop to
+Neon connection. Use hostname-verified TLS and a least-privilege database
+identity for direct access, or configure and verify an approved private proxy.
+Do not use Neon's privileged connection string as the local runtime identity.
+Remote PostgreSQL connections must use `sslmode=verify-full`. Set
+`ACP_DATABASE_POOL_MAX` to `1` for the laptop and
+`ACP_AUDIT_HASH_CHAIN=1`; the launcher enables production controls and binds to
+`127.0.0.1:8080`.
+
+```bash
+chmod 600 .env.local.json
+python3 scripts/run-local.py
+```
+
+Point the local client explicitly at `ACP_GATEWAY_URL=http://127.0.0.1:8080`.
+If the configured database path is unavailable, local ACP must report not-ready
+and refuse protected decisions; it must not fall back to the legacy file
+snapshots or direct GitHub access.
+
+## Local PostgreSQL schema prototype
+
+The PostgreSQL adapter is opt-in local development work. Apply migrations and
+run its integration checks only against a disposable local PostgreSQL database
+with synthetic data. Do not point these commands at Neon or another production
+database. The one-time importer validates source files by default; `--apply`
+is reserved for an authorized migration after the trust-state source and target
+preflight are resolved.
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+ACP_DATABASE_MIGRATION_URL='<disposable local PostgreSQL DSN>' .venv/bin/python scripts/migrate-db.py
+ACP_TEST_DATABASE_URL='<disposable local DSN ending in acp_gateway_test>' .venv/bin/python test_postgres_store.py
+ACP_IMPORT_TEST_DATABASE_URL='<separate disposable local DSN ending in _test>' .venv/bin/python test_state_import.py
+```
+
+The migration credential is separate from the future runtime credential. The
+runner locks migration execution and refuses a previously applied migration if
+its file checksum changes. The adapter bounds each local process to two
+connections by default (four maximum); Vercel defaults to one (two maximum).
+This per-process limit does not bound platform scale-out. The adapter also
+rejects unbounded state/audit queries. PostgreSQL mode requires `ACP_STORAGE_BACKEND=postgres`,
+`ACP_DATABASE_URL` (or a supported hosted integration URL), and
+`ACP_AUDIT_HASH_CHAIN=1`; it does not use the local JSON files as fallback.
+Hosted PostgreSQL integration variables `POSTGRES_URL` and
+`DATABASE_URL` are also accepted when the preferred ACP variable is absent.
+These checks do not establish Neon compatibility,
+CockroachDB compatibility, production connectivity, or multi-region failover.
+
+`scripts/import-state.py` validates state/audit files without writing by
+default. It checks the full hash chain, matching stored head, recognized state
+fields, and bounded input sizes. `--apply` requires a migrated, otherwise-empty
+target database, imports within one transaction, and verifies row counts and
+the resulting audit chain. The supplied security-state and audit files passed
+validation and were imported into Neon (2 security records, 143 audit events).
+No trust-state backup was supplied, so zero trust observations were imported.
+
+Railway is offline and is not part of the ACP deployment path. Do not create or
+depend on a Railway deployment; use the existing Vercel project and follow
+[`docs/FAILOVER_PLAN.md`](docs/FAILOVER_PLAN.md) for current readiness evidence.
 
 ## Tests
 
@@ -1240,8 +1459,11 @@ python3 test_gateway_lockout.py
 python3 test_gateway_telemetry.py
 python3 test_gateway_integrity.py
 python3 test_gateway_board_gate.py
+python3 test_idempotency.py
 python3 test_register_policy.py
 python3 test_github_app.py
+python3 test_policy_proposal.py
+python3 test_console_auth.py
 ```
 
 Self-contained — mocks the GitHub calls, no network or real credentials
@@ -1262,6 +1484,41 @@ curl --fail-with-body -sS "${auth[@]}" "$ACP_GATEWAY_URL/internal/projects?owner
 curl --fail-with-body -sS "${auth[@]}" \
   "$ACP_GATEWAY_URL/internal/project-context?owner=<login>&project=<number>"
 ```
+
+## Owner overrides for remote experiments
+
+Local experimentation can use the bootstrap client's temporary local override;
+it never authorizes a remote effect. Remote preview, staging, or production
+effects need a shared, expiring grant created with the separate admin
+credential. The grant is bound to one repository, exact ref or all refs, target
+environment, selected protected actions, expiry (60 seconds to 8 hours), and a
+bounded use count (1 to 100). `actions: ["*"]` expands to all recognized
+protected actions except ACP policy/credential changes and recovery operations.
+
+```bash
+curl --fail-with-body -sS -X POST \
+  -H "Authorization: Bearer $ACP_GATEWAY_TOKEN" \
+  -H "X-ACP-Admin-Authorization: Bearer $ACP_POLICY_ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"resource":{"owner":"example-org","name":"example-repo",
+                    "canonical_remote":"https://github.com/example-org/example-repo.git"},
+       "ref":"refs/heads/experiment",
+       "environment":"preview",
+       "actions":["git.protected_ref.update","production.deploy"],
+       "expires_in":3600,"max_uses":10,
+       "authorized_by":"owner:example","reason":"preview experiment"}' \
+  "$ACP_GATEWAY_URL/internal/overrides"
+```
+
+The response contains an authorization id. Present that id with the exact
+action, ref, and environment in `context` to `/internal/authorize`. ACP checks
+the shared signed grant and returns a separate short-lived, single-use
+capability for that operation. Every grant, use, and revocation is written to
+the shared hash-chained audit log. Revoke with `POST
+/internal/overrides/revoke` and the same two credentials. Grants do not bypass
+QUARANTINED/LOCKED containment, `policy.modify`, `credential.modify`, or
+recovery authorization. The route requires PostgreSQL; file-backed local state
+cannot authorize remote effects.
 
 The snapshot response is `{"snapshot": {...}, "snapshot_source": "github-app",
 "allowed": true, "owner": ..., "owner_type": ..., "snapshot_source": "github-app" | "personal-token", "items_fetched": ...,
@@ -1289,100 +1546,46 @@ gateway rather than guess: the two discovery endpoints above answer it, and any
 refusal already names what's missing. Surface the error body to the operator
 verbatim — it is written to be actionable.
 
-## Onboarding a new project
+## Onboarding and checking a project
 
-`scripts/onboard-project.sh <repo> [--owner O --project N] [--govern [--apply]]`
-wires a repository to this gateway and then proves the wiring works. It is idempotent — re-running
-it reports what is already in place and changes nothing.
-
-```sh
-scripts/onboard-project.sh ../draft-smarter --owner zachshallbetter --project 39
-scripts/onboard-project.sh ../some-repo --dry-run     # show the plan, write nothing
-```
-
-It does four things:
-
-1. **Vendors the `github-projects` skill** into `<repo>/.agents/skills/`, from
-   this repository's own copy. That copy is the source of truth: the skill's
-   `tests/test_acp_context.sh` pins *this* gateway's error contract, so the
-   client and the contract it asserts now live together.
-2. **Un-ignores `.agents/`** in the repo's `.gitignore`.
-3. **Writes `ACP_GATEWAY_URL` / `ACP_GATEWAY_TOKEN`** into `<repo>/.env.local`,
-   read from Railway (`railway variable list --service acp-gateway --environment
-   production`). The token is never printed.
-4. **Binds the board**, when `--owner`/`--project` are given, by writing
-   `.agents/board.env` — after which the skill's scripts need no flags anywhere
-   inside that repo.
-
-Then it verifies, because configuration is not proof: `/health`, an
-authenticated read of the owner's boards, and — if a board was named — that the
-gateway reports it as `allowed=true`. A refusal is printed with the gateway's
-own `error`/`detail`/`remedy`, not as an exit code.
-
-### Governing the repository, not just wiring it
-
-Wiring proves the gateway answers. It does not make the gateway *govern* the
-repository: that takes a policy naming it. Without one, a protected action is
-refused with `POLICY_NOT_FOUND` inside `ACP_POLICY_SCOPE`, and answered
-`ALLOW` / `OUT_OF_POLICY_SCOPE` (`policy_effect: NOT_GOVERNED`) outside it.
+Formal Project Bootstrap owns local project bindings, the shared failover
+client, outage-safe E0/E1 work, and policy proposals. Initialize or upgrade a
+project with that repository's documented workflow; do not copy gateway URLs
+or bearer tokens into each project. The named endpoint set and endpoint-specific
+Keychain accounts live in the operator's machine-local registry.
 
 ```sh
-scripts/onboard-project.sh ../my-project --govern            # show the policy it would register
-scripts/onboard-project.sh ../my-project --govern --apply    # register it (redeploys the gateway)
-scripts/register-policy.py --owner O --name N --board O:3    # the same, directly
+# In formal-project-bootstrap, initialize a new repository with repository
+# and board identity plus the selected endpoint set.
+python3 scripts/init-project.py --name "My Project" --id my-project \
+  --output ../my-project --acp-endpoint-set production \
+  --acp-owner my-org --acp-project 3 --acp-repository my-org/my-project
+
+# In this gateway checkout, validate an already initialized repository.
+scripts/onboard-project.sh ../my-project
 ```
 
-`scripts/register-policy.py` reads the deployment's `ACP_POLICY`, replaces any
-policy for the same repository at the next version (keeping boards, notice,
-artifact manifest and recovery grants it was not told to change), signs it when
-the deployment holds `ACP_POLICY_SIGNING_KEY` (`--sign-all` when a key is first
-introduced, since a keyed deployment refuses unsigned policy), validates the
-whole registry with this gateway's own loader, and prints the summary. Nothing
-is written without `--apply`. `--local FILE` edits a file instead of Railway.
+`onboard-project.sh` is read-only. It checks the machine endpoint registry,
+board access, and policy status using the project's own bootstrap client. It
+does not vendor files, write credentials, allowlist a board, register/sign a
+policy, or activate governance. A missing policy is reported as incomplete
+onboarding, not as successful authorization. E0 observation and isolated E1
+work can continue during a gateway outage; protected pushes and deployments
+still require an exact ACP `ALLOW`.
 
-### formal-project-bootstrap projects
-
-A project initialized from formal-project-bootstrap ≥ 0.6.0 carries
-`scripts/acp.py` (the client) and `scripts/acp-check.py`. `onboard-project.sh`
-detects one by its `PROJECT_PROFILE.json`, runs its `acp-check.py` after the
-gateway checks, and with `--govern` registers the candidate policy the project
-emits (`acp.py policy`: repository, bound board, and an artifact manifest of the
-project's control files). The project's side of the contract lives in its own
-`docs/ACP_INTEGRATION.md`.
-
-### Two failure modes it exists to prevent
-
-**A global gitignore swallows the skill silently.** A `core.excludesFile` that
-excludes `.agents/` — a common scaffolding default — makes `git add` report
-success while staging nothing. The skill then lives on one machine and
-disappears on the next clone. A global ignore cannot be overridden from
-anywhere except the repo's own `.gitignore`, which is why step 2 exists and why
-it writes there rather than anywhere more tasteful.
-
-**A bearer token in a tracked file.** `ACP_GATEWAY_TOKEN` authenticates to a
-service that mints GitHub App installation tokens. The script refuses to write
-it unless `git check-ignore` says `.env.local` is actually ignored — asked of
-git rather than read from `.gitignore`, because only git knows the answer once
-a global excludesfile is involved. That check runs in preflight, so a refusal
-leaves the repository untouched rather than half-configured.
-
-### What ends up committed, and what does not
-
-| Path | Committed | Why |
-| --- | --- | --- |
-| `.agents/skills/github-projects/` | yes | the client, and the tests that pin this gateway's contract |
-| `.agents/board.env` | yes | which board this repo belongs to — not a secret |
-| `.env.local` | **no** | the bearer token |
+Policy proposals remain repository artifacts that require reviewed changes and
+gateway-side validation and signing. Board allowlisting, signed policy
+activation, secret changes, and deployment remain explicit operator actions.
+The proposal cannot authorize itself. See the bootstrap's
+[`docs/ACP_INTEGRATION.md`](https://github.com/zachshallbetter/formal-project-bootstrap/blob/main/docs/ACP_INTEGRATION.md)
+for the current client and onboarding contract.
 
 ### If the board is refused
 
 `allowed=false` means the board is outside `ACP_PROJECT_ALLOWLIST` on this
-service. That is a deployment change, not a client one:
-
-```sh
-railway variable set 'ACP_PROJECT_ALLOWLIST=zachshallbetter:*,AcmeProductCo:*' \
-  --service acp-gateway --environment production
-```
+service. Changing it is a reviewed release change, not a client change. Railway
+is migration-only; use the active Vercel/Titan release path documented in
+[`docs/FAILOVER_PLAN.md`](docs/FAILOVER_PLAN.md).
 
 An `<owner>:*` entry admits every board that owner holds, which is what keeps a
 newly created board from needing a gateway edit before it can be read.
