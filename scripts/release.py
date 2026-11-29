@@ -133,16 +133,28 @@ def migrate(update: dict, branch: str, token: str, work_item: str, step: dict) -
     report("migrated", versions=step["versions"])
 
 
+def vercel_json(result) -> object:
+    """The Vercel CLI's JSON answer. A CLI error (signed out, wrong scope) stops the release at once instead
+    of reading as "no build yet"; output that isn't JSON reads as empty."""
+    try:
+        payload = json.loads(result.stdout)
+    except ValueError:
+        return {}
+    if isinstance(payload, dict) and payload.get("status") == "error":
+        raise Stop(f"the Vercel CLI refused the request ({payload.get('reason') or 'error'}: "
+                   f"{payload.get('message') or 'no detail'}). Run `vercel whoami`; if it says logged out, "
+                   "sign in (`vercel login`) and run the release again: it resumes, and Railway was not deployed")
+    return payload
+
+
 def vercel_build(new_sha: str, timeout: float) -> dict:
     """Wait for Vercel's production build of new_sha. Returns the deployment once READY."""
     deadline = time.monotonic() + timeout
     while True:
         result = acp_ops.run("vercel", "ls", VERCEL_PROJECT, "--environment", "production", "--json",
                              "--scope", VERCEL_TEAM)
-        try:
-            deployments = json.loads(result.stdout).get("deployments") or []
-        except ValueError:
-            deployments = []
+        listing = vercel_json(result)
+        deployments = (listing.get("deployments") if isinstance(listing, dict) else None) or []
         build = next((d for d in deployments if (d.get("meta") or {}).get("githubCommitSha") == new_sha), None)
         state = (build or {}).get("state") or (build or {}).get("readyState")
         if state == "READY":
@@ -160,10 +172,7 @@ def vercel_build(new_sha: str, timeout: float) -> dict:
 def vercel_current() -> dict:
     """The deployment Vercel's production alias points at now."""
     result = acp_ops.run("vercel", "inspect", VERCEL_URL.removeprefix("https://"), "--json", "--scope", VERCEL_TEAM)
-    try:
-        current = json.loads(result.stdout)
-    except ValueError:
-        current = {}
+    current = vercel_json(result)
     return current if isinstance(current, dict) else {}
 
 
