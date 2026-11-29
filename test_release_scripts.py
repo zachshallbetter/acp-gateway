@@ -307,6 +307,16 @@ class VercelTests(unittest.TestCase):
             with self.assertRaisesRegex(Stop, "alias stays on the previous deployment"):
                 release.vercel_build(SHA, 60)
 
+    def test_a_signed_out_cli_stops_at_once(self):
+        signed_out = completed(json.dumps({"status": "error", "reason": "login_required",
+                                           "message": "You're not logged in."}))
+        with patch.object(acp_ops, "run", return_value=signed_out) as run:
+            with self.assertRaisesRegex(Stop, "login_required.*vercel login"):
+                release.vercel_build(SHA, 600)
+            with self.assertRaisesRegex(Stop, "login_required"):
+                release.vercel_current()
+        self.assertEqual(run.call_count, 2)
+
     def test_the_alias_must_point_at_the_new_build(self):
         with patch.object(acp_ops, "run", return_value=completed(json.dumps({"url": "dpl-old.vercel.app"}))):
             with self.assertRaisesRegex(Stop, "points at dpl-old"):
