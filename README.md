@@ -1712,11 +1712,13 @@ steps instead.
 order. Run it from a clean checkout of the pull request branch, pushed, at the commit to
 release. `.env.local` names its secrets as `latchkey://` references, so run it under
 `latchkey run`, which supplies `ACP_DATABASE_READ_URL` and `ACP_GATEWAY_TOKEN` to the process
-without printing them:
+without printing them. The Vercel CLI reads deployments with the Latchkey item
+`acp-gateway/development/VERCEL_TOKEN`, named on the command line, so a dropped CLI login doesn't
+stop a release:
 
 ```bash
-latchkey run --env-file .env.local -- .venv/bin/python scripts/release.py --work-item zachshallbetter/acp-gateway#N --dry-run
-latchkey run --env-file .env.local -- .venv/bin/python scripts/release.py --work-item zachshallbetter/acp-gateway#N
+VERCEL_TOKEN=latchkey://acp-gateway/development/VERCEL_TOKEN latchkey run --env-file .env.local -- .venv/bin/python scripts/release.py --work-item zachshallbetter/acp-gateway#N --dry-run
+VERCEL_TOKEN=latchkey://acp-gateway/development/VERCEL_TOKEN latchkey run --env-file .env.local -- .venv/bin/python scripts/release.py --work-item zachshallbetter/acp-gateway#N
 ```
 
 `ACP_DATABASE_READ_URL` is the `acp_reader` role: it can read every table and write none, so
@@ -1726,7 +1728,7 @@ releasing them. A release with pending migrations therefore stops before changin
 names the owner's command, which adds the owner URL for that run:
 
 ```bash
-ACP_DATABASE_MIGRATION_URL=latchkey://acp-gateway/development/ACP_DATABASE_MIGRATION_URL latchkey run --env-file .env.local -- .venv/bin/python scripts/release.py --work-item zachshallbetter/acp-gateway#N
+VERCEL_TOKEN=latchkey://acp-gateway/development/VERCEL_TOKEN ACP_DATABASE_MIGRATION_URL=latchkey://acp-gateway/development/ACP_DATABASE_MIGRATION_URL latchkey run --env-file .env.local -- .venv/bin/python scripts/release.py --work-item zachshallbetter/acp-gateway#N
 ```
 
 1. It checks that HEAD is the published branch tip and fast-forwards `origin/main`.
