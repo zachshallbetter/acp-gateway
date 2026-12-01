@@ -5758,7 +5758,7 @@ class _RollbackRequest(Exception):
     """Raised inside a request transaction so it rolls back; never leaves the handler."""
 
 
-# One request plus two retries of a serialization conflict (SQLSTATE 40001).
+# One request plus two retries of a conflict with a concurrent request (postgres_store.RETRYABLE_SQLSTATES).
 SERIALIZATION_ATTEMPTS = 3
 
 
@@ -6177,7 +6177,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _with_database_transaction(self, request_handler):
         """Run one request in one serializable transaction. A request that failed unexpectedly keeps
-        nothing it wrote, and a serialization conflict with a concurrent request is retried a bounded
+        nothing it wrote, and a conflict with a concurrent request (serialization, deadlock, lock timeout) is retried a bounded
         number of times on the same buffered body before it is reported as unavailable."""
         buffered = self._raw_body
         for attempt in range(SERIALIZATION_ATTEMPTS):
