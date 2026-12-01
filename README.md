@@ -278,7 +278,7 @@ NORMAL` is distinct from containment or an administrator-only recovery.
 | `STALE_REF_STATE` | Re-read the exact remote ref and reconcile its observed revision before requesting authorization again. Never overwrite a ref that appeared during creation. | Requesting agent |
 | `FAST_FORWARD_UNVERIFIED` | Verify the remote ref and target. Creation additionally requires the target to be on the default branch. Make one corrected request; if evidence remains unavailable, hand its `request_id` and ref/SHA pair to the ACP operator. | Requesting agent, then ACP operator |
 | `REVISION_NOT_PUBLISHED` | Independently check the target; publish a local candidate only through a separately authorized branch push, then request the original protected effect again. | Requesting agent |
-| `RECOVERY_AUTHORIZATION_REQUIRED` | Preserve the candidate and request ID for review through the separate authenticated recovery path. | Recovery administrator |
+| `RECOVERY_AUTHORIZATION_REQUIRED` | Give the owner the `policy-admin.py recover` command in the remedy, then request again with the ID it prints. | Owner |
 
 A GitHub comparison HTTP 404 alone does not establish which revision or
 permission is missing. ACP reports it as unverified comparison evidence,
@@ -526,23 +526,29 @@ contract is in [docs/METERED_ACTIONS.md](docs/METERED_ACTIONS.md).
 ### Recovery is separate from containment
 
 A trust failure freezes protected actions. It never authorizes destructive
-repair: ACP will not rewrite a remote branch to "fix" a violation. A repair
-needs a recovery authorization registered **server-side** in
-`ACP_RECOVERY_AUTHORIZATIONS`, naming the repository, the exact ref, the
-observed SHA, the target SHA, the authorizing principal and an expiry:
+repair: ACP will not rewrite a remote branch to "fix" a violation. A repository
+transfer, a default-branch change, a history rewrite and a non-fast-forward
+update each need a recovery authorization naming the repository, the exact ref,
+the observed SHA, the target SHA, the authorizing principal and an expiry.
 
-```json
-[{"recovery_id": "rec-001", "policy_id": "notice-enforcer",
-  "repository": {"owner": "example-org", "name": "example-repo"},
-  "ref": "refs/heads/main", "observed_sha": "bad0001", "target_sha": "good002",
-  "principal": "github-user:12345", "expires_at": "2026-09-08T00:00:00Z",
-  "actions": ["git.history.rewrite"]}]
+The refusal names the owner's command, complete. For example:
+
+```bash
+python3 scripts/policy-admin.py recover OWNER/NAME repository.transfer --apply
 ```
+
+It reads the default branch's current SHA and the owner's GitHub ID with `gh`,
+adds one single-use grant to the repository's signed policy (lasting 24 hours
+unless `--hours` says otherwise, at most 72), drops expired grants, and stores
+the policy. Both hosts load it within seconds, so nothing is redeployed. It
+prints the `recovery_authorization_id`. A history rewrite names where the ref
+moves with `--target SHA`; `--ref` names a branch other than the default.
 
 The agent supplies only `context.recovery_authorization_id`; it cannot supply a
 grant, and there is no request field through which one could be sent. Every
 field must match exactly, so an authorization to repair one ref can never be
-spent on another.
+spent on another. `ACP_RECOVERY_AUTHORIZATIONS` still adds grants from the
+environment, in the same shape, for a deployment without the policy store.
 
 ### Cross-agent enforcement
 
@@ -1394,7 +1400,7 @@ Everything above stays on the server. The instruction an agent needs is small:
 | `ACP_POLICY_SIGNING_KEY_ID` | no | Published key identifier. Defaults to `acp-policy-hmac-sha256`. |
 | `ACP_POLICY_SCOPE` | no | Owners this deployment governs, comma-separated, or `*`. Defaults to `*`. |
 | `ACP_POLICY_ADMIN_TOKEN` | for `policy.modify` | Separate bearer, sent as `X-ACP-Admin-Authorization`, for actions that change ACP itself. Without it those actions are always denied. |
-| `ACP_RECOVERY_AUTHORIZATIONS` | for recovery | JSON list of recovery grants; see "Recovery is separate from containment". |
+| `ACP_RECOVERY_AUTHORIZATIONS` | no | JSON list of recovery grants added to those in the signed policy (`policy-admin.py recover`); see "Recovery is separate from containment". |
 | `ACP_TRUST_STATE_FILE` | no | Where last-known verification state is kept, so "installation lost" stays distinguishable from "never installed" across restarts. In-memory otherwise. |
 | `ACP_AUDIT_LOG` | no | Append-only decision log. Defaults to stderr. |
 | `ACP_POLICY_EXPOSE_BODY` | no | `1` to include the policy body in `GET /internal/policies/<id>`. Off by default: prefer authorization-by-decision. |
@@ -1830,7 +1836,8 @@ protected-action and provider changes it would make, and refuses `--apply` when 
 change (storing it would only add a version that invalidates decisions made under the current one).
 `policy-admin.py protect OWNER/NAME ACTION` adds one protected action (for example `database.migrate`)
 and keeps the repository's metered block as it is; `meter` replaces the providers with the ones named on its
-command line, so its dry run shows what it would drop.
+command line, so its dry run shows what it would drop. `policy-admin.py recover OWNER/NAME ACTION` allows one
+repository transfer, default-branch change or history rewrite (see "Recovery is separate from containment").
 
 `enroll` registers each repository that isn't governed yet (default protected actions, no pinned
 artifacts), turns on the metered actions, and names the Vercel projects linked to the repository on

@@ -360,6 +360,55 @@ def metered_policy_doc(version=4, actions=("hosted_build", "manual_ci", "product
                                    "service_ids": ["22222222-2222-4222-8222-222222222222"]}}}})
 
 
+class RecoverTests(unittest.TestCase):
+    GITHUB = {("repos/o/site", ".default_branch"): "main",
+              ("repos/o/site/git/ref/heads/main", ".object.sha"): "c" * 40, ("user", ".id"): "949434"}
+
+    def recover(self, document, action="repository.transfer", apply=True, **extra):
+        fields = {"repository": "o/site", "action": action, "ref": None, "target": None, "hours": 24,
+                  "apply": apply, **extra}
+        fake, out = FakeStore(document), io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(admin, "keychain", return_value=KEY), \
+                patch.multiple(admin, **fake.patches()), patch.object(admin, "POLICY_FILE", Path(tmp) / "p.json"), \
+                patch.object(admin, "github_read", lambda path, field: self.GITHUB[(path, field)]), \
+                redirect_stdout(out):
+            try:
+                code = admin.cmd_recover(argparse.Namespace(**fields))
+            except SystemExit as exc:
+                return str(exc), fake, out.getvalue()
+        return code, fake, out.getvalue()
+
+    def test_recover_stores_one_single_use_grant_built_from_github(self):
+        expired = {"recovery_id": "rec-old", "expires_at": "2000-01-01T00:00:00Z"}
+        before = metered_policy_doc()
+        before = signed({**{k: v for k, v in before.items() if k not in ("signature", "signing_key_id")},
+                         "recovery_authorizations": [expired]})
+        code, fake, out = self.recover([before, *existing()])
+        self.assertEqual(code, 0)
+        site = next(p for p in fake.patched if p["policy_id"] == "o-site")
+        self.assertEqual(site["version"], 5)
+        [grant] = site["recovery_authorizations"]           # the expired grant is dropped
+        self.assertEqual({k: v for k, v in grant.items() if k != "expires_at"}, {
+            "recovery_id": f"rec-site-repository-transfer-{'c' * 12}", "policy_id": "o-site",
+            "repository": {"owner": "o", "name": "site"}, "ref": "refs/heads/main",
+            "observed_sha": "c" * 40, "target_sha": "c" * 40, "principal": "github-user:949434",
+            "actions": ["repository.transfer"], "single_use": True})
+        self.assertEqual(rp.validate(fake.patched, KEY, admin.KEY_ID)["o-site"]["state"], "ACTIVE")
+        self.assertIn(f"recovery_authorization_id rec-site-repository-transfer-{'c' * 12}", out)
+
+    def test_recover_dry_run_stores_nothing(self):
+        code, fake, out = self.recover([metered_policy_doc()], apply=False)
+        self.assertEqual((code, fake.writes), (0, []))
+        self.assertIn("repository.transfer on refs/heads/main", out)
+        self.assertIn("dry run", out)
+
+    def test_recover_refuses_what_it_cannot_grant(self):
+        self.assertIn("not a recovery action", self.recover([metered_policy_doc()], action="production.deploy")[0])
+        self.assertIn("--target", self.recover([metered_policy_doc()], action="git.history.rewrite")[0])
+        self.assertIn("1 to 72", self.recover([metered_policy_doc()], hours=200)[0])
+        self.assertIn("no production policy governs o/site", self.recover(existing())[0])
+
+
 class OwnerCommandTests(unittest.TestCase):
     def test_the_command_has_absolute_paths_the_secret_reference_and_the_typed_arguments(self):
         with patch.dict(os.environ, {}, clear=False):

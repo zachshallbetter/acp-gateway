@@ -17,7 +17,7 @@ Three design rules shape the whole file:
      is allowed -- it never disables enforcement. See authorize().
 """
 from __future__ import annotations
-import base64, copy, hashlib, hmac, http.server, json, logging, os, re, stat, subprocess, sys, tempfile, threading, time
+import base64, copy, hashlib, hmac, http.server, json, logging, os, re, shlex, stat, subprocess, sys, tempfile, threading, time
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
@@ -2779,6 +2779,19 @@ def _expired(entry, now):
     return now >= parsed.timestamp()
 
 
+def recovery_command(claim, action, context):
+    """The owner command that registers a recovery grant for this request, complete and ready to run."""
+    repo = shlex.quote(f"{claim.get('owner')}/{claim.get('name')}")
+    ref = context.get("ref")
+    if action == "git.protected_ref.update":                 # a non-fast-forward update rewrites history
+        return _admin_command(f"recover {repo} git.history.rewrite --ref {shlex.quote(str(ref))} "
+                              f"--target {shlex.quote(str(context.get('new_sha')))} --apply")
+    ref_flag = f" --ref {shlex.quote(ref)}" if isinstance(ref, str) and ref.startswith("refs/heads/") else ""
+    target = (f" --target {shlex.quote(str(context.get('new_sha')))}"
+              if action == "git.history.rewrite" and context.get("new_sha") else "")
+    return _admin_command(f"recover {repo} {action}{ref_flag}{target} --apply")
+
+
 def recovery_authorized(policy, claim, action, context, now):
     """Match the presented id against a registered grant, exactly.
 
@@ -3475,10 +3488,12 @@ def authorize(request, verifier=None, admin=False, now=None, caller=None, provid
                            if context.get("old_sha") == NEW_REF_SHA else
                            "This operation rewrites or replaces protected history, so it needs an explicit ") +
                           f"recovery authorization naming this exact ref: {why}.",
-                          remedy="Recovery administrator: review the exact ref, observed SHA and target SHA "
-                          "and use the separate authenticated recovery path if the transition is intended. "
-                          "The requesting agent must preserve the candidate and request_id; it cannot "
-                          "create a recovery grant or treat a deviation record as authorization.")
+                          remedy="Owner: if this transition is intended, run "
+                          + recovery_command(claim, action, context) + ". It reads the ref's current SHA "
+                          "from GitHub, stores one single-use grant in the signed policy (both hosts load it "
+                          "within seconds; no redeploy) and prints the recovery_authorization_id. Requesting "
+                          "agent: give the owner that command, keep the candidate and request_id, and request "
+                          "again with the printed id; an agent cannot create a recovery grant.")
         # A single-use grant is spent once per resource, whoever presents it: the
         # actor is self-asserted, so it must not key the consumption.
         static_keys = [key for key in trace["keys"] if key.startswith("resource:")]

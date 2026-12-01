@@ -284,7 +284,7 @@ def test_a_diverged_update_still_requires_recovery():
                                                  "new_sha": "def456"}),
                                 verifier=verifier(ref_sha="abc123", fast_forward=False))
     assert out["decision"] == "DENY" and out["reason"] == "RECOVERY_AUTHORIZATION_REQUIRED", out
-    assert out["remedy"].startswith("Recovery administrator:"), out
+    assert out["remedy"].startswith("Owner: if this transition is intended, run "), out
     assert "capability_token" not in out and "authorized_action" not in out, out
 
 
@@ -625,6 +625,36 @@ def test_a_single_use_recovery_authorization_is_spent_once_whoever_presents_it()
     assert first["decision"] == "ALLOW" and first["reason"] == "RECOVERY_AUTHORIZED", first
     for out in (again, elsewhere):
         assert out["decision"] == "DENY" and "already been used" in out["detail"], out
+
+
+def test_a_recovery_refusal_hands_the_owner_the_command_that_grants_it():
+    fresh()
+    transfer = request("repository.transfer", context={"ref": "refs/heads/main", "old_sha": "a" * 40,
+                                                        "new_sha": "a" * 40})
+    with env(ACP_GRANT_COMMAND_PREFIX="runner policy-admin"):
+        out = gateway.authorize(transfer, verifier=verifier())
+        rewritten = gateway.authorize(rewrite(), verifier=verifier())
+    assert out["reason"] == "RECOVERY_AUTHORIZATION_REQUIRED", out
+    assert (f"runner policy-admin recover {OWNER}/{REPO} repository.transfer --ref refs/heads/main --apply"
+            in out["remedy"]), out["remedy"]
+    assert (f"recover {OWNER}/{REPO} git.history.rewrite --ref refs/heads/main --target good002 --apply"
+            in rewritten["remedy"]), rewritten["remedy"]
+
+
+def test_a_recovery_grant_stored_in_the_signed_policy_is_honoured_once():
+    fresh()
+    grant = {"recovery_id": "rec-transfer", "policy_id": "notice-enforcer",
+             "repository": {"owner": OWNER, "name": REPO}, "ref": "refs/heads/main",
+             "observed_sha": "a" * 40, "target_sha": "a" * 40, "principal": "github-user:12345",
+             "expires_at": "2100-01-01T00:00:00Z", "actions": ["repository.transfer"], "single_use": True}
+    transfer = request("repository.transfer", context={"ref": "refs/heads/main", "old_sha": "a" * 40,
+                                                        "new_sha": "a" * 40,
+                                                        "recovery_authorization_id": "rec-transfer"})
+    with env(ACP_POLICY=json.dumps(signed(policy(recovery_authorizations=[grant])))):
+        first = gateway.authorize(transfer, verifier=verifier())
+        again = gateway.authorize(transfer, verifier=verifier())
+    assert first["decision"] == "ALLOW" and first["reason"] == "RECOVERY_AUTHORIZED", first
+    assert again["decision"] == "DENY" and "already been used" in again["detail"], again
 
 
 class _DocumentStore:

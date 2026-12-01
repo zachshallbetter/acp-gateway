@@ -568,6 +568,74 @@ def cmd_protect(args) -> int:
     return 0
 
 
+def github_read(path: str, field: str) -> str:
+    """One read-only GitHub API value through the owner's signed-in gh CLI."""
+    result = subprocess.run(["gh", "api", path, "--jq", field], capture_output=True, text=True)
+    value = result.stdout.strip()
+    if result.returncode != 0 or not value:
+        raise SystemExit(f"error: could not read {field} from GitHub {path}: "
+                         f"{result.stderr.strip() or 'no value'}. Is `gh` signed in?")
+    return value
+
+
+def cmd_recover(args) -> int:
+    """Register one single-use recovery authorization in a repository's signed policy.
+
+    The grant is built from GitHub's live state (the ref's current SHA and the owner's GitHub id), so the owner
+    types the repository and the action, not JSON. Both hosts read it from the stored policy within seconds:
+    no environment variable and no redeploy."""
+    rp = load_register_policy()
+    owner, _, name = args.repository.partition("/")
+    if not owner or not name:
+        raise SystemExit(f"error: repositories are OWNER/NAME, not {args.repository!r}")
+    if args.action not in rp.gateway.RECOVERY_ACTIONS:
+        raise SystemExit(f"error: {args.action!r} is not a recovery action; recovery covers "
+                         f"{', '.join(sorted(rp.gateway.RECOVERY_ACTIONS))}")
+    if args.action == "git.history.rewrite" and not args.target:
+        raise SystemExit("error: git.history.rewrite moves the ref, so name the SHA it moves to with --target")
+    if not 1 <= args.hours <= 72:
+        raise SystemExit("error: --hours is 1 to 72")
+    key = keychain("ACP_POLICY_SIGNING_KEY")
+    version, document = production_policy()
+    policies = list(document["policies"] if isinstance(document, dict) else document)
+    policy = find_policy(policies, owner, name)
+    if policy is None:
+        raise SystemExit(f"error: no production policy governs {owner}/{name}; register it first")
+    ref = args.ref or f"refs/heads/{github_read(f'repos/{owner}/{name}', '.default_branch')}"
+    if not ref.startswith("refs/heads/"):
+        raise SystemExit(f"error: --ref is a branch ref such as refs/heads/main, not {ref!r}")
+    observed = github_read(f"repos/{owner}/{name}/git/ref/{ref[len('refs/'):]}", ".object.sha")
+    target = args.target or observed                       # a transfer or default-branch change moves no commits
+    now = time.time()
+    entry = {"recovery_id": f"rec-{name.lower()}-{args.action.replace('.', '-')}-{observed[:12]}",
+             "policy_id": policy["policy_id"], "repository": {"owner": owner, "name": name},
+             "ref": ref, "observed_sha": observed, "target_sha": target,
+             "principal": f"github-user:{github_read('user', '.id')}",
+             "expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + args.hours * 3600)),
+             "actions": [args.action], "single_use": True}
+    kept = [e for e in policy.get("recovery_authorizations") or []
+            if not rp.gateway._expired(e, now) and e.get("recovery_id") != entry["recovery_id"]]
+    updated_policy = {k: v for k, v in policy.items() if k not in ("signature", "signing_key_id")}
+    updated_policy.update(recovery_authorizations=[*kept, entry], version=int(policy["version"]) + 1)
+    signed = rp.sign(updated_policy, key, KEY_ID)
+    remaining = [signed if p is policy else p for p in policies]
+    updated = {**document, "policies": remaining} if isinstance(document, dict) else remaining
+    states = rp.validate(updated, key, KEY_ID)
+    bad = {pid: r["state"] for pid, r in states.items() if r["state"] != "ACTIVE"}
+    if bad:
+        raise SystemExit(f"error: the new document does not load cleanly: {bad}. Nothing was changed.")
+    print(f"recover {signed['policy_id']} v{signed['version']} for {owner}/{name}: {args.action} on {ref} at "
+          f"{observed[:12]}" + (f" -> {target[:12]}" if target != observed else "") +
+          f", once, until {entry['expires_at']}")
+    if not args.apply:
+        print("dry run: pass --apply to write it")
+        return 0
+    write_document(version, updated)
+    print(f"the agent presents recovery_authorization_id {entry['recovery_id']} with ref {ref}, "
+          f"old_sha {observed} and new_sha {target}")
+    return 0
+
+
 def explicit_providers(args) -> dict:
     providers = {}
     if args.vercel:
@@ -868,6 +936,14 @@ def main() -> int:
     protect.add_argument("repository", metavar="OWNER/NAME")
     protect.add_argument("action", metavar="ACTION", help="for example database.migrate")
     protect.add_argument("--apply", action="store_true")
+    recover = sub.add_parser("recover", help="allow one transfer, default-branch change or history rewrite")
+    recover.add_argument("repository", metavar="OWNER/NAME")
+    recover.add_argument("action", metavar="ACTION", help="repository.transfer, git.default_branch.change or "
+                         "git.history.rewrite")
+    recover.add_argument("--ref", help="the branch ref it names; default: the repository's default branch")
+    recover.add_argument("--target", metavar="SHA", help="for git.history.rewrite, the SHA the ref moves to")
+    recover.add_argument("--hours", type=int, default=24, help="how long it lasts, 1 to 72; default 24")
+    recover.add_argument("--apply", action="store_true")
     budget = sub.add_parser("budget-policy", help="sign the deployment-wide limits")
     budget.add_argument("--limits", help="JSON file of limits overriding the defaults")
     budget.add_argument("--apply", action="store_true")
@@ -902,7 +978,7 @@ def main() -> int:
     if not (HERE / "gateway.py").exists():
         raise SystemExit("error: run this from an acp-gateway checkout")
     return {"register": cmd_register, "grant": cmd_grant, "repin": cmd_repin,
-            "unregister": cmd_unregister, "meter": cmd_meter, "protect": cmd_protect, "budget-policy": cmd_budget_policy,
+            "unregister": cmd_unregister, "meter": cmd_meter, "protect": cmd_protect, "recover": cmd_recover, "budget-policy": cmd_budget_policy,
             "budget-grant": cmd_budget_grant, "caller": cmd_caller, "enroll": cmd_enroll,
             "coverage": cmd_coverage}[args.command](args)
 
