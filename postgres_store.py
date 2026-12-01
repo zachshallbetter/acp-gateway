@@ -27,9 +27,14 @@ class StorageError(RuntimeError):
         self.sqlstate = sqlstate
 
 
+# Conflicts with a concurrent request that roll back the whole transaction, so another attempt is safe:
+# serialization failure, deadlock, and lock_timeout (two requests upserting the same row).
+RETRYABLE_SQLSTATES = frozenset({"40001", "40P01", "55P03"})
+
+
 def serialization_failure(exc) -> bool:
-    """Whether a failure is a serialization conflict another attempt can resolve (SQLSTATE 40001)."""
-    return getattr(exc, "sqlstate", None) == "40001"
+    """Whether a failure is a conflict with a concurrent request that another attempt can resolve."""
+    return getattr(exc, "sqlstate", None) in RETRYABLE_SQLSTATES
 
 
 _VERCEL_RUNTIME = bool(os.getenv("VERCEL"))

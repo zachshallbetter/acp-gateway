@@ -188,5 +188,22 @@ class VercelAdapterTests(unittest.TestCase):
             handler._with_database_transaction(conflicted_once)
         self.assertEqual((attempts["opened"], attempts["committed"], response["code"]), (2, 1, 200))
 
+        # A lock timeout (two requests upserting the same row) rolls back and is retried, as on
+        # 2026-11-30 when trust_observations made a concurrent authorize answer 502.
+        calls["n"] = 0
+
+        def locked_once():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise gateway.postgres_store.StorageError("database transaction failed SQLSTATE 55P03",
+                                                          sqlstate="55P03")
+            handler.reply(200, {"ok": True})
+        attempts.update(opened=0, committed=0)
+        with patch.object(gateway.postgres_store, "transaction", transaction), patch.object(gateway.time, "sleep"):
+            handler._with_database_transaction(locked_once)
+        self.assertEqual((attempts["opened"], response["code"]), (2, 200))
+        self.assertFalse(gateway.postgres_store.serialization_failure(
+            gateway.postgres_store.StorageError("x", sqlstate="23505")), "a constraint violation is not retried")
+
 if __name__ == "__main__":
     unittest.main()
