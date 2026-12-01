@@ -121,13 +121,15 @@ def findings(snapshot, ledger_rows=None, day=None):
                                 f"Fix the YAML in {path}.", owner_only=False))
             continue
         push = (workflow.get("triggers") or {}).get("push", "absent")
-        if push != "absent" and not (isinstance(push, dict) and (push.get("branches") or push.get("branches-ignore")
-                                                                 or push.get("tags"))):
+        # A workflow whose jobs all run on self-hosted runners uses no GitHub-hosted minutes.
+        if workflow.get("hosted_jobs", True) and push != "absent" and \
+                not (isinstance(push, dict) and (push.get("branches") or push.get("branches-ignore")
+                                                 or push.get("tags"))):
             out.append(_finding(
                 "high", "GHA_PUSH_ANY_BRANCH", repo, path,
-                "Runs on pushes to every branch.",
-                f"In {path}: run on pull_request plus `push: branches: [main]`, and add `paths:` filters so "
-                "docs-only changes do not run.", owner_only=False))
+                "Runs on pushes to every branch on GitHub-hosted runners.",
+                f"In {path}: run the jobs on self-hosted runners (`runs-on: [self-hosted, linux]`), or trigger "
+                "only on `workflow_dispatch` and run the local gate instead.", owner_only=False))
         if workflow.get("jobs_without_timeout"):
             out.append(_finding(
                 "high", "GHA_NO_TIMEOUT", repo, path,

@@ -349,7 +349,13 @@ A repository opts in by listing the first three in its policy's
    A workflow builds when its `push` trigger runs for the branch, or, for a
    branch with an open pull request, when its `pull_request` or
    `pull_request_target` trigger runs for that PR's base branch (a push to an
-   open PR is a `synchronize` event; a workflow that runs both ways is one build);
+   open PR is a `synchronize` event; a workflow that runs both ways is one build).
+   Opening, reopening or marking ready a pull request (`trigger: pull_request`
+   with `base_ref` and `pr_event`) builds the head's workflows whose
+   `pull_request` types include that activity for the base. A workflow whose
+   jobs all name `self-hosted` in `runs-on` uses no GitHub-hosted minutes and
+   is not counted; any other `runs-on` (a hosted image, a runner group, an
+   expression) is;
 3. refuses a workflow with no `timeout-minutes` or no concurrency group
    (`WORKFLOW_UNBOUNDED`), naming the lines to add. A push's commit is not on GitHub yet, so its
    workflows are read at the branch, and there the same finding only advises

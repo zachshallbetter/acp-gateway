@@ -379,6 +379,56 @@ def test_open_pull_requests_are_read_only_when_a_workflow_could_run_on_one():
     assert not [url for _, url, _ in fake.calls if "/pulls?" in url], "no pull_request trigger, no extra call"
 
 
+def pull_request_build(workflow, base="refs/heads/main", event="opened"):
+    with creds():
+        fresh()
+        fake = Fake(github_routes(workflow))
+        policy = {"repository": POLICY["repository"], "metered": {"production_branches": ["main"], "providers": {}}}
+        seen = providers.build_evidence("hosted_build", policy, CLAIM,
+                                        {"trigger": "pull_request", "ref": "refs/heads/feature", "new_sha": SHA,
+                                         "base_ref": base, "pr_event": event}, token_for, NOW, fake)
+        assert seen["available"], seen
+        builds = [b for b in seen["builds"] if b["provider"] != "github_actions"]
+        assert not builds, "opening a pull request builds no Vercel or Railway deployment"
+        return next(b for b in seen["builds"] if b["provider"] == "github_actions"), fake
+
+
+def test_opening_a_pull_request_counts_the_pull_request_runs_it_starts():
+    build, fake = pull_request_build(PR_ONLY)
+    assert build["would_build"] and "pull_request (opened) for a pull request into main" in build["why"], build
+    assert not [url for _, url, _ in fake.calls if "/pulls?" in url], "the base is in the request, not read"
+    reopened, _ = pull_request_build(PR_ONLY, event="reopened")
+    assert reopened["would_build"], reopened
+    other_base, _ = pull_request_build(PR_ONLY, base="refs/heads/release/1")
+    assert not other_base["would_build"] and "release/1" in other_base["why"], other_base
+
+
+def test_marking_a_draft_ready_runs_only_workflows_that_list_ready_for_review():
+    default, _ = pull_request_build(PR_ONLY, event="ready_for_review")
+    assert not default["would_build"], "ready_for_review is not among GitHub's default pull_request types"
+    listed = PR_ONLY.replace("    branches: [main]", "    branches: [main]\n    types: [opened, ready_for_review]")
+    ready, _ = pull_request_build(listed, event="ready_for_review")
+    assert ready["would_build"], ready
+    no_open, _ = pull_request_build(listed.replace("opened, ", ""))
+    assert not no_open["would_build"], "types without opened: opening the pull request runs nothing"
+
+
+def test_jobs_on_self_hosted_runners_use_no_hosted_minutes():
+    self_hosted = PR_ONLY.replace("runs-on: ubuntu-latest", "runs-on: [self-hosted, linux, titan]")
+    build, _ = pull_request_build(self_hosted)
+    assert not build["would_build"] and "self-hosted" in build["why"], build
+    pushed, _ = actions_build(self_hosted.replace("pull_request:", "push:"), ref="refs/heads/main")
+    assert not pushed["would_build"], pushed
+    labels = PR_ONLY.replace("runs-on: ubuntu-latest", "runs-on: {labels: [self-hosted, linux]}")
+    assert not pull_request_build(labels)[0]["would_build"]
+    for hosted in ("runs-on: titan", "runs-on: {group: titan-runners}", "runs-on: ${{ matrix.os }}",
+                   "runs-on: [ubuntu-latest]"):
+        build, _ = pull_request_build(PR_ONLY.replace("runs-on: ubuntu-latest", hosted))
+        assert build["would_build"], f"{hosted} may be a GitHub-hosted or larger runner, so it counts"
+    mixed = PR_ONLY.replace("jobs:\n", "jobs:\n  lint: {runs-on: [self-hosted], timeout-minutes: 5, steps: [{run: l}]}\n")
+    assert pull_request_build(mixed)[0]["would_build"], "one hosted job is enough to bill"
+
+
 def test_build_evidence_fails_closed_on_any_provider():
     with creds():
         fresh()

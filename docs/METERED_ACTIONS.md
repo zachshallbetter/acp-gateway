@@ -27,7 +27,7 @@ feature reaches production.
 
 | Action | Required `context` | Optional |
 |---|---|---|
-| `hosted_build` | `trigger` (`push`, `cli_deploy`, `railway_up`), `ref`, `new_sha`, `reason` | `ref` may be left out for `cli_deploy` and `railway_up`, which deploy the linked project from any checkout, detached included; `railway_up`, and `cli_deploy` to a production branch, must name in `new_sha` a commit merged into the production branch whose check runs passed (`acp deploy` does this); `priority` `{blocking: continue_work\|release\|fix, reason}` when the agent cannot continue without this push |
+| `hosted_build` | `trigger` (`push`, `cli_deploy`, `railway_up`, `pull_request`), `ref`, `new_sha`, `reason`; for `pull_request`, `base_ref` (the pull request's base, `refs/heads/...`) and `pr_event` (`opened` for `gh pr create`, `reopened`, `ready_for_review` for `gh pr ready`), with `ref` and `new_sha` naming the head | `ref` may be left out for `cli_deploy` and `railway_up`, which deploy the linked project from any checkout, detached included; `railway_up`, and `cli_deploy` to a production branch, must name in `new_sha` a commit merged into the production branch whose check runs passed (`acp deploy` does this); `priority` `{blocking: continue_work\|release\|fix, reason}` when the agent cannot continue without this push |
 | `production_merge` | `trigger` (`merge`, `promote`), `ref` (the production branch), `new_sha` (the merge result), `reason` | |
 | `manual_ci` | `trigger` (`workflow_dispatch`, `rerun`), `workflow` (`.github/workflows/<file>.yml`), `ref`, `new_sha`, `reason`; `run_id` for a rerun | |
 | `local_heavy_build` | `tool_use_id`, `machine_id`, `reason` | `repository_claim` |
@@ -77,7 +77,7 @@ The standard decision envelope, plus:
 | `owner_command` | `ACTION_NOT_IN_POLICY` | `policy-admin.py protect OWNER/NAME ACTION --apply` (it keeps the metered block), with the deployment's `ACP_GRANT_COMMAND_PREFIX`, and the signing key's reference in front, in the runner's scheme, when that prefix runs through Pistachio (or `latchkey`). ACP supports the action but the repository's policy omits it; only the owner can add it. |
 | `priority_request` | a refusal priority would clear | `{field: "context.priority", blocking: [...], remaining_today, example}`. |
 | `resets_at` | budget refusals | When today's budgets reset (00:00 UTC). |
-| `authorized_action` | `ALLOW` | `{action, ref, new_sha, trigger, workflow?, run_id?}`. Proceed with exactly this. |
+| `authorized_action` | `ALLOW` | `{action, ref, new_sha, trigger, workflow?, run_id?, base_ref?, pr_event?}`. Proceed with exactly this. |
 | `lease_id` | `heavy_subagent` `ALLOW` | Send it to `POST /internal/subagent/release` when the subagent stops. |
 | `replayed` | a repeat of an allowed request | The earlier record stands; nothing was counted again. This includes a merge whose builds ACP already counted for the push of the same commit, and the reverse. |
 | `caller_kind` | metered actions | `shared`, `lane`, `coordinator` or `owner`, as ACP identified the caller. |

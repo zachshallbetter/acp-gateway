@@ -689,6 +689,15 @@ def _triggers(document):
     return {}
 
 
+def _self_hosted(runs_on):
+    """Whether a job's runs-on names only self-hosted runners. GitHub bills those no hosted minutes;
+    anything else (a hosted image, a runner group, a larger runner, an expression) is assumed hosted."""
+    labels = runs_on.get("labels") if isinstance(runs_on, dict) and runs_on.get("group") is None else runs_on
+    labels = [labels] if isinstance(labels, str) else labels
+    return isinstance(labels, list) and any(isinstance(label, str) and label.strip().lower() == "self-hosted"
+                                            for label in labels)
+
+
 def analyse_workflow(path, text):
     """What a workflow runs on and whether it is bounded."""
     try:
@@ -700,10 +709,12 @@ def analyse_workflow(path, text):
         return {"path": path, "parse_error": True}
     jobs = document.get("jobs") if isinstance(document.get("jobs"), dict) else {}
     top_concurrency = document.get("concurrency") is not None
-    unbounded, uncontrolled, matrix = [], [], []
+    unbounded, uncontrolled, matrix, hosted = [], [], [], []
     for job_id, job in jobs.items():
         if not isinstance(job, dict):
             continue
+        if not _self_hosted(job.get("runs-on")):
+            hosted.append(str(job_id))               # a reusable workflow call's runners are not known here
         if job.get("uses"):
             continue                                 # reusable workflow calls take no timeout
         if job.get("timeout-minutes") is None:
@@ -716,7 +727,7 @@ def analyse_workflow(path, text):
     return {"path": path, "parse_error": False, "triggers": triggers,
             "jobs_without_timeout": unbounded, "jobs_without_concurrency": uncontrolled,
             "has_concurrency": top_concurrency or (bool(jobs) and not uncontrolled),
-            "matrix_jobs": matrix}
+            "matrix_jobs": matrix, "hosted_jobs": hosted}
 
 
 def workflow_runs_on(analysis, event, branch):
@@ -749,28 +760,32 @@ def workflow_runs_on(analysis, event, branch):
 
 
 # A push to a branch with an open pull request starts that PR's pull_request runs (event type
-# synchronize), whether or not the workflow also runs on push.
+# synchronize), whether or not the workflow also runs on push. Opening a pull request (opened),
+# reopening one (reopened) or marking a draft ready (ready_for_review) start them too.
 PULL_REQUEST_EVENTS = ("pull_request", "pull_request_target")
 PULL_REQUEST_DEFAULT_TYPES = ("opened", "synchronize", "reopened")
+PULL_REQUEST_ACTIVITY = ("opened", "reopened", "ready_for_review")
 
 
 def has_pull_request_trigger(analysis):
     return bool(analysis.get("parse_error")) or any(e in analysis["triggers"] for e in PULL_REQUEST_EVENTS)
 
 
-def pull_request_runs_on(analysis, bases):
-    """(runs, why) for a push to a branch with open pull requests into `bases` (their base branches)."""
+def pull_request_runs_on(analysis, bases, activity="synchronize"):
+    """(runs, why) for a pull_request event of type `activity` on pull requests into `bases` (their base
+    branches): synchronize for a push to a branch with open pull requests, or opened, reopened or
+    ready_for_review for that action on one pull request."""
     if analysis.get("parse_error"):
         return True, "the workflow could not be parsed, so ACP assumes it runs"
+    pushed = activity == "synchronize"
     for event in PULL_REQUEST_EVENTS:
         if event not in analysis["triggers"]:
             continue
         rules = analysis["triggers"][event] if isinstance(analysis["triggers"][event], dict) else {}
         types = rules.get("types")
-        if types is not None:
-            types = types if isinstance(types, list) else [types]
-            if "synchronize" not in [str(t) for t in types]:
-                continue                             # a push to an open PR is a synchronize event
+        types = PULL_REQUEST_DEFAULT_TYPES if types is None else types if isinstance(types, list) else [types]
+        if activity not in [str(t) for t in types]:
+            continue                                 # this workflow does not run for this activity type
         for base in bases:
             try:
                 if rules.get("branches") is not None:
@@ -784,10 +799,13 @@ def pull_request_runs_on(analysis, bases):
                         continue
             except _UnsupportedPattern:
                 return True, f"a {event} branch filter could not be read exactly, so ACP assumes it runs"
+            what = f"runs on {event} for the open pull request into {base}" if pushed else \
+                f"runs on {event} ({activity}) for a pull request into {base}"
             if rules.get("paths") is not None or rules.get("paths-ignore") is not None:
-                return True, f"runs on {event} for the open pull request into {base}; a path filter may skip it, ACP counts it"
-            return True, f"runs on {event} for the open pull request into {base}"
-    return False, "no pull_request trigger runs for this branch's open pull requests"
+                return True, f"{what}; a path filter may skip it, ACP counts it"
+            return True, what
+    return False, "no pull_request trigger runs for this branch's open pull requests" if pushed else \
+        f"no pull_request trigger runs when a pull request into {', '.join(bases)} is {activity.replace('_', ' ')}"
 
 
 def github_open_pull_request_bases(owner, name, branch, token_for, fetch=_fetch):
@@ -1031,7 +1049,7 @@ def build_evidence(action, policy, claim, context, token_for, now=None, fetch=_f
             runs, why = railway_would_build(project, set(railway.get("service_ids") or []), claim, branch, trigger)
             builds.append({"provider": "railway", "project": project["name"], "project_id": project["id"],
                            "would_build": runs, "why": why})
-        if trigger in ("push", "merge", "promote", "workflow_dispatch", "rerun"):
+        if trigger in ("push", "merge", "promote", "workflow_dispatch", "rerun", "pull_request"):
             event = "push" if trigger in ("merge", "promote") else trigger
             analyses = github_workflows(owner, name, sha, token_for, fetch, fallback_ref=branch)
             # Read only when a workflow could run on a pull request: most pushes need no extra call.
@@ -1040,9 +1058,16 @@ def build_evidence(action, policy, claim, context, token_for, now=None, fetch=_f
             for analysis in analyses:
                 if trigger in ("workflow_dispatch", "rerun") and analysis["path"] != context.get("workflow"):
                     continue
-                runs, why = workflow_runs_on(analysis, event, branch)
-                if not runs and pr_bases:
-                    runs, why = pull_request_runs_on(analysis, pr_bases)
+                if trigger == "pull_request":
+                    # Opening, reopening or readying one pull request runs the head's workflows for its base.
+                    runs, why = pull_request_runs_on(analysis, [_branch(context.get("base_ref"))],
+                                                     context.get("pr_event"))
+                else:
+                    runs, why = workflow_runs_on(analysis, event, branch)
+                    if not runs and pr_bases:
+                        runs, why = pull_request_runs_on(analysis, pr_bases)
+                if runs and not analysis.get("parse_error") and not analysis.get("hosted_jobs", True):
+                    runs, why = False, "runs only on self-hosted runners, so it uses no GitHub-hosted minutes"
                 workflows.append({**analysis, "would_run": runs, "why": why})
                 builds.append({"provider": "github_actions", "project": analysis["path"],
                                "project_id": analysis["path"], "would_build": runs, "why": why})

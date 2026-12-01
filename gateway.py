@@ -3026,6 +3026,9 @@ def authorize(request, verifier=None, admin=False, now=None, caller=None, provid
             scope_of = {"ref": context.get("ref"), "new_sha": context.get("new_sha"),
                         "trigger": context.get("trigger"), "workflow": context.get("workflow"),
                         "run_id": context.get("run_id")}
+            if context.get("trigger") == "pull_request":
+                # The pull request the capability opens: base and activity, so it cannot open another.
+                scope_of.update(base_ref=context.get("base_ref"), pr_event=context.get("pr_event"))
             body, token = build_capability("operation", parsed, claim, policy, action, scope_of, now, trace["keys"])
             extra.update(capability=body, capability_token=token,
                          authorized_action={"action": action, **{k: v for k, v in scope_of.items() if v}})

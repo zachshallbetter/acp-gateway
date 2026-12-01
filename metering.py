@@ -26,7 +26,9 @@ METERED_ACTIONS = ("hosted_build", "production_merge", "manual_ci", "local_heavy
 REPO_ACTIONS = frozenset({"hosted_build", "production_merge", "manual_ci"})
 LOCAL_ACTIONS = frozenset({"local_heavy_build", "heavy_subagent", "build_admission"})
 HOSTED_PROVIDERS = ("vercel", "railway", "github_actions")
-TRIGGERS = {"hosted_build": frozenset({"push", "cli_deploy", "railway_up"}),
+# pull_request: opening, reopening or readying a pull request (context.pr_event) into context.base_ref
+# starts the head's pull_request workflows, with no push at that moment.
+TRIGGERS = {"hosted_build": frozenset({"push", "cli_deploy", "railway_up", "pull_request"}),
             "production_merge": frozenset({"merge", "promote"}),
             "manual_ci": frozenset({"workflow_dispatch", "rerun"})}
 # A CLI deploy targets whatever the linked project deploys, not a branch, so the
@@ -84,12 +86,14 @@ ATTRIBUTION_FIELDS = frozenset({"session_id", "host_session_id", "message_addres
 RUNNING_FIELDS = frozenset({"project", "command", "session_id", "receipt_id", "since"})
 
 CONTEXT_FIELDS = frozenset({"trigger", "provider", "workflow", "run_id", "tool_use_id", "model",
-                            "reason", "machine_id", "admission", "priority"})
+                            "reason", "machine_id", "admission", "priority", "base_ref", "pr_event"})
+PR_EVENTS = ("opened", "reopened", "ready_for_review")
 PRIORITY_BLOCKING = ("continue_work", "release", "fix")
 HOSTED = ("hosted_build", "production_merge")
 CONTEXT_LIMITS = {"context.trigger": 32, "context.provider": 32, "context.workflow": 256,
                   "context.run_id": 32, "context.tool_use_id": 128, "context.model": 64,
-                  "context.reason": 512, "context.machine_id": 128}
+                  "context.reason": 512, "context.machine_id": 128, "context.base_ref": 256,
+                  "context.pr_event": 32}
 
 
 class MeteringError(ValueError):
@@ -127,6 +131,18 @@ def validate_context(action, context, session_id):
         if not FULL_SHA.match(context.get("new_sha") or ""):
             raise MeteringError(f"{action} needs context.new_sha as a full commit id.", "context.new_sha",
                                 "Send the exact 40-character commit the build would use (git rev-parse HEAD).")
+        if trigger == "pull_request":
+            if not _valid_ref(context.get("base_ref")):
+                raise MeteringError("A pull_request trigger needs context.base_ref as a full refs/heads/... name.",
+                                    "context.base_ref", "Send the pull request's base branch, e.g. refs/heads/main.")
+            if context.get("pr_event") not in PR_EVENTS:
+                raise MeteringError("A pull_request trigger needs context.pr_event, one of " + ", ".join(PR_EVENTS)
+                                    + ".", "context.pr_event",
+                                    "Send opened for gh pr create, reopened for gh pr reopen, ready_for_review "
+                                    "for gh pr ready.")
+        elif context.get("base_ref") is not None or context.get("pr_event") is not None:
+            raise MeteringError("context.base_ref and context.pr_event are for the pull_request trigger only.",
+                                "context.base_ref", "Leave them out, or send trigger: pull_request.")
         priority = context.get("priority")
         if priority is not None:
             if action != "hosted_build":
@@ -701,7 +717,10 @@ def _record_keys(action, owner, name, context, invocation, building):
     record made before per-project budgets still replays. A provider building several projects of
     one repository adds each project's id, so each build has its own record."""
     base = (owner.lower(), name.lower(), context.get("ref"), context["new_sha"], context.get("workflow"),
-            context.get("run_id"), *([invocation] if invocation else []))
+            context.get("run_id"), *([invocation] if invocation else []),
+            # Opening a pull request is its own run, not the push of the same commit; other triggers keep
+            # the keys they always had.
+            *([context["base_ref"], context["pr_event"]] if context.get("trigger") == "pull_request" else []))
     if not building:
         return {("local", ""): record_key(action, "local", *base)}
     per_provider = {}

@@ -1189,6 +1189,41 @@ def test_each_rerun_is_counted():
         assert ledger.ledger_count(metering.budget_day(NOW), ["manual_ci"]) == 2
 
 
+def test_a_pull_request_trigger_needs_its_base_and_activity():
+    with env():
+        fresh()
+        good = {"trigger": "pull_request", "base_ref": "refs/heads/main", "pr_event": "opened"}
+        for bad in ({**good, "base_ref": None}, {**good, "base_ref": "main"}, {**good, "pr_event": "synchronize"},
+                    {"base_ref": "refs/heads/main"}, {"pr_event": "opened"}):
+            try:
+                decide(request(**bad), metering.MemoryLedger())
+            except gateway.TargetError as exc:
+                assert exc.status == 400 and exc.remedy, exc
+            else:
+                raise AssertionError(f"expected INVALID_REQUEST for {bad}")
+
+
+def test_opening_a_pull_request_is_counted_apart_from_the_push_of_its_commit():
+    ci = [{"provider": "github_actions", "project": ".github/workflows/ci.yml", "would_build": True, "why": "x"}]
+    bounded = [{"path": ".github/workflows/ci.yml", "would_run": True, "jobs_without_timeout": [],
+                "has_concurrency": True}]
+    with env(policy_body=policy(metered={"production_branches": ["main"], "providers": {}})):
+        fresh()
+        ledger = metering.MemoryLedger()
+        day = metering.budget_day(NOW)
+        pushed = decide(request(), ledger, caller=LANE, provide=evidence(builds=[]), now=NOW)
+        assert pushed["decision"] == "ALLOW", pushed
+        opened = decide(request(trigger="pull_request", base_ref="refs/heads/main", pr_event="opened"), ledger,
+                        caller=LANE, provide=evidence(builds=ci, workflows=bounded), now=NOW + 600)
+        assert opened["decision"] == "ALLOW" and not opened.get("replayed"), opened
+        assert opened["authorized_action"]["base_ref"] == "refs/heads/main", opened["authorized_action"]
+        assert opened["authorized_action"]["pr_event"] == "opened", opened["authorized_action"]
+        assert ledger.ledger_count(day, ["hosted_build"]) == 1, "the push started nothing; the opening is the run"
+        again = decide(request(trigger="pull_request", base_ref="refs/heads/main", pr_event="opened"), ledger,
+                       caller=LANE, provide=evidence(builds=ci, workflows=bounded), now=NOW + 700)
+        assert again.get("replayed") and ledger.ledger_count(day, ["hosted_build"]) == 1, again
+
+
 def test_priority_never_waives_a_service_ceiling_even_when_the_project_is_also_over():
     ask = {"blocking": "continue_work", "reason": "the lane needs this branch built to continue"}
     full = [{"provider": "vercel", "source": "live", "deployments_today": 150, "in_flight": 0, "projects_in_flight": {}}]
