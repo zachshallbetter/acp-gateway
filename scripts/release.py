@@ -43,7 +43,7 @@ from acp_ops import ROOT, Stop, git
 sys.path.insert(0, str(ROOT))
 from db_migrations import is_additive, migration_files
 
-# Unresolved secret references: Latchkey's scheme, and Pistachio's after the rename (zachshallbetter/latchkey#122).
+# Unresolved secret references: Pistachio's scheme, and Latchkey's from before the rename (zachshallbetter/latchkey#122).
 SECRET_SCHEMES = ("latchkey://", "pistachio://")
 
 _spec = importlib.util.spec_from_file_location("ff_merge", Path(__file__).resolve().parent / "ff-merge.py")
@@ -82,10 +82,10 @@ def migration_state() -> tuple[int, dict]:
                  if os.environ.get(name, "").strip()), None)
     if not name:
         raise Stop("ACP_DATABASE_READ_URL is not set. Run this under "
-                   "latchkey run --env-file .env.local -- ...")
+                   "pistachio run --env-file .env.local -- ...")
     if os.environ[name].strip().startswith(SECRET_SCHEMES):
-        raise Stop(f"{name} is a Latchkey reference, not a value. Run this under "
-                   "latchkey run --env-file .env.local -- ...")
+        raise Stop(f"{name} is a Pistachio reference, not a value. Run this under "
+                   "pistachio run --env-file .env.local -- ...")
     result = acp_ops.run(sys.executable, str(ROOT / "scripts/migrate-db.py"), "--check")
     try:
         state = json.loads(result.stdout.strip().splitlines()[-1]) if result.stdout.strip() else {}
@@ -277,9 +277,9 @@ def release(args, checkout: Path) -> None:
     if step and not os.environ.get("ACP_DATABASE_MIGRATION_URL", "").strip():
         raise Stop(f"migrations {', '.join(step['versions'])} are pending and applying them needs the owner's "
                    "database credential, which agents do not hold. The owner runs this release: "
-                   "ACP_DATABASE_MIGRATION_URL=latchkey://acp-gateway/development/ACP_DATABASE_MIGRATION_URL "
-                   "latchkey run --env-file .env.local -- .venv/bin/python scripts/release.py "
-                   f"--work-item {args.work_item} (Latchkey asks the owner); nothing was changed")
+                   "ACP_DATABASE_MIGRATION_URL=pistachio://acp-gateway/development/ACP_DATABASE_MIGRATION_URL "
+                   "pistachio run --env-file .env.local -- .venv/bin/python scripts/release.py "
+                   f"--work-item {args.work_item} (Pistachio asks the owner); nothing was changed")
     if args.dry_run:
         return
     report("harness", allowed_by=acp_ops.harness_gate(update["name"]))

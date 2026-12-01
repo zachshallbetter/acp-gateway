@@ -5,7 +5,7 @@ read only the command line. So these scripts ask ACP themselves (the merge is an
 git.protected_ref.update) and, before any push or deploy, check the one local control the guards
 keep: the machine's hold (~/.claude/hooks/HOLD). Owner approval windows are retired; ACP decides.
 
-The bearer token comes from the environment (`latchkey run --env-file .env.local` supplies it),
+The bearer token comes from the environment (`pistachio run --env-file .env.local` supplies it),
 falling back to the macOS Keychain service "ACP Gateway Production", and is never printed.
 Database connection strings stay in the environment of the process that uses them.
 """
@@ -20,7 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-# Unresolved secret references: Latchkey's scheme, and Pistachio's after the rename (zachshallbetter/latchkey#122).
+# Unresolved secret references: Pistachio's scheme, and Latchkey's from before the rename (zachshallbetter/latchkey#122).
 SECRET_SCHEMES = ("latchkey://", "pistachio://")
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -83,17 +83,17 @@ def github_repository(checkout: Path | str, remote: str) -> tuple[str, str]:
 
 
 def bearer(account: str) -> str:
-    """The caller's token: the environment variable of that name (as `latchkey run` supplies it), else the Keychain."""
+    """The caller's token: the environment variable of that name (as `pistachio run` supplies it), else the Keychain."""
     value = os.environ.get(account, "").strip()
     if value.startswith(SECRET_SCHEMES):
-        raise Stop(f"{account} is a Latchkey reference, not a value. Run this under "
-                   "latchkey run --env-file .env.local -- ...")
+        raise Stop(f"{account} is a Pistachio reference, not a value. Run this under "
+                   "pistachio run --env-file .env.local -- ...")
     if value:
         return value
     result = run("security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account, "-w")
     if result.returncode != 0 or not result.stdout.strip():
         raise Stop(f"{account} is neither in the environment nor in the Keychain under {KEYCHAIN_SERVICE!r}. "
-                   "Run this under latchkey run --env-file .env.local -- ...")
+                   "Run this under pistachio run --env-file .env.local -- ...")
     return result.stdout.strip()
 
 

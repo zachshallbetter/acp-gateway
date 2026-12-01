@@ -51,7 +51,7 @@ protect   adds one protected action (for example database.migrate) to a governed
 
 Dry runs print the protected-action and provider changes. An --apply whose signed content would not
 change stores nothing and says so: a new version would invalidate decisions made under the current one.
-Errors that name a fix print the exact command, with absolute paths and the Latchkey reference for the
+Errors that name a fix print the exact command, with absolute paths and the Pistachio reference for the
 signing key; ACP_GRANT_COMMAND_PREFIX, when set, replaces the runner in it.
 
 budget-policy signs the deployment-wide limits (defaults: 20 hosted builds per repository and 60
@@ -72,7 +72,7 @@ loaders before storing it, refuses a write signed on a stale version, and both p
 the new version within ACP_DOCUMENT_TTL_SECONDS (default 15): no redeploy, no deployment variables.
 
 Owner credentials (ACP_POLICY_SIGNING_KEY, ACP_POLICY_ADMIN_TOKEN, ACP_GATEWAY_TOKEN) come from the
-environment, as `latchkey run --env-file .env.local -- ...` supplies them, else the macOS Keychain
+environment, as `pistachio run --env-file .env.local -- ...` supplies them, else the macOS Keychain
 service "ACP Gateway Production". They are read into memory, never printed and never written to disk. Agents do not run this: it is the
 operator path that the gateway bearer cannot reach.
 """
@@ -93,7 +93,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-# Unresolved secret references: Latchkey's scheme, and Pistachio's after the rename (zachshallbetter/latchkey#122).
+# Unresolved secret references: Pistachio's scheme, and Latchkey's from before the rename (zachshallbetter/latchkey#122).
 SECRET_SCHEMES = ("latchkey://", "pistachio://")
 
 HERE = Path(__file__).resolve().parent.parent
@@ -135,22 +135,22 @@ RAILWAY_URL = (checked_gateway(os.environ["ACP_RAILWAY_URL"]) if os.environ.get(
 
 def owner_command(argv: list | None = None) -> str:
     """The command that works for the owner: this invocation (`argv`, default what was typed) run from any folder,
-    with absolute paths and the Latchkey reference for the signing key, which .env.local does not hold. A
+    with absolute paths and the Pistachio reference for the signing key, which .env.local does not hold. A
     deployment's ACP_GRANT_COMMAND_PREFIX, the way its operator runs this script, replaces the whole runner."""
     rest = shlex.join(sys.argv[1:] if argv is None else argv)
     prefix = os.environ.get("ACP_GRANT_COMMAND_PREFIX", "").strip()
     if prefix:
         return f"{prefix} {rest}".rstrip()
-    return ("ACP_POLICY_SIGNING_KEY=latchkey://ACP_POLICY_SIGNING_KEY latchkey run --env-file "
+    return ("ACP_POLICY_SIGNING_KEY=pistachio://ACP_POLICY_SIGNING_KEY pistachio run --env-file "
             f"{shlex.quote(str(HERE / '.env.local'))} -- {shlex.quote(str(HERE / '.venv/bin/python'))} "
             f"{shlex.quote(str(HERE / 'scripts/policy-admin.py'))} {rest}").rstrip()
 
 
 def keychain(account: str) -> str:
-    """An owner credential: the environment variable of that name (`latchkey run`), else the Keychain."""
+    """An owner credential: the environment variable of that name (`pistachio run`), else the Keychain."""
     value = os.environ.get(account, "").strip()
     if value.startswith(SECRET_SCHEMES):
-        raise SystemExit(f"error: {account} is a Latchkey reference, not a value; run exactly: {owner_command()}")
+        raise SystemExit(f"error: {account} is a Pistachio reference, not a value; run exactly: {owner_command()}")
     if value:
         return value
     if not shutil.which("security"):                      # not macOS: the environment is the only source

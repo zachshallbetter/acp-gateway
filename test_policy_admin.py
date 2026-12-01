@@ -361,12 +361,12 @@ def metered_policy_doc(version=4, actions=("hosted_build", "manual_ci", "product
 
 
 class OwnerCommandTests(unittest.TestCase):
-    def test_the_command_has_absolute_paths_the_latchkey_reference_and_the_typed_arguments(self):
+    def test_the_command_has_absolute_paths_the_secret_reference_and_the_typed_arguments(self):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("ACP_GRANT_COMMAND_PREFIX", None)
             command = admin.owner_command(["protect", "o/site", "database.migrate", "--apply"])
         self.assertTrue(command.startswith(
-            "ACP_POLICY_SIGNING_KEY=latchkey://ACP_POLICY_SIGNING_KEY latchkey run --env-file "))
+            "ACP_POLICY_SIGNING_KEY=pistachio://ACP_POLICY_SIGNING_KEY pistachio run --env-file "))
         here = admin.HERE
         self.assertIn(f"{here}/.env.local -- {here}/.venv/bin/python {here}/scripts/policy-admin.py "
                       "protect o/site database.migrate --apply", command)
@@ -383,7 +383,7 @@ class OwnerCommandTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as caught:
                 admin.keychain("ACP_POLICY_SIGNING_KEY")
         message = str(caught.exception)
-        self.assertIn("ACP_POLICY_SIGNING_KEY=latchkey://ACP_POLICY_SIGNING_KEY latchkey run --env-file", message)
+        self.assertIn("ACP_POLICY_SIGNING_KEY=pistachio://ACP_POLICY_SIGNING_KEY pistachio run --env-file", message)
         self.assertIn(f"{admin.HERE}/.env.local", message)
         self.assertTrue(message.endswith("protect o/site x.y"))
         with patch.dict(os.environ, {"ACP_POLICY_SIGNING_KEY": "pistachio://ACP_POLICY_SIGNING_KEY"}):
@@ -397,7 +397,7 @@ class OwnerCommandTests(unittest.TestCase):
                 patch.object(admin.sys, "argv", ["policy-admin.py", "coverage"]):
             os.environ.pop("ACP_POLICY_ADMIN_TOKEN", None)
             os.environ.pop("ACP_GRANT_COMMAND_PREFIX", None)
-            with self.assertRaisesRegex(SystemExit, r"run exactly: ACP_POLICY_SIGNING_KEY=latchkey://.* coverage$"):
+            with self.assertRaisesRegex(SystemExit, r"run exactly: ACP_POLICY_SIGNING_KEY=pistachio://.* coverage$"):
                 admin.keychain("ACP_POLICY_ADMIN_TOKEN")
 
 
@@ -518,7 +518,7 @@ class CredentialTests(unittest.TestCase):
     def test_an_unresolved_latchkey_reference_names_the_fix(self):
         reference = "latchkey://ACP_POLICY_SIGNING_KEY"
         with patch.dict(os.environ, {"ACP_POLICY_SIGNING_KEY": reference}):
-            with self.assertRaisesRegex(SystemExit, "latchkey run --env-file"):
+            with self.assertRaisesRegex(SystemExit, "pistachio run --env-file"):
                 admin.keychain("ACP_POLICY_SIGNING_KEY")
 
 

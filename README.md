@@ -1710,25 +1710,25 @@ steps instead.
 
 `scripts/release.py` releases a reviewed pull request to both production hosts in that
 order. Run it from a clean checkout of the pull request branch, pushed, at the commit to
-release. `.env.local` names its secrets as `latchkey://` references, so run it under
-`latchkey run`, which supplies `ACP_DATABASE_READ_URL` and `ACP_GATEWAY_TOKEN` to the process
-without printing them. The Vercel CLI reads deployments with the Latchkey item
+release. `.env.local` names its secrets as Pistachio references (`pistachio://`, or `latchkey://` from
+before the rename; both resolve), so run it under `pistachio run`, which supplies `ACP_DATABASE_READ_URL` and `ACP_GATEWAY_TOKEN` to the process
+without printing them. The Vercel CLI reads deployments with the Pistachio item
 `acp-gateway/development/VERCEL_TOKEN`, named on the command line, so a dropped CLI login doesn't
 stop a release:
 
 ```bash
-VERCEL_TOKEN=latchkey://acp-gateway/development/VERCEL_TOKEN latchkey run --env-file .env.local -- .venv/bin/python scripts/release.py --work-item zachshallbetter/acp-gateway#N --dry-run
-VERCEL_TOKEN=latchkey://acp-gateway/development/VERCEL_TOKEN latchkey run --env-file .env.local -- .venv/bin/python scripts/release.py --work-item zachshallbetter/acp-gateway#N
+VERCEL_TOKEN=pistachio://acp-gateway/development/VERCEL_TOKEN pistachio run --env-file .env.local -- .venv/bin/python scripts/release.py --work-item zachshallbetter/acp-gateway#N --dry-run
+VERCEL_TOKEN=pistachio://acp-gateway/development/VERCEL_TOKEN pistachio run --env-file .env.local -- .venv/bin/python scripts/release.py --work-item zachshallbetter/acp-gateway#N
 ```
 
 `ACP_DATABASE_READ_URL` is the `acp_reader` role: it can read every table and write none, so
 an agent can check migrations and run analysis without being able to change budgets, grants or
-containment. The owner role's URLs are not in `.env.local` and Latchkey asks the owner before
+containment. The owner role's URLs are not in `.env.local` and Pistachio asks the owner before
 releasing them. A release with pending migrations therefore stops before changing anything and
 names the owner's command, which adds the owner URL for that run:
 
 ```bash
-VERCEL_TOKEN=latchkey://acp-gateway/development/VERCEL_TOKEN ACP_DATABASE_MIGRATION_URL=latchkey://acp-gateway/development/ACP_DATABASE_MIGRATION_URL latchkey run --env-file .env.local -- .venv/bin/python scripts/release.py --work-item zachshallbetter/acp-gateway#N
+VERCEL_TOKEN=pistachio://acp-gateway/development/VERCEL_TOKEN ACP_DATABASE_MIGRATION_URL=pistachio://acp-gateway/development/ACP_DATABASE_MIGRATION_URL pistachio run --env-file .env.local -- .venv/bin/python scripts/release.py --work-item zachshallbetter/acp-gateway#N
 ```
 
 1. It checks that HEAD is the published branch tip and fast-forwards `origin/main`.
@@ -1812,17 +1812,17 @@ policy names the providers that build it. Until then a protected action is refus
 (`policy_effect: NOT_GOVERNED`) outside it; the harness guards let such a repository push only when
 nothing would build.
 
-The owner enrolls a repository with one command, run through Latchkey so the signing key and
+The owner enrolls a repository with one command, run through Pistachio so the signing key and
 administrative credential stay out of the shell:
 
 ```sh
-ACP_POLICY_SIGNING_KEY=latchkey://ACP_POLICY_SIGNING_KEY latchkey run --env-file /path/to/acp-gateway/.env.local -- \
+ACP_POLICY_SIGNING_KEY=pistachio://ACP_POLICY_SIGNING_KEY pistachio run --env-file /path/to/acp-gateway/.env.local -- \
   /path/to/acp-gateway/.venv/bin/python /path/to/acp-gateway/scripts/policy-admin.py enroll OWNER/NAME [OWNER/NAME ...]          # dry run
-ACP_POLICY_SIGNING_KEY=latchkey://ACP_POLICY_SIGNING_KEY latchkey run --env-file /path/to/acp-gateway/.env.local -- \
+ACP_POLICY_SIGNING_KEY=pistachio://ACP_POLICY_SIGNING_KEY pistachio run --env-file /path/to/acp-gateway/.env.local -- \
   /path/to/acp-gateway/.venv/bin/python /path/to/acp-gateway/scripts/policy-admin.py enroll OWNER/NAME [OWNER/NAME ...] --apply
 ```
 
-The `.env.local` file holds no signing-key reference, so the `ACP_POLICY_SIGNING_KEY=latchkey://...` prefix is
+The `.env.local` file holds no signing-key reference, so the `ACP_POLICY_SIGNING_KEY=pistachio://...` prefix is
 required, and the absolute paths let it run from any folder. When a credential is missing, `policy-admin.py`
 prints this command for the subcommand you ran, with your checkout's paths; `ACP_GRANT_COMMAND_PREFIX`, when
 set, replaces the whole runner in it. Every write command is a dry run until `--apply`, prints the
@@ -1846,7 +1846,7 @@ What else a project needs, and where it comes from:
 | --- | --- |
 | ACP's GitHub App installed on the repository's account | `GET /internal/app-probe?owner=OWNER`; see `docs/GITHUB_APP.md` |
 | The harness guards on every machine that works on it | formal-project-bootstrap `harness/install.py`; they ask ACP before a push, deploy, CI run or merge |
-| A caller credential for agents (`coordinator` or `lane`) | `scripts/policy-admin.py caller`; the token lives in the Keychain or Latchkey and the machine endpoint registry names it, never a repository file |
+| A caller credential for agents (`coordinator` or `lane`) | `scripts/policy-admin.py caller`; the token lives in the Keychain or Pistachio and the machine endpoint registry names it, never a repository file |
 | The project's own ACP client and checks | formal-project-bootstrap (`.agents/acp`, `acp-check`), which reports an ungoverned repository that builds as a failure with this command |
 | A board binding, if the project uses one | `.agents/board.env` in the project |
 

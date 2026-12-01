@@ -5314,18 +5314,20 @@ def _admin_command(arguments):
     return f"{prefix} {arguments}"
 
 
-# The secret manager's CLI, by every name it answers to: Latchkey is being renamed Pistachio and keeps
-# `latchkey` and `lk` as aliases (zachshallbetter/latchkey#123).
+# The secret manager's CLI, by every name it answers to: Pistachio, and its old name Latchkey, kept with `lk`
+# as aliases (zachshallbetter/latchkey#123).
 SECRET_RUNNERS = ("latchkey run", "lk run", "pistachio run")
 
 
 def _policy_command(arguments):
     """An owner command that writes a signed policy. Grants need only the admin token, but a policy write
     needs the signing key, which the grant prefix's env file does not supply: when the prefix runs through
-    Latchkey, the signing key's Latchkey reference goes in front so the printed command works as printed."""
+    Pistachio (or Latchkey, its old name), the signing key's reference goes in front, in the runner's own
+    scheme, so the printed command works as printed."""
     command = _admin_command(arguments)
     if command.startswith(SECRET_RUNNERS) and "ACP_POLICY_SIGNING_KEY=" not in command:
-        return "ACP_POLICY_SIGNING_KEY=latchkey://ACP_POLICY_SIGNING_KEY " + command
+        scheme = "pistachio://" if command.startswith("pistachio run") else "latchkey://"
+        return f"ACP_POLICY_SIGNING_KEY={scheme}ACP_POLICY_SIGNING_KEY " + command
     return command
 
 

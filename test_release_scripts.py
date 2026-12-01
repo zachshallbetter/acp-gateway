@@ -186,7 +186,7 @@ class BearerTests(unittest.TestCase):
         # Latchkey's scheme, and Pistachio's after the rename, are both references, never values.
         for scheme in ("latchkey://", "pistachio://"):
             with patch.dict(os.environ, {"ACP_GATEWAY_TOKEN": f"{scheme}acp-gateway/production/ACP_GATEWAY_TOKEN"}):
-                with self.assertRaisesRegex(Stop, "latchkey run --env-file"):
+                with self.assertRaisesRegex(Stop, "pistachio run --env-file"):
                     acp_ops.bearer("ACP_GATEWAY_TOKEN")
 
     def test_neither_source_names_the_fix(self):
@@ -246,7 +246,7 @@ class MigrationTests(unittest.TestCase):
         reference = "latchkey://acp-gateway/production/ACP_DATABASE_MIGRATION_URL"
         with patch.dict(os.environ, {"ACP_DATABASE_READ_URL": "", "ACP_DATABASE_MIGRATION_URL": reference}), \
                 patch.object(acp_ops, "run") as ran:
-            with self.assertRaisesRegex(Stop, "Latchkey reference.*latchkey run --env-file"):
+            with self.assertRaisesRegex(Stop, "Pistachio reference.*pistachio run --env-file"):
                 release.migration_state()
         ran.assert_not_called()
 
@@ -450,7 +450,7 @@ class ReleaseOrderTests(unittest.TestCase):
             self.run_release(step=step, owner=False)
         message = str(stopped.exception)
         self.assertIn("0004 are pending", message)
-        self.assertIn("ACP_DATABASE_MIGRATION_URL=latchkey://acp-gateway/development/ACP_DATABASE_MIGRATION_URL", message)
+        self.assertIn("ACP_DATABASE_MIGRATION_URL=pistachio://acp-gateway/development/ACP_DATABASE_MIGRATION_URL", message)
         self.assertIn("--work-item zachshallbetter/acp-gateway#1", message)
 
     def test_a_current_database_releases_without_the_owner_credential(self):
