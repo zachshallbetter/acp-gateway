@@ -80,6 +80,13 @@ def test_each_installation_reports_its_drift():
     assert entry["permissions_excess"] == []
 
 
+def test_the_checks_app_can_write_check_runs_and_nothing_else():
+    checks = json.loads((APP / "checks-manifest.json").read_text(encoding="utf-8"))
+    assert checks["default_permissions"] == {"metadata": "read", "checks": "write"}, checks["default_permissions"]
+    assert checks["default_events"] == [] and not checks["public"]
+    assert MANIFEST["default_permissions"]["checks"] == "read", "the evidence App stays read-only"
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:

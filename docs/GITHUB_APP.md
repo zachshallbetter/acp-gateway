@@ -114,6 +114,21 @@ creates the App from `manifest.json` in one step: POST the manifest to
 `POST /app-manifests/{code}/conversions` for the App ID and private key. Upload
 `logo.png` afterwards — the manifest has no logo field.
 
+## The checks App: ACP Local Gate
+
+Posting a check run needs `checks: write`, which the App above must never hold. A second App,
+created from `github-app/checks-manifest.json` with the same manifest flow, holds only
+`checks: write` and `metadata: read`. ACP uses it for one call: `POST /internal/ci-report` posts the
+`ACP local gate` check on the reported commit (#150). It cannot read or write contents, approve a
+policy or touch a pull request.
+
+1. Create it from `checks-manifest.json`, then install it on the private repositories whose pull
+   requests rely on the local gate.
+2. Store its credentials in Pistachio and set them on every host that serves ACP:
+   `ACP_CHECKS_APP_ID` (the numeric ID) and `ACP_CHECKS_PRIVATE_KEY` (the PEM key, as a literal value).
+3. Until both are set, reports are recorded and answered with `check.posted: false` and the missing
+   setting; sending the same report again once they are set posts the check.
+
 ## Rotating the private key
 
 Last rotated 2026-09-25 (current key `SHA256:zPKHPrmGF886yn0ZByo2lyEbxfVfgNWaCoOKc+l9ARs=`);

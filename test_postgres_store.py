@@ -301,16 +301,16 @@ class PostgresStoreTests(unittest.TestCase):
     def test_runtime_accepts_only_additive_newer_migrations(self):
         with psycopg.connect(DSN) as connection:
             connection.execute("INSERT INTO schema_migrations (version, checksum, applied_at, additive) "
-                               "VALUES (9, %s, CURRENT_TIMESTAMP, true)", ("a" * 64,))
+                               "VALUES (10, %s, CURRENT_TIMESTAMP, true)", ("a" * 64,))
         try:
             postgres_store.validate_schema()             # a newer, additive migration: still runs
             with psycopg.connect(DSN) as connection:
-                connection.execute("UPDATE schema_migrations SET additive = false WHERE version = 9")
+                connection.execute("UPDATE schema_migrations SET additive = false WHERE version = 10")
             with self.assertRaises(postgres_store.StorageError):
                 postgres_store.validate_schema()         # not additive: refuses
         finally:
             with psycopg.connect(DSN) as connection:
-                connection.execute("DELETE FROM schema_migrations WHERE version = 9")
+                connection.execute("DELETE FROM schema_migrations WHERE version = 10")
         postgres_store.validate_schema()
 
     def test_applied_migration_records_whether_it_is_additive(self):
@@ -393,6 +393,35 @@ class PostgresStoreTests(unittest.TestCase):
                     os.environ[key] = value
             gateway._DOCUMENTS.clear()
 
+    def test_ci_reports_keep_one_row_per_commit_and_command_and_record_the_check_once(self):
+        row = {"record_key": "f" * 64, "resource_owner": "example-org", "resource_name": "widget",
+               "ref": "refs/heads/feature", "sha": "a" * 40, "command": "make test", "exit_code": 0,
+               "duration_seconds": 12.5, "log_sha256": "c" * 64, "machine_id": "mac-1", "receipt_id": None,
+               "caller_kind": "lane", "caller_id": "lane-a", "check_run_id": None, "created_at": 1_800_000_000.0}
+        try:
+            with postgres_store.transaction() as store:
+                store.ci_report_insert(row)
+            with self.assertRaises(postgres_store.StorageError):
+                with postgres_store.transaction() as store:
+                    store.ci_report_insert(row)
+            with postgres_store.transaction() as store:
+                store.ci_report_set_check(row["record_key"], 7)
+                store.ci_report_set_check(row["record_key"], 8)       # a recorded check run is kept
+            with postgres_store.transaction() as store:
+                stored = store.ci_report_get(row["record_key"])
+            self.assertEqual((stored["check_run_id"], stored["exit_code"], stored["created_at"]),
+                             (7, 0, row["created_at"]))
+            for statement in ("UPDATE ci_reports SET exit_code = 1", "UPDATE ci_reports SET check_run_id = 9",
+                              "DELETE FROM ci_reports", "TRUNCATE ci_reports"):
+                with psycopg.connect(DSN) as connection, self.subTest(statement=statement):
+                    with self.assertRaises(psycopg.Error):
+                        connection.execute(statement)
+        finally:
+            with psycopg.connect(DSN) as connection:
+                connection.execute("ALTER TABLE ci_reports DISABLE TRIGGER ci_reports_append_only")
+                connection.execute("DELETE FROM ci_reports")
+                connection.execute("ALTER TABLE ci_reports ENABLE TRIGGER ci_reports_append_only")
+
     def test_signed_documents_cannot_be_rewritten_or_removed(self):
         for statement in ("UPDATE signed_documents SET written_by = 'x'", "DELETE FROM signed_documents",
                           "TRUNCATE signed_documents"):
@@ -426,7 +455,7 @@ class PostgresStoreTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
-        self.assertEqual([version for version, *_ in migration_files()], [1, 2, 3, 4, 5, 6, 7, 8])
+        self.assertEqual([version for version, *_ in migration_files()], [1, 2, 3, 4, 5, 6, 7, 8, 9])
         postgres_store.validate_schema()
 
 

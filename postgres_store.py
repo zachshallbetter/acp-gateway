@@ -915,6 +915,33 @@ class PostgresStore:
         if cursor.rowcount != 1:
             raise StorageError("metered action was recorded concurrently")
 
+    # ---------------------------------------------------------- local gate reports
+
+    _CI_REPORT_COLUMNS = ("record_key", "resource_owner", "resource_name", "ref", "sha", "command", "exit_code",
+                          "duration_seconds", "log_sha256", "machine_id", "receipt_id", "caller_kind",
+                          "caller_id", "check_run_id", "created_at")
+
+    def ci_report_get(self, key):
+        row = self.connection.execute(
+            "SELECT " + ", ".join(self._CI_REPORT_COLUMNS) + " FROM ci_reports WHERE record_key=%s", (key,)
+        ).fetchone()
+        return None if row is None else {**row, "created_at": _epoch(row["created_at"])}
+
+    def ci_report_insert(self, row):
+        values = [row[column] for column in self._CI_REPORT_COLUMNS]
+        values[self._CI_REPORT_COLUMNS.index("created_at")] = _timestamp(row["created_at"])
+        cursor = self.connection.execute(
+            "INSERT INTO ci_reports (" + ", ".join(self._CI_REPORT_COLUMNS) + ") VALUES ("
+            + ", ".join(["%s"] * len(values)) + ") ON CONFLICT (record_key) DO NOTHING", values)
+        if cursor.rowcount != 1:
+            raise StorageError("local gate report was recorded concurrently")
+
+    def ci_report_set_check(self, key, check_run_id):
+        """Record the check run posted for a report, once; a report that already has one keeps it."""
+        self.connection.execute(
+            "UPDATE ci_reports SET check_run_id=%s WHERE record_key=%s AND check_run_id IS NULL",
+            (check_run_id, key))
+
     def ledger_count(self, day, actions, owner=None, name=None, provider=None, distinct_sha=False,
                      project=None, reason_code=None):
         clauses, parameters = ["counted", "budget_day = %s", "action = ANY(%s)"], [day, list(actions)]

@@ -1102,10 +1102,24 @@ class MemoryLedger:
     tests and single-process tools do."""
 
     def __init__(self):
-        self.rows, self.grants, self.leases = {}, {}, {}
+        self.rows, self.grants, self.leases, self.ci_reports = {}, {}, {}, {}
 
     def ledger_get(self, key):
         return self.rows.get(key)
+
+    def ci_report_get(self, key):
+        row = self.ci_reports.get(key)
+        return dict(row) if row else None
+
+    def ci_report_insert(self, row):
+        if row["record_key"] in self.ci_reports:
+            raise ValueError("local gate report already exists")
+        self.ci_reports[row["record_key"]] = dict(row)
+
+    def ci_report_set_check(self, key, check_run_id):
+        row = self.ci_reports.get(key)
+        if row is not None and row.get("check_run_id") is None:
+            row["check_run_id"] = check_run_id
 
     def ledger_insert(self, row):
         if row["record_key"] in self.rows or any(r["request_id"] == row["request_id"] for r in self.rows.values()):

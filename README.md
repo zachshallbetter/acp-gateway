@@ -529,6 +529,27 @@ Provider reads go only to `api.github.com`, `api.vercel.com` and
 redirects. Railway queries are fixed and never read variables. The hook client
 contract is in [docs/METERED_ACTIONS.md](docs/METERED_ACTIONS.md).
 
+### Local gate reports: CI without hosted runners
+
+A private repository's pull requests carry the local gate's result instead of a GitHub-hosted run
+(#150, under #151). After the repository's documented gate passes or fails through the build register,
+a lane, a coordinator or the owner sends it with their own credential (the shared bearer is refused):
+
+```json
+POST /internal/ci-report
+{"repository": {"owner": "SnackStudio", "name": "peel"}, "ref": "refs/heads/feature", "sha": "<40 hex>",
+ "gate": {"command": "cargo test --workspace", "exit_code": 0, "duration_seconds": 412.5,
+          "log_sha256": "<64 hex>", "machine_id": "<host>", "receipt_id": "<register receipt>"}}
+```
+
+ACP checks that the credential covers the repository, that an active policy governs it, and that `sha`
+is the head of `ref` on GitHub (`REVISION_MISMATCH` otherwise). It cannot check the run itself, so the
+record and the check name who reported it. One append-only row is kept per commit and command
+(`ci_reports`): the same report again is answered from it (`replayed: true`), and a different exit code
+for the same commit and command is refused (`CI_REPORT_CONFLICT`). ACP then posts one completed
+`ACP local gate` check run through the checks-only App (see docs/GITHUB_APP.md); without it, or when
+GitHub does not answer, the answer says `check.posted: false` and the same report posts it later.
+
 ### Recovery is separate from containment
 
 A trust failure freezes protected actions. It never authorizes destructive
@@ -1391,6 +1412,8 @@ Everything above stays on the server. The instruction an agent needs is small:
 | `ACP_GATEWAY_TOKEN` | yes | Bearer token every caller must present. Startup fails without it. |
 | `ACP_GITHUB_APP_ID` | for App reads | The GitHub App's numeric ID. |
 | `ACP_GITHUB_PRIVATE_KEY` | for App reads | The App's PEM private key, as a literal env value (not a file path). |
+| `ACP_CHECKS_APP_ID` | for local gate checks | The checks-only App's numeric ID (`github-app/checks-manifest.json`; see docs/GITHUB_APP.md). Without it a local gate report is recorded but not posted. |
+| `ACP_CHECKS_PRIVATE_KEY` | for local gate checks | The checks-only App's PEM private key, as a literal env value. |
 | `ACP_PROJECT_ALLOWLIST` | no | Which boards may be read; see below. Defaults to empty: no board is readable until this is set. |
 | `ACP_GITHUB_INSTALLATIONS` | no | `owner:id,owner:id` — pin an owner to an installation, skipping discovery. Only needed to override. |
 | `ACP_GITHUB_INSTALLATION_ID` | no | Legacy single installation. Used as a fallback if the installation list can't be fetched, or when a call names no owner. |

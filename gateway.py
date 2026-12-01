@@ -345,20 +345,26 @@ def app_jwt():
     now = time.time()
     if _JWT["value"] and now < _JWT["expires"] - 60:
         return _JWT["value"]
+    _JWT.update(value=rs256_jwt(os.environ["ACP_GITHUB_APP_ID"], os.environ["ACP_GITHUB_PRIVATE_KEY"], now),
+                expires=now + JWT_TTL)
+    return _JWT["value"]
+
+
+def rs256_jwt(app_id, private_key, now):
+    """A GitHub App JWT signed with the App's private key (openssl; no crypto dependency)."""
     enc = lambda value: base64.urlsafe_b64encode(value).rstrip(b"=").decode()
     header = enc(b'{"alg":"RS256","typ":"JWT"}')
-    payload = enc(json.dumps({"iat": int(now) - 60, "exp": int(now) + JWT_TTL,
-                              "iss": os.environ["ACP_GITHUB_APP_ID"]}, separators=(",", ":")).encode())
+    payload = enc(json.dumps({"iat": int(now) - 60, "exp": int(now) + JWT_TTL, "iss": app_id},
+                             separators=(",", ":")).encode())
     signing = f"{header}.{payload}".encode()
     with tempfile.NamedTemporaryFile(mode="w", prefix="acp-key-", delete=False) as key:
-        os.chmod(key.name, 0o600); key.write(os.environ["ACP_GITHUB_PRIVATE_KEY"]); key.flush(); path = key.name
+        os.chmod(key.name, 0o600); key.write(private_key); key.flush(); path = key.name
     try:
         signature = subprocess.run(["openssl", "dgst", "-sha256", "-sign", path], input=signing,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout
     finally:
         os.unlink(path)
-    _JWT.update(value=signing.decode() + "." + enc(signature), expires=now + JWT_TTL)
-    return _JWT["value"]
+    return signing.decode() + "." + enc(signature)
 
 
 def app_api(path, method="GET"):
@@ -5619,6 +5625,160 @@ def posture_view(now=None):
     return body
 
 
+# ----------------------------------------------------------- local gate reports
+
+CI_REPORT_FIELDS = {"repository", "ref", "sha", "gate"}
+CI_GATE_FIELDS = {"command", "exit_code", "duration_seconds", "log_sha256", "machine_id", "receipt_id"}
+CI_REPORTERS = ("lane", "coordinator", "owner")
+CI_CHECK_NAME = "ACP local gate"
+CHECKS_SETTINGS = ("ACP_CHECKS_APP_ID", "ACP_CHECKS_PRIVATE_KEY")
+
+
+def checks_configured():
+    return all(os.getenv(name) for name in CHECKS_SETTINGS)
+
+
+def _ci_report_shape(body):
+    """The report, validated field by field. Every refusal names the field and the fix."""
+    def bad(field, detail, remedy):
+        raise TargetError(400, "INVALID_REQUEST", detail, remedy=remedy, field=field)
+    if not isinstance(body, dict) or set(body) - CI_REPORT_FIELDS:
+        bad(None, "Send {repository: {owner, name}, ref, sha, gate: {...}} and nothing else.",
+            "Fields: " + ", ".join(sorted(CI_REPORT_FIELDS)) + ".")
+    repo = body.get("repository")
+    if not isinstance(repo, dict) or set(repo) != {"owner", "name"} or \
+            not all(isinstance(repo[k], str) for k in repo) or not REPO_PATTERN_RE.match(f"{repo['owner']}/{repo['name']}"):
+        bad("repository", "repository must be {owner, name} naming a real repository.", "e.g. {\"owner\": "
+            "\"SnackStudio\", \"name\": \"peel\"}.")
+    if not isinstance(body.get("ref"), str) or not metering._valid_ref(body["ref"]):
+        bad("ref", "ref must be a full refs/heads/... name.", "Send the branch the gate ran on.")
+    if not isinstance(body.get("sha"), str) or not metering.FULL_SHA.match(body["sha"]):
+        bad("sha", "sha must be the full commit id the gate ran on.", "Send git rev-parse HEAD from the run.")
+    gate = body.get("gate")
+    if not isinstance(gate, dict) or set(gate) - CI_GATE_FIELDS:
+        bad("gate", "gate must be {command, exit_code, duration_seconds, log_sha256, machine_id, receipt_id?}.",
+            "Send what the build register recorded for the run.")
+    if not isinstance(gate.get("command"), str) or not 1 <= len(gate["command"].strip()) <= 512:
+        bad("gate.command", "gate.command must be the gate's command, 1 to 512 characters.",
+            "Send the documented local gate command exactly as run.")
+    code = gate.get("exit_code")
+    if not isinstance(code, int) or isinstance(code, bool) or not 0 <= code <= 255:
+        bad("gate.exit_code", "gate.exit_code must be the command's exit status, 0 to 255.", "0 means it passed.")
+    took = gate.get("duration_seconds")
+    if not isinstance(took, (int, float)) or isinstance(took, bool) or not 0 <= took <= 86400:
+        bad("gate.duration_seconds", "gate.duration_seconds must be 0 to 86400.", "Send the run's wall-clock time.")
+    if not isinstance(gate.get("log_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", gate["log_sha256"]):
+        bad("gate.log_sha256", "gate.log_sha256 must be the SHA-256 of the run's output, 64 hex characters.",
+            "shasum -a 256 <log>.")
+    if not isinstance(gate.get("machine_id"), str) or not 1 <= len(gate["machine_id"]) <= 128:
+        bad("gate.machine_id", "gate.machine_id must name the machine, 1 to 128 characters.",
+            "The register supplies it.")
+    receipt = gate.get("receipt_id")
+    if receipt is not None and (not isinstance(receipt, str) or not 1 <= len(receipt) <= 128):
+        bad("gate.receipt_id", "gate.receipt_id must be the register's receipt id, 1 to 128 characters.",
+            "Leave it out when the run had no receipt.")
+    return repo["owner"], repo["name"], body["ref"], body["sha"], gate
+
+
+def report_ci(body, caller, now, ledger, head_sha_of, post_check):
+    """Record a local gate result for the exact commit at a branch head, and post it as a check run.
+
+    ACP verifies the caller's scope, the repository's policy and that `sha` is the branch head on GitHub. It
+    cannot verify the run, so the record and the check say who reported it. head_sha_of(owner, name, ref) is
+    the branch head or None; post_check(row) returns the check run id.
+    """
+    owner, name, ref, sha, gate = _ci_report_shape(body)
+    if not caller or caller.get("kind") not in CI_REPORTERS:
+        raise TargetError(403, "CALLER_REQUIRED",
+                          "A local gate result is reported by a lane, a coordinator or the owner, not the shared "
+                          "bearer, so the record can say who reported it.",
+                          remedy="Send your lane or coordinator credential (scripts/policy-admin.py caller).")
+    if not caller_covers(caller, owner, name):
+        raise TargetError(403, "CALLER_OUT_OF_SCOPE", f"Your credential does not cover {owner}/{name}.",
+                          remedy="Report from the lane or coordinator that works in this repository.")
+    registry = policy_registry()
+    governed = None if registry["error"] else match_policy(registry, {"owner": owner, "name": name})
+    if not governed or governed["state"] != "ACTIVE":
+        raise TargetError(404, "REPOSITORY_NOT_GOVERNED", f"No active ACP policy governs {owner}/{name}.",
+                          remedy="The owner enrolls it (scripts/policy-admin.py enroll OWNER/NAME --apply).")
+    if ledger is None:
+        raise TargetError(503, "REPORT_STORE_UNAVAILABLE",
+                          "This ACP deployment has no shared store (file storage), so it cannot keep the record.",
+                          remedy="Send the report to the ACP endpoint that runs on PostgreSQL.")
+    head = head_sha_of(owner, name, ref)
+    if head != sha:
+        raise TargetError(409, "REVISION_MISMATCH",
+                          f"{ref} on GitHub is at {head or 'no commit'}, not {sha}: a report is only for the commit "
+                          "a branch points at.",
+                          remedy="Push the commit you tested, or run the gate again on the branch head, then report.",
+                          observed_revision=head)
+    key = metering.record_key("ci_report", owner.lower(), name.lower(), sha, gate["command"])
+    row = ledger.ci_report_get(key)
+    replayed = row is not None
+    if row is not None and row["exit_code"] != gate["exit_code"]:
+        raise TargetError(409, "CI_REPORT_CONFLICT",
+                          f"This commit's {gate['command']!r} was already reported with exit code "
+                          f"{row['exit_code']}; a report is never overwritten.",
+                          remedy="Fix the cause and report the new commit's run.")
+    if row is None:
+        row = {"record_key": key, "resource_owner": owner.lower(), "resource_name": name.lower(), "ref": ref,
+               "sha": sha, "command": gate["command"], "exit_code": gate["exit_code"],
+               "duration_seconds": float(gate["duration_seconds"]), "log_sha256": gate["log_sha256"],
+               "machine_id": gate["machine_id"], "receipt_id": gate.get("receipt_id"),
+               "caller_kind": caller["kind"], "caller_id": caller["id"], "check_run_id": None, "created_at": now}
+        ledger.ci_report_insert(row)
+    if row.get("check_run_id"):
+        check = {"posted": True, "check_run_id": row["check_run_id"]}
+    elif not checks_configured():
+        check = {"posted": False, "missing_setting": " and ".join(CHECKS_SETTINGS),
+                 "detail": "The checks App is not configured, so the result is recorded but not shown on GitHub. "
+                           "Only the owner can fix this; report again once it is set and the check is posted."}
+    else:
+        try:
+            check_run_id = post_check(row)
+        except (GatewayError, HTTPError, OSError, ValueError, KeyError) as exc:
+            # Recorded either way; the check is posted when the same report is sent again.
+            check = {"posted": False, "detail": f"GitHub refused or did not answer ({type(exc).__name__}). "
+                                                "Report the same result again to post it."}
+        else:
+            ledger.ci_report_set_check(key, check_run_id)
+            check = {"posted": True, "check_run_id": check_run_id}
+    return {"recorded": True, "replayed": replayed, "record_key": key, "repository": f"{owner}/{name}",
+            "ref": ref, "sha": sha, "conclusion": "success" if row["exit_code"] == 0 else "failure",
+            "reported_by": {"kind": row["caller_kind"], "id": row["caller_id"]}, "check": check}
+
+
+def post_ci_check(row):
+    """Post one completed `ACP local gate` check run for a report through the checks-only App."""
+    jwt = rs256_jwt(os.environ["ACP_CHECKS_APP_ID"], os.environ["ACP_CHECKS_PRIVATE_KEY"], time.time())
+    owner, name = row["resource_owner"], row["resource_name"]
+
+    def call(path, auth, method="GET", body=None):
+        request = Request("https://api.github.com" + path, method=method,
+                          data=json.dumps(body).encode() if body is not None else None,
+                          headers={"Authorization": auth, "Accept": "application/vnd.github+json",
+                                   "User-Agent": "acp-gateway", "Content-Type": "application/json"})
+        with urlopen(request, timeout=10) as response:
+            return json.load(response)
+
+    installation = call(f"/repos/{owner}/{name}/installation", "Bearer " + jwt)["id"]
+    token = call(f"/app/installations/{int(installation)}/access_tokens", "Bearer " + jwt, "POST")["token"]
+    passed = row["exit_code"] == 0
+    summary = (f"Reported by {row['caller_kind']} {row['caller_id']}, not run by ACP. ACP verified the reporter's "
+               f"scope and that {row['sha'][:12]} is the head of {row['ref']}.\n\n"
+               f"- Command: `{row['command']}`\n- Exit code: {row['exit_code']}\n"
+               f"- Duration: {row['duration_seconds']:.0f}s\n- Machine: {row['machine_id']}\n"
+               f"- Log SHA-256: `{row['log_sha256']}`" + (f"\n- Register receipt: {row['receipt_id']}"
+                                                         if row.get("receipt_id") else ""))
+    run = call(f"/repos/{owner}/{name}/check-runs", "token " + token, "POST",
+               {"name": CI_CHECK_NAME, "head_sha": row["sha"], "status": "completed",
+                "conclusion": "success" if passed else "failure", "external_id": row["record_key"],
+                "output": {"title": "Local gate passed" if passed else "Local gate failed", "summary": summary}})
+    if not isinstance(run.get("id"), int) or isinstance(run["id"], bool) or run["id"] <= 0:
+        raise ValueError("the check run response has no id")
+    return run["id"]
+
+
 ENDPOINTS = {
     "GET /health": "liveness; unauthenticated",
     "GET /notice?owner=&name=": "is this resource governed, and are controlled operations permitted; "
@@ -5637,6 +5797,8 @@ ENDPOINTS = {
     "POST /internal/recover": "administrative containment and recovery (administrative credential)",
     "GET /internal/security-state?owner=&name=": "containment state of one resource (administrative credential)",
     "POST /internal/report": "submit security telemetry; records, never authorizes",
+    "POST /internal/ci-report": "record a local gate result for a branch head and post it as a check run; "
+                                "lane, coordinator or owner credential",
     "POST /internal/integrity/snapshot": "report observed workspace state against the protected manifest",
     "GET /internal/security/integrity?owner=&name=": "expected vs observed artifact state (admin)",
     "GET /internal/security/status": "policy, authority, provider and containment health (admin)",
@@ -5997,7 +6159,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return integrity_view(owner, name)
             raise TargetError(404, "NOT_FOUND", f"No route {route}.", endpoints=ENDPOINTS)
         if route in ("/internal/authorize", "/internal/recover", "/internal/recovery/complete",
-                     "/internal/verify-capability", "/internal/report",
+                     "/internal/verify-capability", "/internal/report", "/internal/ci-report",
                      "/internal/integrity/snapshot", "/internal/subagent/release", "/internal/budget/grant",
                      "/internal/posture/refresh", "/internal/documents"):
             raise TargetError(405, "METHOD_NOT_ALLOWED", f"{route} is a POST.",
@@ -6054,6 +6216,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             if route == "/internal/report":
                 self.reply(200, report_event(self.json_body(event=True), caller=caller_for(self)))
+                return
+            if route == "/internal/ci-report":
+                token_for = lambda owner: owner_token(owner)[0]
+                self.reply(200, report_ci(self.json_body(), caller_for(self), time.time(), store_ledger(),
+                                          lambda o, n, ref: providers._github_ref_sha(o, n, ref, token_for,
+                                                                                      providers._fetch),
+                                          post_ci_check))
                 return
             if route == "/internal/integrity/snapshot":
                 self.reply(200, integrity_snapshot(self.json_body(snapshot=True),
