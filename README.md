@@ -385,7 +385,10 @@ A repository opts in by listing the first three in its policy's
    (`BUILD_PACED`), a burst of `burst_builds` in `burst_minutes`
    (`BUILD_BURST`) or a service with `per_provider_concurrent` builds running
    (`SERVICE_AT_CAPACITY`) is answered `REVERIFY_REQUIRED` with `retry_after`
-   seconds: commit locally, keep working, push once later;
+   seconds: commit locally, keep working, push once later. When the push is
+   also over a budget, the paced answer names that refusal (`after_pacing`)
+   and its `retry_after` runs to the budget reset, so waiting out the pacing
+   never meets a second refusal unannounced;
 6. counts the builds against today's budget (UTC) for each provider project
    (a Vercel project, a Railway project, or one repository's workflow: a path such as
    `.github/workflows/ci.yml` names a file in many repositories, so each repository's
