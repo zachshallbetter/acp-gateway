@@ -141,9 +141,22 @@ def owner_command(argv: list | None = None) -> str:
     prefix = os.environ.get("ACP_GRANT_COMMAND_PREFIX", "").strip()
     if prefix:
         return f"{prefix} {rest}".rstrip()
+    env_file = checkout_file(".env.local") or HERE / ".env.local"
+    python = checkout_file(".venv/bin/python") or Path(sys.executable)
     return ("ACP_POLICY_SIGNING_KEY=pistachio://ACP_POLICY_SIGNING_KEY pistachio run --env-file "
-            f"{shlex.quote(str(HERE / '.env.local'))} -- {shlex.quote(str(HERE / '.venv/bin/python'))} "
+            f"{shlex.quote(str(env_file))} -- {shlex.quote(str(python))} "
             f"{shlex.quote(str(HERE / 'scripts/policy-admin.py'))} {rest}").rstrip()
+
+
+def checkout_file(relative: str) -> Path | None:
+    """`relative` in this checkout, else in the main checkout when this is a linked worktree (which has no
+    .env.local or .venv of its own), else None."""
+    candidates = [HERE / relative]
+    common = subprocess.run(["git", "-C", str(HERE), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                            capture_output=True, text=True)
+    if common.returncode == 0 and common.stdout.strip():
+        candidates.append(Path(common.stdout.strip()).parent / relative)
+    return next((path for path in candidates if path.exists()), None)
 
 
 def keychain(account: str) -> str:
