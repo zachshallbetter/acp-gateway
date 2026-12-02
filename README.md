@@ -1746,7 +1746,11 @@ python3 test_gateway_metering.py
 python3 test_providers.py
 python3 test_release_scripts.py
 python3 test_policy_admin.py
+python3 test_gateway_ci_reports.py
 ```
+
+`.agents/project/ci.json` declares the same set as the `fast` gate, which ACP queues for this repository's
+pull requests and a CI runner runs (`reg ci-worker`).
 
 Self-contained — mocks the GitHub calls, no network or real credentials
 needed.
