@@ -1009,13 +1009,16 @@ def advise(ledger, limits, metered, claim, context, action, building, capacity, 
                                     "the merge be the one build.")
     sha, ref = context.get("new_sha"), context.get("ref")
     other_refs = [r for r in ledger.ledger_sha_refs(list(HOSTED), owner, name, sha) if r != ref] if sha else []
+    merging = action == "production_merge"
     if other_refs:
-        recommend("SAME_COMMIT", f"This commit was already built as {', '.join(other_refs)}: pushing the same commit "
-                                 "under another branch builds it again.")
+        recommend("SAME_COMMIT", f"This commit was already built as {', '.join(other_refs)}: " + (
+            f"merging it into {branch} builds it again there; bundle merges so each production build carries "
+            "more than one change." if merging else "pushing the same commit under another branch builds it again."))
     if len(building) > 1:
-        recommend("MULTI_SERVICE", "This push starts " + str(len(building)) + " builds (" +
-                  ", ".join(f"{b['provider']} {b['project']}" for b in building) + "): batch commits so each "
-                  "push is worth all of them.")
+        recommend("MULTI_SERVICE", ("This merge starts " if merging else "This push starts ") + str(len(building)) + " builds (" +
+                  ", ".join(f"{b['provider']} {b['project']}" for b in building) + "): " +
+                  ("bundle changes so each merge is worth all of them." if merging
+                   else "batch commits so each push is worth all of them."))
     hb = limits["hosted_build"]
     service = []
     for provider in sorted({b["provider"] for b in building}):

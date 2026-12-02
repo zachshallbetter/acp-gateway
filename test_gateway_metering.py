@@ -433,6 +433,20 @@ def test_advice_names_previews_repeat_commits_and_batching():
         assert usage["used_today"] == 3 and usage["builds_last_30m"] == 3 and usage["last_build_seconds_ago"] == 600
 
 
+def test_a_merge_of_a_commit_built_on_its_branch_is_described_as_a_merge():
+    with env():
+        fresh()
+        ledger = metering.MemoryLedger()
+        decide(request(sha="4" * 40), ledger, caller=LANE, provide=evidence(builds=[SITE]))
+        merged = decide(request("production_merge", ref="refs/heads/main", sha="4" * 40), ledger,
+                        caller=COORDINATOR, provide=evidence(builds=[SITE, RAILWAY_API]))
+        texts = {r["code"]: r["text"] for r in merged["advice"]["recommendations"]}
+        assert "merging it into main builds it again there" in texts["SAME_COMMIT"], texts
+        assert "pushing" not in texts["SAME_COMMIT"], texts["SAME_COMMIT"]
+        assert texts["MULTI_SERVICE"].startswith("This merge starts 2 builds"), texts["MULTI_SERVICE"]
+        assert "each merge is worth all of them" in texts["MULTI_SERVICE"], texts["MULTI_SERVICE"]
+
+
 def test_a_budget_refusal_says_who_used_the_scope():
     with env(limits={"hosted_build": {"per_provider_per_day": {"vercel": 1}}}):
         fresh()
