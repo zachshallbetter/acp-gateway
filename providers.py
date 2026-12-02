@@ -944,6 +944,21 @@ def _github_ref_sha(owner, name, ref, token_for, fetch):
     return sha
 
 
+def github_commit_tree(owner, name, sha, token_for, fetch=_fetch):
+    """The tree id of a commit (GET /git/commits/{sha}), or None when GitHub has no such commit. A commit's tree
+    never changes, so this is what a CI result is keyed by."""
+    try:
+        raw = _github(f"/repos/{quote(owner)}/{quote(name)}/git/commits/{quote(sha)}", token_for, owner, fetch)
+    except ProviderError as exc:
+        if exc.detail in ("HTTP 404", "HTTP 422"):
+            return None
+        raise
+    tree = _need("github_actions", _need("github_actions", raw, "tree", dict, "commit"), "sha", str, "commit.tree")
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", tree):
+        raise ProviderError("github_actions", "DIVERGED", "commit.tree.sha is not an object id")
+    return tree
+
+
 def github_repository_public(owner, name, token_for, now=None, fetch=_fetch):
     """Whether GitHub serves the repository as public. Its standard hosted runners are free there, so their runs cost
     nothing to count. Cached like other settings: visibility rarely changes."""

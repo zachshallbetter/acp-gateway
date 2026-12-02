@@ -14,8 +14,8 @@ from test_gateway_metering import COORDINATOR, LANE, NOW, OWNER, REPO, SHA, SHA2
 CHECKS = {"ACP_CHECKS_APP_ID": "12345", "ACP_CHECKS_PRIVATE_KEY": "not-a-real-key"}
 
 
-def body(**gate):
-    return {"repository": {"owner": OWNER, "name": REPO}, "ref": "refs/heads/feature", "sha": SHA,
+def body(sha=SHA, **gate):
+    return {"repository": {"owner": OWNER, "name": REPO}, "ref": "refs/heads/feature", "sha": sha,
             "gate": {"command": "cargo test --workspace", "exit_code": 0, "duration_seconds": 412.5,
                      "log_sha256": "c" * 64, "machine_id": "mac-1", "receipt_id": "r-77", **gate}}
 
@@ -33,9 +33,12 @@ class Posts:
         return self.answer
 
 
-def report(payload, caller=LANE, ledger=None, head=SHA, post=None):
+TREE = "f" * 40
+
+
+def report(payload, caller=LANE, ledger=None, head=SHA, post=None, tree=TREE):
     return gateway.report_ci(payload, caller, NOW, metering.MemoryLedger() if ledger is None else ledger,
-                             lambda owner, name, ref: head, post or Posts())
+                             lambda owner, name, ref: head, post or Posts(), lambda owner, name, sha: tree)
 
 
 def refused(code, *args, **kwargs):
@@ -61,12 +64,55 @@ def test_a_passing_report_is_recorded_and_posted_as_a_check():
         assert post.rows[0]["exit_code"] == 0 and post.rows[0]["command"] == "cargo test --workspace"
 
 
-def test_the_record_key_is_the_commit_and_command_only():
-    key = metering.record_key("ci_report", OWNER.lower(), REPO.lower(), SHA, "cargo test --workspace")
+def test_the_result_key_is_the_tree_the_gate_and_the_toolchain():
+    key = metering.record_key("ci_result", OWNER.lower(), REPO.lower(), TREE, "cargo test --workspace", "")
     with env(**CHECKS):
         fresh()
-        assert report(body())["record_key"] == key
+        assert report(body())["record_key"] == key, "without a gate name, the command names the gate"
         assert report(body(duration_seconds=1, log_sha256="d" * 64, machine_id="mac-2"))["record_key"] == key
+        named = metering.record_key("ci_result", OWNER.lower(), REPO.lower(), TREE, "full", "a" * 64)
+        assert report(body(name="full", toolchain_sha256="a" * 64))["record_key"] == named
+
+
+def test_a_squash_merge_with_the_same_tree_reuses_the_pass_and_a_toolchain_change_does_not():
+    with env(**CHECKS):
+        fresh()
+        ledger = metering.MemoryLedger()
+        first = report(body(name="full", toolchain_sha256="a" * 64), ledger=ledger)
+        squashed = report(body(name="full", toolchain_sha256="a" * 64, sha=SHA2), ledger=ledger, head=SHA2)
+        assert squashed["replayed"] and squashed["record_key"] == first["record_key"], squashed
+        changed = report(body(name="full", toolchain_sha256="b" * 64, sha=SHA2), ledger=ledger, head=SHA2)
+        assert not changed["replayed"], "a different toolchain is a different result"
+        other_tree = report(body(name="full", toolchain_sha256="a" * 64), ledger=ledger, tree="e" * 40)
+        assert not other_tree["replayed"]
+
+
+def test_the_lookup_answers_whether_a_tree_already_passed():
+    with env(**CHECKS):
+        fresh()
+        ledger = metering.MemoryLedger()
+        query = {"owner": OWNER, "name": REPO, "tree": TREE, "gate": "full", "toolchain": "a" * 64}
+        assert gateway.ci_result_view(query, LANE, ledger)["passed"] is False
+        report(body(name="full", toolchain_sha256="a" * 64, exit_code=1), ledger=ledger)
+        assert gateway.ci_result_view(query, LANE, ledger)["passed"] is False, "a failure is not a pass"
+        report(body(name="full", toolchain_sha256="a" * 64, sha=SHA2), ledger=ledger, head=SHA2, tree="e" * 40)
+        later = dict(query, tree="e" * 40)
+        seen = gateway.ci_result_view(later, LANE, ledger)
+        assert seen["passed"] and seen["result"]["sha"] == SHA2 and seen["result"]["source"] == "reported", seen
+        for bad in ({"tree": "abc"}, {"gate": "Full"}, {"toolchain": "zz"}, {"owner": ""}):
+            try:
+                gateway.ci_result_view(dict(query, **bad), LANE, ledger)
+            except gateway.TargetError as exc:
+                assert exc.status == 400, (bad, exc)
+            else:
+                raise AssertionError(f"expected 400 for {bad}")
+        outsider = {"kind": "lane", "id": "x", "repos": [f"{OWNER}/other"]}
+        try:
+            gateway.ci_result_view(query, outsider, ledger)
+        except gateway.TargetError as exc:
+            assert exc.code == "CALLER_OUT_OF_SCOPE"
+        else:
+            raise AssertionError("an out-of-scope caller cannot read results")
 
 
 def test_the_same_report_again_is_answered_from_the_record_and_never_posted_twice():
@@ -125,7 +171,7 @@ def test_an_ungoverned_repository_or_a_store_less_deployment_is_refused():
         anyone = {"kind": "coordinator", "id": "coord", "repos": [f"{OWNER}/*"]}
         refused("REPOSITORY_NOT_GOVERNED", payload, caller=anyone)
         try:
-            gateway.report_ci(body(), LANE, NOW, None, lambda *a: SHA, Posts())
+            gateway.report_ci(body(), LANE, NOW, None, lambda *a: SHA, Posts(), lambda *a: TREE)
         except gateway.TargetError as exc:
             assert exc.code == "REPORT_STORE_UNAVAILABLE" and exc.status == 503
         else:
@@ -138,7 +184,8 @@ def test_malformed_reports_name_the_field():
         cases = {"ref": dict(ref="feature"), "sha": dict(sha="abc"), "gate.exit_code": dict(exit_code=True),
                  "gate.log_sha256": dict(log_sha256="xyz"), "gate.command": dict(command=" "),
                  "gate.duration_seconds": dict(duration_seconds=-1), "gate.machine_id": dict(machine_id=""),
-                 "gate.receipt_id": dict(receipt_id=7)}
+                 "gate.receipt_id": dict(receipt_id=7), "gate.name": dict(name="Full"),
+                 "gate.toolchain_sha256": dict(toolchain_sha256="xyz")}
         for field, change in cases.items():
             payload = body()
             if field in ("ref", "sha"):

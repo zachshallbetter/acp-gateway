@@ -919,7 +919,8 @@ class PostgresStore:
 
     _CI_REPORT_COLUMNS = ("record_key", "resource_owner", "resource_name", "ref", "sha", "command", "exit_code",
                           "duration_seconds", "log_sha256", "machine_id", "receipt_id", "caller_kind",
-                          "caller_id", "check_run_id", "created_at")
+                          "caller_id", "check_run_id", "created_at", "tree_sha", "gate_name", "toolchain_digest",
+                          "source", "job_id")
 
     def ci_report_get(self, key):
         row = self.connection.execute(
@@ -935,6 +936,15 @@ class PostgresStore:
             + ", ".join(["%s"] * len(values)) + ") ON CONFLICT (record_key) DO NOTHING", values)
         if cursor.rowcount != 1:
             raise StorageError("local gate report was recorded concurrently")
+
+    def ci_result_lookup(self, owner, name, tree_sha, gate_name, toolchain_digest):
+        """The passing result for this tree, gate and toolchain, or None (the earliest, so it never moves)."""
+        row = self.connection.execute(
+            "SELECT " + ", ".join(self._CI_REPORT_COLUMNS) + " FROM ci_reports WHERE resource_owner=%s AND "
+            "resource_name=%s AND tree_sha=%s AND gate_name=%s AND toolchain_digest IS NOT DISTINCT FROM %s AND "
+            "exit_code=0 ORDER BY created_at, record_key LIMIT 1",
+            (owner.lower(), name.lower(), tree_sha, gate_name, toolchain_digest)).fetchone()
+        return None if row is None else {**row, "created_at": _epoch(row["created_at"])}
 
     def ci_report_set_check(self, key, check_run_id):
         """Record the check run posted for a report, once; a report that already has one keeps it."""

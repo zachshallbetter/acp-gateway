@@ -1143,6 +1143,14 @@ class MemoryLedger:
             raise ValueError("local gate report already exists")
         self.ci_reports[row["record_key"]] = dict(row)
 
+    def ci_result_lookup(self, owner, name, tree_sha, gate_name, toolchain_digest):
+        rows = sorted((r for r in self.ci_reports.values()
+                       if r["resource_owner"] == owner.lower() and r["resource_name"] == name.lower()
+                       and r.get("tree_sha") == tree_sha and r.get("gate_name") == gate_name
+                       and r.get("toolchain_digest") == toolchain_digest and r["exit_code"] == 0),
+                      key=lambda r: (r["created_at"], r["record_key"]))
+        return dict(rows[0]) if rows else None
+
     def ci_report_set_check(self, key, check_run_id):
         row = self.ci_reports.get(key)
         if row is not None and row.get("check_run_id") is None:

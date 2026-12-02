@@ -301,16 +301,16 @@ class PostgresStoreTests(unittest.TestCase):
     def test_runtime_accepts_only_additive_newer_migrations(self):
         with psycopg.connect(DSN) as connection:
             connection.execute("INSERT INTO schema_migrations (version, checksum, applied_at, additive) "
-                               "VALUES (10, %s, CURRENT_TIMESTAMP, true)", ("a" * 64,))
+                               "VALUES (11, %s, CURRENT_TIMESTAMP, true)", ("a" * 64,))
         try:
             postgres_store.validate_schema()             # a newer, additive migration: still runs
             with psycopg.connect(DSN) as connection:
-                connection.execute("UPDATE schema_migrations SET additive = false WHERE version = 10")
+                connection.execute("UPDATE schema_migrations SET additive = false WHERE version = 11")
             with self.assertRaises(postgres_store.StorageError):
                 postgres_store.validate_schema()         # not additive: refuses
         finally:
             with psycopg.connect(DSN) as connection:
-                connection.execute("DELETE FROM schema_migrations WHERE version = 10")
+                connection.execute("DELETE FROM schema_migrations WHERE version = 11")
         postgres_store.validate_schema()
 
     def test_applied_migration_records_whether_it_is_additive(self):
@@ -397,7 +397,9 @@ class PostgresStoreTests(unittest.TestCase):
         row = {"record_key": "f" * 64, "resource_owner": "example-org", "resource_name": "widget",
                "ref": "refs/heads/feature", "sha": "a" * 40, "command": "make test", "exit_code": 0,
                "duration_seconds": 12.5, "log_sha256": "c" * 64, "machine_id": "mac-1", "receipt_id": None,
-               "caller_kind": "lane", "caller_id": "lane-a", "check_run_id": None, "created_at": 1_800_000_000.0}
+               "caller_kind": "lane", "caller_id": "lane-a", "check_run_id": None, "created_at": 1_800_000_000.0,
+               "tree_sha": "b" * 40, "gate_name": "full", "toolchain_digest": "d" * 64, "source": "reported",
+               "job_id": None}
         try:
             with postgres_store.transaction() as store:
                 store.ci_report_insert(row)
@@ -411,7 +413,12 @@ class PostgresStoreTests(unittest.TestCase):
                 stored = store.ci_report_get(row["record_key"])
             self.assertEqual((stored["check_run_id"], stored["exit_code"], stored["created_at"]),
                              (7, 0, row["created_at"]))
+            with postgres_store.transaction() as store:
+                found = store.ci_result_lookup("Example-Org", "widget", "b" * 40, "full", "d" * 64)
+                self.assertEqual(found["record_key"], row["record_key"])
+                self.assertIsNone(store.ci_result_lookup("example-org", "widget", "b" * 40, "full", "e" * 64))
             for statement in ("UPDATE ci_reports SET exit_code = 1", "UPDATE ci_reports SET check_run_id = 9",
+                              "UPDATE ci_reports SET tree_sha = repeat('c', 40)",
                               "DELETE FROM ci_reports", "TRUNCATE ci_reports"):
                 with psycopg.connect(DSN) as connection, self.subTest(statement=statement):
                     with self.assertRaises(psycopg.Error):
@@ -455,7 +462,7 @@ class PostgresStoreTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
-        self.assertEqual([version for version, *_ in migration_files()], [1, 2, 3, 4, 5, 6, 7, 8, 9])
+        self.assertEqual([version for version, *_ in migration_files()], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
         postgres_store.validate_schema()
 
 

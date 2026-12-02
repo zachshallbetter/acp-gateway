@@ -553,9 +553,14 @@ POST /internal/ci-report
 
 ACP checks that the credential covers the repository, that an active policy governs it, and that `sha`
 is the head of `ref` on GitHub (`REVISION_MISMATCH` otherwise). It cannot check the run itself, so the
-record and the check name who reported it. One append-only row is kept per commit and command
-(`ci_reports`): the same report again is answered from it (`replayed: true`), and a different exit code
-for the same commit and command is refused (`CI_REPORT_CONFLICT`). ACP then posts one completed
+record and the check name who reported it. A result is keyed by what was tested: the commit's **tree**
+(read from GitHub, never taken from the caller), the gate (`gate.name` from `.agents/project/ci.json`, else
+the command) and `gate.toolchain_sha256`, a digest of the declared toolchain (#163). A squash merge or a
+rebase with the same tree is the same result, so it is answered from the record (`replayed: true`) and not
+run again; a toolchain change is a new result. One append-only row is kept per key (`ci_reports`), and a
+different exit code for the same key is refused (`CI_REPORT_CONFLICT`).
+`GET /internal/ci-results?owner=&name=&tree=&gate=&toolchain=` answers whether a pass exists, which
+`acp gate` asks before it runs. ACP then posts one completed
 `ACP local gate` check run through the checks-only App (see docs/GITHUB_APP.md); without it, or when
 GitHub does not answer, the answer says `check.posted: false` and the same report posts it later.
 

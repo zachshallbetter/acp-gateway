@@ -5628,7 +5628,8 @@ def posture_view(now=None):
 # ----------------------------------------------------------- local gate reports
 
 CI_REPORT_FIELDS = {"repository", "ref", "sha", "gate"}
-CI_GATE_FIELDS = {"command", "exit_code", "duration_seconds", "log_sha256", "machine_id", "receipt_id"}
+CI_GATE_FIELDS = {"command", "exit_code", "duration_seconds", "log_sha256", "machine_id", "receipt_id", "name",
+                  "toolchain_sha256"}
 CI_REPORTERS = ("lane", "coordinator", "owner")
 CI_CHECK_NAME = "ACP local gate"
 CHECKS_SETTINGS = ("ACP_CHECKS_APP_ID", "ACP_CHECKS_PRIVATE_KEY")
@@ -5677,10 +5678,24 @@ def _ci_report_shape(body):
     if receipt is not None and (not isinstance(receipt, str) or not 1 <= len(receipt) <= 128):
         bad("gate.receipt_id", "gate.receipt_id must be the register's receipt id, 1 to 128 characters.",
             "Leave it out when the run had no receipt.")
+    if gate.get("name") is not None and (not isinstance(gate["name"], str)
+                                         or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,39}", gate["name"])):
+        bad("gate.name", "gate.name must be the gate's name from .agents/project/ci.json.", "e.g. \"fast\".")
+    if gate.get("toolchain_sha256") is not None and (not isinstance(gate["toolchain_sha256"], str) or
+                                                     not re.fullmatch(r"[0-9a-f]{64}", gate["toolchain_sha256"])):
+        bad("gate.toolchain_sha256", "gate.toolchain_sha256 must be 64 hex characters.",
+            "The client computes it from ci.json's toolchain; leave it out when the gate declares none.")
     return repo["owner"], repo["name"], body["ref"], body["sha"], gate
 
 
-def report_ci(body, caller, now, ledger, head_sha_of, post_check):
+def ci_result_key(owner, name, tree_sha, gate):
+    """A result's identity: what was tested (the tree), which gate (its name, else its command) and against which
+    toolchain. A squash merge or a rebase with the same tree has the same key, so a pass is not run again."""
+    return metering.record_key("ci_result", owner.lower(), name.lower(), tree_sha, gate.get("name") or gate["command"],
+                               gate.get("toolchain_sha256") or "")
+
+
+def report_ci(body, caller, now, ledger, head_sha_of, post_check, tree_of=None):
     """Record a local gate result for the exact commit at a branch head, and post it as a check run.
 
     ACP verifies the caller's scope, the repository's policy and that `sha` is the branch head on GitHub. It
@@ -5712,20 +5727,26 @@ def report_ci(body, caller, now, ledger, head_sha_of, post_check):
                           "a branch points at.",
                           remedy="Push the commit you tested, or run the gate again on the branch head, then report.",
                           observed_revision=head)
-    key = metering.record_key("ci_report", owner.lower(), name.lower(), sha, gate["command"])
+    tree = tree_of(owner, name, sha) if tree_of else None
+    if not tree:
+        raise UpstreamError(502, "TREE_UNAVAILABLE", f"GitHub did not return the tree of {sha[:12]}.",
+                            remedy="Report again in a minute; nothing was recorded.")
+    key = ci_result_key(owner, name, tree, gate)
     row = ledger.ci_report_get(key)
     replayed = row is not None
     if row is not None and row["exit_code"] != gate["exit_code"]:
         raise TargetError(409, "CI_REPORT_CONFLICT",
-                          f"This commit's {gate['command']!r} was already reported with exit code "
-                          f"{row['exit_code']}; a report is never overwritten.",
-                          remedy="Fix the cause and report the new commit's run.")
+                          f"{gate.get('name') or gate['command']!r} on this tree was already reported with exit code "
+                          f"{row['exit_code']}; a result is never overwritten.",
+                          remedy="Fix the cause and report the new tree's run.")
     if row is None:
         row = {"record_key": key, "resource_owner": owner.lower(), "resource_name": name.lower(), "ref": ref,
                "sha": sha, "command": gate["command"], "exit_code": gate["exit_code"],
                "duration_seconds": float(gate["duration_seconds"]), "log_sha256": gate["log_sha256"],
                "machine_id": gate["machine_id"], "receipt_id": gate.get("receipt_id"),
-               "caller_kind": caller["kind"], "caller_id": caller["id"], "check_run_id": None, "created_at": now}
+               "caller_kind": caller["kind"], "caller_id": caller["id"], "check_run_id": None, "created_at": now,
+               "tree_sha": tree, "gate_name": gate.get("name"), "toolchain_digest": gate.get("toolchain_sha256"),
+               "source": "reported", "job_id": None}
         ledger.ci_report_insert(row)
     if row.get("check_run_id"):
         check = {"posted": True, "check_run_id": row["check_run_id"]}
@@ -5744,8 +5765,36 @@ def report_ci(body, caller, now, ledger, head_sha_of, post_check):
             ledger.ci_report_set_check(key, check_run_id)
             check = {"posted": True, "check_run_id": check_run_id}
     return {"recorded": True, "replayed": replayed, "record_key": key, "repository": f"{owner}/{name}",
-            "ref": ref, "sha": sha, "conclusion": "success" if row["exit_code"] == 0 else "failure",
+            "ref": ref, "sha": sha, "tree": tree, "gate": gate.get("name"),
+            "conclusion": "success" if row["exit_code"] == 0 else "failure",
             "reported_by": {"kind": row["caller_kind"], "id": row["caller_id"]}, "check": check}
+
+
+def ci_result_view(query, caller, ledger):
+    """GET /internal/ci-results: whether a pass exists for a tree, gate and toolchain. `acp gate` asks before it runs."""
+    owner, name = query.get("owner") or "", query.get("name") or ""
+    tree, gate, toolchain = query.get("tree") or "", query.get("gate") or "", query.get("toolchain") or None
+    if not REPO_PATTERN_RE.match(f"{owner}/{name}"):
+        raise TargetError(400, "INVALID_REQUEST", "Pass ?owner= and ?name= naming a repository.", field="owner")
+    if not re.fullmatch(r"[0-9a-f]{40}([0-9a-f]{24})?", tree):
+        raise TargetError(400, "INVALID_REQUEST", "tree must be a full tree id (git rev-parse HEAD^{tree}).",
+                          field="tree")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,39}", gate):
+        raise TargetError(400, "INVALID_REQUEST", "gate must be a gate name from ci.json.", field="gate")
+    if toolchain is not None and not re.fullmatch(r"[0-9a-f]{64}", toolchain):
+        raise TargetError(400, "INVALID_REQUEST", "toolchain must be 64 hex characters, or left out.", field="toolchain")
+    if not caller or not caller_covers(caller, owner, name):
+        raise TargetError(403, "CALLER_OUT_OF_SCOPE", f"Your credential does not cover {owner}/{name}.",
+                          remedy="Ask from the lane or coordinator that works in this repository.")
+    if ledger is None:
+        raise TargetError(503, "REPORT_STORE_UNAVAILABLE", "This ACP deployment has no shared store.",
+                          remedy="Ask the ACP endpoint that runs on PostgreSQL.")
+    row = ledger.ci_result_lookup(owner, name, tree, gate, toolchain)
+    return {"passed": row is not None, "tree": tree, "gate": gate,
+            "result": None if row is None else {"sha": row["sha"], "ref": row["ref"], "source": row.get("source"),
+                                                "reported_by": {"kind": row["caller_kind"], "id": row["caller_id"]},
+                                                "duration_seconds": row["duration_seconds"],
+                                                "check_run_id": row.get("check_run_id")}}
 
 
 def post_ci_check(row):
@@ -5799,6 +5848,8 @@ ENDPOINTS = {
     "POST /internal/report": "submit security telemetry; records, never authorizes",
     "POST /internal/ci-report": "record a local gate result for a branch head and post it as a check run; "
                                 "lane, coordinator or owner credential",
+    "GET /internal/ci-results?owner=&name=&tree=&gate=&toolchain=": "whether a pass exists for that tree, gate and "
+                                                                    "toolchain",
     "POST /internal/integrity/snapshot": "report observed workspace state against the protected manifest",
     "GET /internal/security/integrity?owner=&name=": "expected vs observed artifact state (admin)",
     "GET /internal/security/status": "policy, authority, provider and containment health (admin)",
@@ -6088,6 +6139,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return client_status(first("version"), first("sha256"))
         if route == "/internal/budget":
             return budget_view()
+        if route == "/internal/ci-results":
+            return ci_result_view({k: first(k) for k in ("owner", "name", "tree", "gate", "toolchain")},
+                                  caller_for(self), store_ledger())
         if route == "/internal/coverage":
             caller = caller_for(self)
             if first("owner") or first("name"):
@@ -6222,7 +6276,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.reply(200, report_ci(self.json_body(), caller_for(self), time.time(), store_ledger(),
                                           lambda o, n, ref: providers._github_ref_sha(o, n, ref, token_for,
                                                                                       providers._fetch),
-                                          post_ci_check))
+                                          post_ci_check,
+                                          lambda o, n, sha: providers.github_commit_tree(o, n, sha, token_for,
+                                                                                        providers._fetch)))
                 return
             if route == "/internal/integrity/snapshot":
                 self.reply(200, integrity_snapshot(self.json_body(snapshot=True),
