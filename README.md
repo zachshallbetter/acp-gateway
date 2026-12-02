@@ -356,7 +356,9 @@ A repository opts in by listing the first three in its policy's
    `pull_request` types include that activity for the base. A workflow whose
    jobs all name `self-hosted` in `runs-on` uses no GitHub-hosted minutes and
    is not counted; any other `runs-on` (a hosted image, a runner group, an
-   expression) is;
+   expression) is, except in a public repository, where GitHub's standard
+   images (`ubuntu-*`, `macos-*`, `windows-*`) are free and not counted
+   (larger runners, groups and expressions still are);
 3. refuses a workflow with no `timeout-minutes` or no concurrency group
    (`WORKFLOW_UNBOUNDED`), naming the lines to add. A push's commit is not on GitHub yet, so its
    workflows are read at the branch, and there the same finding only advises

@@ -723,6 +723,17 @@ def _self_hosted(runs_on):
                                             for label in labels)
 
 
+# GitHub's standard hosted images, free on public repositories. Anything else that is not self-hosted (a larger
+# runner, a runner group, an expression) may be billed even there.
+STANDARD_RUNNER = re.compile(r"\A(ubuntu|windows|macos)-(latest|\d+(\.\d+)?)(-arm)?\Z")
+
+
+def _standard_runner(runs_on):
+    labels = [runs_on] if isinstance(runs_on, str) else runs_on
+    return isinstance(labels, list) and len(labels) == 1 and isinstance(labels[0], str) and \
+        bool(STANDARD_RUNNER.match(labels[0].strip()))
+
+
 def analyse_workflow(path, text):
     """What a workflow runs on and whether it is bounded."""
     try:
@@ -734,12 +745,14 @@ def analyse_workflow(path, text):
         return {"path": path, "parse_error": True}
     jobs = document.get("jobs") if isinstance(document.get("jobs"), dict) else {}
     top_concurrency = document.get("concurrency") is not None
-    unbounded, uncontrolled, matrix, hosted = [], [], [], []
+    unbounded, uncontrolled, matrix, hosted, larger = [], [], [], [], []
     for job_id, job in jobs.items():
         if not isinstance(job, dict):
             continue
         if not _self_hosted(job.get("runs-on")):
             hosted.append(str(job_id))               # a reusable workflow call's runners are not known here
+            if not _standard_runner(job.get("runs-on")):
+                larger.append(str(job_id))           # possibly billed even on a public repository
         if job.get("uses"):
             continue                                 # reusable workflow calls take no timeout
         if job.get("timeout-minutes") is None:
@@ -752,7 +765,7 @@ def analyse_workflow(path, text):
     return {"path": path, "parse_error": False, "triggers": triggers,
             "jobs_without_timeout": unbounded, "jobs_without_concurrency": uncontrolled,
             "has_concurrency": top_concurrency or (bool(jobs) and not uncontrolled),
-            "matrix_jobs": matrix, "hosted_jobs": hosted}
+            "matrix_jobs": matrix, "hosted_jobs": hosted, "larger_runner": larger}
 
 
 def workflow_runs_on(analysis, event, branch):
@@ -929,6 +942,21 @@ def _github_ref_sha(owner, name, ref, token_for, fetch):
     if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
         raise ProviderError("github_actions", "DIVERGED", "commit.sha is not an object id")
     return sha
+
+
+def github_repository_public(owner, name, token_for, now=None, fetch=_fetch):
+    """Whether GitHub serves the repository as public. Its standard hosted runners are free there, so their runs cost
+    nothing to count. Cached like other settings: visibility rarely changes."""
+    now = time.time() if now is None else now
+
+    def load():
+        raw = _github(f"/repos/{quote(owner)}/{quote(name)}", token_for, owner, fetch)
+        private = _need("github_actions", raw, "private", bool, "repository")
+        return not private
+    try:
+        return _cached(_CACHE, ("github-public", owner.lower(), name.lower()), SETTINGS_TTL, now, load)
+    except ProviderError:
+        return False                                 # unknown visibility: count the run, as for a private one
 
 
 def _github_default_branch(owner, name, token_for, fetch):
@@ -1109,6 +1137,10 @@ def build_evidence(action, policy, claim, context, token_for, now=None, fetch=_f
                         runs, why = pull_request_runs_on(analysis, pr_bases)
                 if runs and not analysis.get("parse_error") and not analysis.get("hosted_jobs", True):
                     runs, why = False, "runs only on self-hosted runners, so it uses no GitHub-hosted minutes"
+                elif runs and not analysis.get("parse_error") and not analysis.get("larger_runner") and \
+                        github_repository_public(owner, name, token_for, now, fetch):
+                    runs, why = False, ("public repository: GitHub's standard hosted runners are free here, so the "
+                                        "run is not counted")
                 workflows.append({**analysis, "would_run": runs, "why": why})
                 builds.append({"provider": "github_actions", "project": analysis["path"],
                                "project_id": analysis["path"], "would_build": runs, "why": why})

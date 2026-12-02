@@ -429,6 +429,26 @@ def test_jobs_on_self_hosted_runners_use_no_hosted_minutes():
     assert pull_request_build(mixed)[0]["would_build"], "one hosted job is enough to bill"
 
 
+def test_runs_in_a_public_repository_on_standard_runners_are_free_and_not_counted():
+    def build(workflow, private):
+        with creds():
+            fresh()
+            routes = {**github_routes(workflow), "/repos/Example-Org/Widget": {"private": private}}
+            policy = {"repository": POLICY["repository"], "metered": {"production_branches": ["main"], "providers": {}}}
+            seen = providers.build_evidence("hosted_build", policy, CLAIM,
+                                            {"trigger": "pull_request", "ref": "refs/heads/feature", "new_sha": SHA,
+                                             "base_ref": "refs/heads/main", "pr_event": "opened"}, token_for, NOW,
+                                            Fake(routes))
+            return next(b for b in seen["builds"] if b["provider"] == "github_actions")
+    public = build(PR_ONLY, private=False)
+    assert not public["would_build"] and "public repository" in public["why"], public
+    assert build(PR_ONLY, private=True)["would_build"], "a private repository's run is billed"
+    for billed in ("runs-on: macos-latest-xlarge", "runs-on: {group: big}", "runs-on: ${{ matrix.os }}"):
+        larger = build(PR_ONLY.replace("runs-on: ubuntu-latest", billed), private=False)
+        assert larger["would_build"], f"{billed} may be billed even on a public repository"
+    assert build(PR_ONLY.replace("runs-on: ubuntu-latest", "runs-on: macos-15"), private=False)["would_build"] is False
+
+
 def test_build_evidence_fails_closed_on_any_provider():
     with creds():
         fresh()
