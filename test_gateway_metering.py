@@ -350,6 +350,48 @@ def test_builds_of_one_project_are_spaced_and_priority_waives_the_spacing():
         assert later["reason"] == "WITHIN_BUDGET", "priority is not spent when nothing needed waiving"
 
 
+def test_pacing_names_the_budget_refusal_waiting_behind_it():
+    ask = {"blocking": "continue_work", "reason": "the lane needs this branch built to continue"}
+    with env(limits={"hosted_build": {"per_project_per_day": 2}}):
+        fresh()
+        ledger = metering.MemoryLedger()
+        assert decide(request(sha="1" * 40), ledger, caller=LANE, now=NOW)["decision"] == "ALLOW"
+        assert decide(request(sha="2" * 40), ledger, caller=LANE, now=NOW + 200)["decision"] == "ALLOW"
+        paced = decide(request(sha="3" * 40), ledger, caller=LANE, now=NOW + 230)
+        assert paced["reason"] == "BUILD_PACED" and paced["after_pacing"] == "BUDGET_EXCEEDED", paced
+        assert "refused for its budget too" in paced["detail"] and "(2 of 2)" in paced["detail"], paced["detail"]
+        assert paced["remedy"].startswith("Waiting 91 seconds does not get this push through"), paced["remedy"]
+        assert paced["retry_after"] > 91 and paced["resets_at"].endswith("T00:00:00Z"), paced
+        assert paced["priority_request"]["remaining_today"] == 3, "priority waives pacing and a project budget"
+        codes = [r["code"] for r in paced["advice"]["recommendations"]]
+        assert "BUDGET_USED_UP" in codes and "NEAR_LIMIT" not in codes, codes
+        retried = decide(request(sha="3" * 40), ledger, caller=LANE, now=NOW + 330)
+        assert retried["reason"] == "BUDGET_EXCEEDED", "the refusal pacing named is the one that follows"
+        granted = decide(request(sha="3" * 40, priority=ask), ledger, caller=LANE, now=NOW + 331)
+        assert granted["reason"] == "PRIORITY_GRANTED", granted
+
+
+def test_pacing_offers_no_priority_when_a_service_limit_waits_behind_it():
+    with env(limits={"hosted_build": {"per_provider_per_day": {"vercel": 1}}}):
+        fresh()
+        ledger = metering.MemoryLedger()
+        assert decide(request(sha="1" * 40), ledger, caller=LANE, now=NOW)["decision"] == "ALLOW"
+        paced = decide(request(sha="2" * 40), ledger, caller=LANE, now=NOW + 30)
+        assert paced["reason"] == "BUILD_PACED" and paced["after_pacing"] == "SERVICE_LIMIT_REACHED", paced
+        assert "priority_request" not in paced and "priority" not in paced["remedy"], paced
+
+
+def test_pacing_alone_keeps_its_short_retry():
+    with env():
+        fresh()
+        ledger = metering.MemoryLedger()
+        decide(request(sha="1" * 40), ledger, caller=LANE, now=NOW)
+        paced = decide(request(sha="2" * 40), ledger, caller=LANE, now=NOW + 30)
+        assert paced["retry_after"] == 91 and "after_pacing" not in paced and "resets_at" not in paced, paced
+        codes = [r["code"] for r in paced["advice"]["recommendations"]]
+        assert "BUDGET_USED_UP" not in codes, codes
+
+
 def test_priority_is_bounded_per_project_and_never_for_the_shared_bearer():
     ask = {"blocking": "fix", "reason": "the production fix cannot wait for spacing"}
     with env(limits={"hosted_build": {"priority_per_project_per_day": 1}}):

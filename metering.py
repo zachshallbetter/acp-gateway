@@ -665,10 +665,25 @@ def evaluate_repo(action, policy, claim, context, caller, limits, evidence, ledg
             open_ = _priority_open(ledger, limits, caller, {"blocking": "continue_work", "reason": "-" * 8},
                                    building, day) if paced["reason"] in ("BUILD_PACED", "BUILD_IN_FLIGHT") \
                 else None
-            return Outcome("REVERIFY_REQUIRED", paced["reason"], paced["detail"], paced["remedy"],
-                           retry_after=paced["retry_after"],
+            detail, remedy, retry_after, behind = paced["detail"], paced["remedy"], paced["retry_after"], {}
+            if exceeded:
+                # The budget is checked only once pacing clears, so say now that it refuses this push too:
+                # otherwise the agent waits out the pacing and meets a second refusal.
+                reason, over, resets_at, reset_in = _budget_terms(action, exceeded, now)
+                waived = open_ if exceeded["kind"] == "project" else None
+                detail += f" Once pacing clears, this push is refused for its budget too ({reason}): {over}"
+                remedy = (f"Waiting {retry_after} seconds does not get this push through. Commit locally and keep "
+                          f"working; push once the budget resets at {resets_at}, with everything batched"
+                          + ("; if you cannot continue without this push, ask for priority, which waives both "
+                             "(see priority_request)" if waived else "")
+                          + f"; or ask the owner for a grant: {grant_command(action, owner, name, context.get('reason'))}")
+                retry_after = max(retry_after, reset_in)
+                open_ = waived
+                behind = {"after_pacing": reason, "resets_at": resets_at}
+            return Outcome("REVERIFY_REQUIRED", paced["reason"], detail, remedy,
+                           retry_after=retry_after,
                            budget={"day": day, "usage": usage, "exceeded": exceeded},
-                           **({"priority_request": _priority_request(open_)} if open_ else {}), **common)
+                           **({"priority_request": _priority_request(open_)} if open_ else {}), **behind, **common)
 
     grant = None
     if production and not _caller_may_reach_production(caller):
@@ -938,14 +953,11 @@ def _allow_priority(ledger, keys, action, claim, context, caller, now, request_i
                                                        capacity, day, now)[0]}, **common)
 
 
-def _budget_refusal(ledger, action, owner, name, context, exceeded, usage, day, now, common, priority_open):
+def _budget_terms(action, exceeded, now):
+    """(reason, detail, resets_at, seconds until the reset) for a limit this request crosses."""
     resets = datetime.fromtimestamp(now, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-    resets_at = datetime.fromtimestamp(resets.timestamp() + 86400, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    advice = dict(common["advice"])
-    advice["usage_by_repository"] = ledger.ledger_repositories(
-        day, list(HOSTED) if action in HOSTED else [action], provider=exceeded.get("provider") or
-        (exceeded.get("build") or {}).get("provider"),
-        project=project_id(exceeded["build"]) if exceeded.get("build") else None)
+    reset_ts = resets.timestamp() + 86400
+    resets_at = datetime.fromtimestamp(reset_ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     if exceeded.get("over_limit"):
         detail = f"The {exceeded.get('provider')} workspace is over its usage limit, so no build is started there."
         reason = "SERVICE_OVER_LIMIT"
@@ -956,6 +968,16 @@ def _budget_refusal(ledger, action, owner, name, context, exceeded, usage, day, 
     else:
         detail = f"Today's {exceeded['scope']} budget for {action} is used up ({exceeded['used']} of {exceeded['limit']})."
         reason = "BUDGET_EXCEEDED"
+    return reason, detail, resets_at, int(reset_ts - now) + 1
+
+
+def _budget_refusal(ledger, action, owner, name, context, exceeded, usage, day, now, common, priority_open):
+    reason, detail, resets_at, _ = _budget_terms(action, exceeded, now)
+    advice = dict(common["advice"])
+    advice["usage_by_repository"] = ledger.ledger_repositories(
+        day, list(HOSTED) if action in HOSTED else [action], provider=exceeded.get("provider") or
+        (exceeded.get("build") or {}).get("provider"),
+        project=project_id(exceeded["build"]) if exceeded.get("build") else None)
     remedy = (f"{COLLABORATE} Commit locally and keep working; push once the budget resets at {resets_at}, "
               "with everything batched"
               + ("; if you cannot continue without this push, ask for priority (see priority_request)"
@@ -991,7 +1013,10 @@ def advise(ledger, limits, metered, claim, context, action, building, capacity, 
         if len(hour) >= 3:
             recommend("BATCH_PUSHES", f"{len(hour)} builds of {b['project']} in the last hour: batch commits and "
                                       "push once when the work is ready.")
-        if limit and used + 1 >= 0.8 * limit:
+        if limit and used >= limit:
+            recommend("BUDGET_USED_UP", f"{b['project']} has used {used} of its {limit} builds today: another build "
+                                        "is over today's budget.")
+        elif limit and used + 1 >= 0.8 * limit:
             recommend("NEAR_LIMIT", f"{b['project']} is at {used} of {limit} builds today: bundle the remaining "
                                     "changes into one release.")
         live = capacity.get(b["provider"]) or {}
