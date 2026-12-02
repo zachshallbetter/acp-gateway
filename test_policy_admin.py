@@ -417,9 +417,29 @@ class OwnerCommandTests(unittest.TestCase):
         self.assertTrue(command.startswith(
             "ACP_POLICY_SIGNING_KEY=pistachio://ACP_POLICY_SIGNING_KEY pistachio run --env-file "))
         here = admin.HERE
-        self.assertIn(f"{here}/.env.local -- {here}/.venv/bin/python {here}/scripts/policy-admin.py "
+        env_file = admin.checkout_file(".env.local") or here / ".env.local"
+        python = admin.checkout_file(".venv/bin/python") or Path(sys.executable)
+        self.assertIn(f"{env_file} -- {python} {here}/scripts/policy-admin.py "
                       "protect o/site database.migrate --apply", command)
         self.assertTrue(here.is_absolute())
+
+    def test_a_linked_worktree_points_at_the_main_checkouts_env_file_and_python(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            main, worktree = Path(tmp) / "main", Path(tmp) / "wt"
+            (main / ".venv/bin").mkdir(parents=True)
+            (main / ".env.local").write_text("")
+            (main / ".venv/bin/python").write_text("")
+            subprocess.run(["git", "init", "-q", str(main)], check=True)
+            subprocess.run(["git", "-C", str(main), "commit", "-q", "--allow-empty", "-m", "x"], check=True,
+                           env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                                "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"})
+            subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", "--detach", str(worktree)], check=True)
+            with patch.object(admin, "HERE", worktree.resolve()), patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("ACP_GRANT_COMMAND_PREFIX", None)
+                command = admin.owner_command(["meter", "o/a"])
+            real = main.resolve()
+            self.assertIn(f"--env-file {real}/.env.local -- {real}/.venv/bin/python {worktree.resolve()}/scripts/",
+                          command)
 
     def test_the_grant_command_prefix_replaces_the_runner(self):
         with patch.dict(os.environ, {"ACP_GRANT_COMMAND_PREFIX": "runner /srv/acp/policy-admin.py"}):
@@ -433,7 +453,7 @@ class OwnerCommandTests(unittest.TestCase):
                 admin.keychain("ACP_POLICY_SIGNING_KEY")
         message = str(caught.exception)
         self.assertIn("ACP_POLICY_SIGNING_KEY=pistachio://ACP_POLICY_SIGNING_KEY pistachio run --env-file", message)
-        self.assertIn(f"{admin.HERE}/.env.local", message)
+        self.assertIn(f"{admin.checkout_file('.env.local') or admin.HERE / '.env.local'}", message)
         self.assertTrue(message.endswith("protect o/site x.y"))
         with patch.dict(os.environ, {"ACP_POLICY_SIGNING_KEY": "pistachio://ACP_POLICY_SIGNING_KEY"}):
             with self.assertRaises(SystemExit):
