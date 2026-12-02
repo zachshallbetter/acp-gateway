@@ -22,8 +22,11 @@ def test_the_manifest_and_the_gateway_define_the_same_permissions():
         "github-app/manifest.json and gateway.APP_PERMISSIONS must list the same grant")
 
 
-def test_the_app_is_read_only_and_listens_to_nothing():
-    assert set(MANIFEST["default_permissions"].values()) == {"read"}, "the gateway never writes to GitHub"
+def test_the_app_writes_only_check_runs_and_listens_to_nothing():
+    writes = {k for k, v in MANIFEST["default_permissions"].items() if v != "read"}
+    assert writes == {"checks"}, f"the App's one write is the ACP local gate check run, not {sorted(writes)}"
+    assert MANIFEST["default_permissions"]["checks"] == "write"
+    assert not (APP / "checks-manifest.json").exists(), "one App on every account; no separate checks App"
     assert MANIFEST["default_events"] == [], "the gateway has no webhook endpoint"
     assert MANIFEST["hook_attributes"]["active"] is False
     assert MANIFEST["public"] is False, "only its owner installs it"
@@ -55,7 +58,8 @@ def test_drift_names_what_is_missing_and_what_is_excess():
     live = {"issues": "read", "metadata": "read", "organization_projects": "read", "actions": "read",
             "checks": "read", "repository_hooks": "read", "repository_projects": "write"}
     drift = gateway.permission_drift(live, "Organization")
-    assert drift == {"permissions_missing": ["contents", "pull_requests"],
+    # checks at read is short of the write the App asks for: missing until the installation accepts it
+    assert drift == {"permissions_missing": ["checks", "contents", "pull_requests"],
                      "permissions_excess": ["repository_hooks", "repository_projects"]}, drift
     assert gateway.permission_drift(dict(gateway.APP_PERMISSIONS), "Organization") == \
         {"permissions_missing": [], "permissions_excess": []}
@@ -78,13 +82,6 @@ def test_each_installation_reports_its_drift():
     assert entry["permissions_missing"] == ["actions", "checks", "contents", "issues", "organization_projects",
                                            "pull_requests"]
     assert entry["permissions_excess"] == []
-
-
-def test_the_checks_app_can_write_check_runs_and_nothing_else():
-    checks = json.loads((APP / "checks-manifest.json").read_text(encoding="utf-8"))
-    assert checks["default_permissions"] == {"metadata": "read", "checks": "write"}, checks["default_permissions"]
-    assert checks["default_events"] == [] and not checks["public"]
-    assert MANIFEST["default_permissions"]["checks"] == "read", "the evidence App stays read-only"
 
 
 if __name__ == "__main__":

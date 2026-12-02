@@ -84,9 +84,9 @@ The complete staged transition is documented in [`docs/PRODUCTION_HARDENING.md`]
 <img src="github-app/logo.png" alt="" width="64" align="left">
 
 The gateway reads GitHub through one App, **ACP Agent Control Plane**, defined in
-[`github-app/manifest.json`](github-app/manifest.json): read-only (`metadata`,
-`contents`, `issues`, `pull_requests`, `organization_projects`), no webhook, no
-events. `GET /internal/installations` reports each installation's
+[`github-app/manifest.json`](github-app/manifest.json): read access (`metadata`,
+`contents`, `issues`, `pull_requests`, `organization_projects`, `actions`) plus `checks`
+at write, its one write, for the `ACP local gate` check run; no webhook, no events. `GET /internal/installations` reports each installation's
 `permissions_missing` / `permissions_excess` against that definition. Why each
 permission, installing, personal boards, bringing the live App in line, and key
 rotation: [`docs/GITHUB_APP.md`](docs/GITHUB_APP.md).
@@ -1462,10 +1462,8 @@ Everything above stays on the server. The instruction an agent needs is small:
 | Variable | Required | Purpose |
 |---|---|---|
 | `ACP_GATEWAY_TOKEN` | yes | Bearer token every caller must present. Startup fails without it. |
-| `ACP_GITHUB_APP_ID` | for App reads | The GitHub App's numeric ID. |
-| `ACP_GITHUB_PRIVATE_KEY` | for App reads | The App's PEM private key, as a literal env value (not a file path). |
-| `ACP_CHECKS_APP_ID` | for local gate checks | The checks-only App's numeric ID (`github-app/checks-manifest.json`; see docs/GITHUB_APP.md). Without it a local gate report is recorded but not posted. |
-| `ACP_CHECKS_PRIVATE_KEY` | for local gate checks | The checks-only App's PEM private key, as a literal env value. |
+| `ACP_GITHUB_APP_ID` | for App reads and checks | The GitHub App's numeric ID. Without it a CI report is recorded but its check run is not posted. |
+| `ACP_GITHUB_PRIVATE_KEY` | for App reads and checks | The App's PEM private key, as a literal env value (not a file path). |
 | `ACP_PROJECT_ALLOWLIST` | no | Which boards may be read; see below. Defaults to empty: no board is readable until this is set. |
 | `ACP_GITHUB_INSTALLATIONS` | no | `owner:id,owner:id` — pin an owner to an installation, skipping discovery. Only needed to override. |
 | `ACP_GITHUB_INSTALLATION_ID` | no | Legacy single installation. Used as a fallback if the installation list can't be fetched, or when a call names no owner. |

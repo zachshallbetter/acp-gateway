@@ -65,7 +65,7 @@ DOCS = [
      "excerpt": "The full specification of the service that answers when an agent asks to push, merge or deploy. It covers policy authority, repository trust, containment and recovery, protected artifacts, telemetry, the board read and every setting.",
      "keywords": ["policy decision point", "AI agent authorization", "GitHub", "containment", "audit log"]},
     {"id": "gateway-github-app", "title": "The GitHub App", "group": "ACP", "repo": "acp-gateway", "path": "docs/GITHUB_APP.md",
-     "description": "The read-only GitHub App behind ACP: each permission it asks for and why, installations, personal boards, configuration and key rotation.",
+     "description": "The GitHub App behind ACP, read-only except for posting its CI check run: each permission it asks for and why, installations, personal boards, configuration and key rotation.",
      "excerpt": "Agents never hold the App’s private key. They hold a gateway token, and the gateway mints short-lived installation tokens for them. This page lists every permission the App asks for, with the reason for each.",
      "keywords": ["GitHub App", "permissions", "installation token", "key rotation"]},
     {"id": "client", "title": "ACP client and integration", "group": "ACP", "status": "0.7.3", "repo": "fpb", "path": ".agents/acp/README.md",

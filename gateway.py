@@ -422,7 +422,8 @@ PROJECT_PERMISSIONS = ("organization_projects", "projects")
 
 # What the App should hold -- and all it should hold. github-app/manifest.json is
 # the same set (test_github_app.py keeps the two equal); docs/GITHUB_APP.md says
-# which call needs which. Read-only on purpose: the gateway never writes to GitHub.
+# which call needs which. Read-only on purpose, with one exception: checks is write so ACP can post the
+# `ACP local gate` check run for a CI result (#150). The gateway writes nothing else to GitHub.
 APP_PERMISSIONS = {
     "metadata": "read",               # GET /repos/{o}/{n}: repository identity
     "contents": "read",               # notice file, git refs, compare: ref-state evidence
@@ -430,7 +431,7 @@ APP_PERMISSIONS = {
     "pull_requests": "read",          # pull-request items on a board
     "organization_projects": "read",  # ProjectsV2 on an organization
     "actions": "read",                # workflow runs per day: posture evidence for metered builds
-    "checks": "read",                 # check runs on a branch head: what each push sets off
+    "checks": "write",                # check runs on a branch head (read), and the ACP local gate result (write)
 }
 _LEVEL = {"none": 0, "read": 1, "write": 2, "admin": 3}
 
@@ -5679,11 +5680,7 @@ CI_GATE_FIELDS = {"command", "exit_code", "duration_seconds", "log_sha256", "mac
                   "toolchain_sha256", "job_id"}
 CI_REPORTERS = ("lane", "coordinator", "owner")
 CI_CHECK_NAME = "ACP local gate"
-CHECKS_SETTINGS = ("ACP_CHECKS_APP_ID", "ACP_CHECKS_PRIVATE_KEY")
-
-
-def checks_configured():
-    return all(os.getenv(name) for name in CHECKS_SETTINGS)
+CHECKS_SETTINGS = ("ACP_GITHUB_APP_ID", "ACP_GITHUB_PRIVATE_KEY")      # the ACP App posts the check run
 
 
 def _ci_report_shape(body):
@@ -5832,9 +5829,9 @@ def record_ci_result(owner, name, ref, sha, tree, gate, caller, now, ledger, pos
         ledger.ci_report_insert(row)
     if row.get("check_run_id"):
         check = {"posted": True, "check_run_id": row["check_run_id"]}
-    elif not checks_configured():
+    elif not configured():
         check = {"posted": False, "missing_setting": " and ".join(CHECKS_SETTINGS),
-                 "detail": "The checks App is not configured, so the result is recorded but not shown on GitHub. "
+                 "detail": "The ACP GitHub App is not configured, so the result is recorded but not shown on GitHub. "
                            "Only the owner can fix this; report again once it is set and the check is posted."}
     else:
         try:
@@ -6100,9 +6097,10 @@ def merge_ci_refusal(policy, owner, name, ref, sha, ledger, read_ci, tree_of, no
 
 
 def post_ci_check(row):
-    """Post one completed `ACP local gate` check run for a report through the checks-only App."""
-    jwt = rs256_jwt(os.environ["ACP_CHECKS_APP_ID"], os.environ["ACP_CHECKS_PRIVATE_KEY"], time.time())
+    """Post one completed `ACP local gate` check run for a report with the ACP App's installation token for the
+    repository's owner (the App's one write permission, checks)."""
     owner, name = row["resource_owner"], row["resource_name"]
+    token = installation_token(owner)["token"]
 
     def call(path, auth, method="GET", body=None):
         request = Request("https://api.github.com" + path, method=method,
@@ -6112,8 +6110,6 @@ def post_ci_check(row):
         with urlopen(request, timeout=10) as response:
             return json.load(response)
 
-    installation = call(f"/repos/{owner}/{name}/installation", "Bearer " + jwt)["id"]
-    token = call(f"/app/installations/{int(installation)}/access_tokens", "Bearer " + jwt, "POST")["token"]
     passed = row["exit_code"] == 0
     summary = ((f"Run by ACP's runner {row['caller_id']} for a job ACP queued on {row['sha'][:12]}.\n\n"
                 if row.get("source") == "run" else

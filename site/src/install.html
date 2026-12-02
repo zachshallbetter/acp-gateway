@@ -20,7 +20,7 @@
     <div class="req">
       <div><span data-i="Terminal" data-size="26"></span><b>Python 3.11+ and Git</b><span>The client and bootstrap use the standard library only. Nothing to pip install.</span></div>
       <div><span data-i="KeyRound" data-size="26"></span><b>A gateway token</b><span>From whoever runs your ACP gateway. It lives in the macOS Keychain, or <code>ACP_GATEWAY_TOKEN</code> in CI and on Linux.</span></div>
-      <div><span data-i="Github" data-size="26"></span><b>A GitHub repository</b><span>ACP reads it through a read-only GitHub App installed on the repository’s owner.</span></div>
+      <div><span data-i="Github" data-size="26"></span><b>A GitHub repository</b><span>ACP reads it through a GitHub App installed on the repository’s owner; the App’s only write is ACP’s CI check run.</span></div>
       <div><span data-i="FileSignature" data-size="26"></span><b>A registered policy</b><span>Until the gateway holds a policy naming the repository, protected actions are refused.</span></div>
     </div>
     <p class="note"><span data-i="Info" data-size="18"></span><span>Today one gateway and one GitHub App serve their owner’s repositories. Running your own gateway is the <a href="https://github.com/zachshallbetter/acp-gateway/milestone/1" target="_blank" rel="noopener">beta milestone</a>.</span></p>

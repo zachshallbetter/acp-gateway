@@ -11,7 +11,7 @@ import gateway  # noqa: E402
 import metering  # noqa: E402
 from test_gateway_metering import COORDINATOR, LANE, NOW, OWNER, REPO, SHA, SHA2, env, fresh  # noqa: E402
 
-CHECKS = {"ACP_CHECKS_APP_ID": "12345", "ACP_CHECKS_PRIVATE_KEY": "not-a-real-key"}
+CHECKS = {"ACP_GITHUB_APP_ID": "12345", "ACP_GITHUB_PRIVATE_KEY": "not-a-real-key"}
 
 
 def body(sha=SHA, **gate):
@@ -202,7 +202,7 @@ def test_malformed_reports_name_the_field():
         refused("INVALID_REQUEST", extra)
 
 
-def test_without_the_checks_app_the_result_is_recorded_and_the_owner_named():
+def test_without_the_app_credentials_the_result_is_recorded_and_the_owner_named():
     with env():
         fresh()
         for name in gateway.CHECKS_SETTINGS:
@@ -210,7 +210,7 @@ def test_without_the_checks_app_the_result_is_recorded_and_the_owner_named():
         ledger, post = metering.MemoryLedger(), Posts()
         out = report(body(), ledger=ledger, post=post)
         assert out["recorded"] and not out["check"]["posted"] and not post.rows, out
-        assert "ACP_CHECKS_APP_ID" in out["check"]["missing_setting"], out["check"]
+        assert "ACP_GITHUB_APP_ID" in out["check"]["missing_setting"], out["check"]
         with patch.dict(os.environ, CHECKS):
             later = report(body(), ledger=ledger, post=post)
         assert later["replayed"] and later["check"]["posted"], "the same report posts once the App is set"
@@ -241,8 +241,7 @@ def test_post_ci_check_sends_one_completed_check_run_for_the_exact_commit():
     def fake_urlopen(request, timeout):
         sent.append((request.get_method(), request.full_url, request.headers.get("Authorization"),
                      json.loads(request.data) if request.data else None))
-        answers = {"/installation": {"id": 9}, "/access_tokens": {"token": "inst-token"},
-                   "/check-runs": {"id": 303}}
+        answers = {"/check-runs": {"id": 303}}
         answer = next(v for k, v in answers.items() if request.full_url.endswith(k))
         response = type("R", (), {"__enter__": lambda self: self, "__exit__": lambda *a: None,
                                   "read": lambda self, *a: json.dumps(answer).encode()})()
@@ -252,15 +251,16 @@ def test_post_ci_check_sends_one_completed_check_run_for_the_exact_commit():
            "ref": "refs/heads/feature", "sha": SHA, "command": "make test", "exit_code": 0,
            "duration_seconds": 12.0, "log_sha256": "c" * 64, "machine_id": "mac-1", "receipt_id": None,
            "caller_kind": "lane", "caller_id": "lane-a"}
-    with patch.dict(os.environ, CHECKS), patch("gateway.rs256_jwt", return_value="app-jwt"), \
-            patch("gateway.urlopen", side_effect=fake_urlopen):
+    with patch.dict(os.environ, CHECKS), patch("gateway.urlopen", side_effect=fake_urlopen), \
+            patch("gateway.installation_token", return_value={"token": "inst-token"}) as minted:
         assert gateway.post_ci_check(row) == 303
+    minted.assert_called_once_with("example-org")
     method, url, auth, payload = sent[-1]
     assert (method, auth) == ("POST", "token inst-token") and url.endswith("/repos/example-org/widget/check-runs")
     assert payload["name"] == "ACP local gate" and payload["head_sha"] == SHA, payload
     assert payload["conclusion"] == "success" and payload["external_id"] == "e" * 64, payload
     assert "not run by ACP" in payload["output"]["summary"], payload["output"]
-    assert sent[0][2] == "Bearer app-jwt", "the installation is found with the checks App's own JWT"
+    assert len(sent) == 1, "one call: the check run, with the ACP App's installation token for the owner"
 
 
 # ---- the job queue (#158) -------------------------------------------------------------------------------

@@ -24,7 +24,8 @@ grant that drifts from the definition is visible without opening GitHub.
 
 ## What it may do, and why
 
-Every permission is **read**. The gateway never writes to GitHub: board writes
+Every permission is **read** except `checks`, which is **write** for one call: posting the
+`ACP local gate` check run for a CI result. The gateway writes nothing else to GitHub: board writes
 (claims, field updates, new items) use the worker's own `gh` credentials.
 
 | Permission | Level | Needed for | Where |
@@ -36,6 +37,7 @@ Every permission is **read**. The gateway never writes to GitHub: board writes
 | `organization_projects` | read | ProjectsV2 boards owned by an organization | `project_context()`, `project_list()` |
 | `actions` | read | workflow runs per day for a governed repository — posture evidence that a build budget is being spent | `providers.github_runs_per_day()` |
 | `checks` | read | check runs on a branch head, by app — what one push sets off | `providers.github_check_runs()` |
+| `checks` | write | the `ACP local gate` check run on a reported or runner-run commit (#150, #158) | `gateway.post_ci_check()` |
 | `checks` and `contents` | read | whether a production CLI deploy's commit is merged (`compare`) and its check runs passed | `providers.github_release_readiness()` |
 
 Workflow files themselves are read with `contents`. Organization Actions spend
@@ -55,7 +57,7 @@ Deliberately **not** requested:
 - `repository_hooks`, and every webhook event — nothing here receives deliveries. A
   webhook receiver (the `github-projects` skill ships one for its coordinator) should
   be its own App with its own least-privilege grant, not this one.
-- any `write` or `admin` level.
+- any `write` or `admin` level other than `checks: write`.
 
 ## Personal boards
 
@@ -114,20 +116,14 @@ creates the App from `manifest.json` in one step: POST the manifest to
 `POST /app-manifests/{code}/conversions` for the App ID and private key. Upload
 `logo.png` afterwards — the manifest has no logo field.
 
-## The checks App: ACP Local Gate
+## Check runs
 
-Posting a check run needs `checks: write`, which the App above must never hold. A second App,
-created from `github-app/checks-manifest.json` with the same manifest flow, holds only
-`checks: write` and `metadata: read`. ACP uses it for one call: `POST /internal/ci-report` posts the
-`ACP local gate` check on the reported commit (#150). It cannot read or write contents, approve a
-policy or touch a pull request.
-
-1. Create it from `checks-manifest.json`, then install it on the private repositories whose pull
-   requests rely on the local gate.
-2. Store its credentials in Pistachio and set them on every host that serves ACP:
-   `ACP_CHECKS_APP_ID` (the numeric ID) and `ACP_CHECKS_PRIVATE_KEY` (the PEM key, as a literal value).
-3. Until both are set, reports are recorded and answered with `check.posted: false` and the missing
-   setting; sending the same report again once they are set posts the check.
+`POST /internal/ci-report` posts the `ACP local gate` check run on the reported commit with this App's
+installation token for the repository's owner, so one App on every account covers it. `checks: write` can
+create check runs; it cannot read or write contents, approve a policy or touch a pull request. Until an
+installation accepts `checks: write`, `GET /internal/installations` lists `checks` under
+`permissions_missing`, reports are recorded and answered with `check.posted: false`, and sending the same report
+again once it is accepted posts the check.
 
 ## Rotating the private key
 
