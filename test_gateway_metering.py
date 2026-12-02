@@ -341,6 +341,9 @@ def test_builds_of_one_project_are_spaced_and_priority_waives_the_spacing():
         paced = decide(request(sha="2" * 40), ledger, caller=LANE, now=NOW + 30)
         assert paced["decision"] == "REVERIFY_REQUIRED" and paced["reason"] == "BUILD_PACED", paced
         assert paced["retry_after"] == 91 and paced["priority_request"]["remaining_today"] == 3
+        assert paced["priority_request"]["waives"] == ["pacing"], paced["priority_request"]
+        assert "which waives pacing" in paced["remedy"], paced["remedy"]
+        assert all(r["blocking"] is False for r in paced["advice"]["recommendations"]), paced["advice"]
         ask = {"blocking": "continue_work", "reason": "the lane needs CI on this branch to continue"}
         granted = decide(request(sha="2" * 40, priority=ask), ledger, caller=LANE, now=NOW + 31)
         assert granted["decision"] == "ALLOW" and granted["reason"] == "PRIORITY_GRANTED", granted
@@ -358,15 +361,18 @@ def test_pacing_names_the_budget_refusal_waiting_behind_it():
         assert decide(request(sha="1" * 40), ledger, caller=LANE, now=NOW)["decision"] == "ALLOW"
         assert decide(request(sha="2" * 40), ledger, caller=LANE, now=NOW + 200)["decision"] == "ALLOW"
         paced = decide(request(sha="3" * 40), ledger, caller=LANE, now=NOW + 230)
-        assert paced["reason"] == "BUILD_PACED" and paced["after_pacing"] == "BUDGET_EXCEEDED", paced
+        assert paced["reason"] == "BUILD_PACED" and paced["after_wait"] == "BUDGET_EXCEEDED", paced
         assert "refused for its budget too" in paced["detail"] and "(2 of 2)" in paced["detail"], paced["detail"]
-        assert paced["remedy"].startswith("Waiting 91 seconds does not get this push through"), paced["remedy"]
+        assert paced["remedy"].startswith("Waiting 91 seconds does not get this through"), paced["remedy"]
         assert paced["retry_after"] > 91 and paced["resets_at"].endswith("T00:00:00Z"), paced
         assert paced["priority_request"]["remaining_today"] == 3, "priority waives pacing and a project budget"
+        assert paced["priority_request"]["waives"] == ["pacing", "project_budget"], paced["priority_request"]
         codes = [r["code"] for r in paced["advice"]["recommendations"]]
         assert "BUDGET_USED_UP" in codes and "NEAR_LIMIT" not in codes, codes
         retried = decide(request(sha="3" * 40), ledger, caller=LANE, now=NOW + 330)
         assert retried["reason"] == "BUDGET_EXCEEDED", "the refusal pacing named is the one that follows"
+        assert retried["priority_request"]["waives"] == ["project_budget"], retried["priority_request"]
+        assert "which waives this project's budget" in retried["remedy"], retried["remedy"]
         granted = decide(request(sha="3" * 40, priority=ask), ledger, caller=LANE, now=NOW + 331)
         assert granted["reason"] == "PRIORITY_GRANTED", granted
 
@@ -377,7 +383,7 @@ def test_pacing_offers_no_priority_when_a_service_limit_waits_behind_it():
         ledger = metering.MemoryLedger()
         assert decide(request(sha="1" * 40), ledger, caller=LANE, now=NOW)["decision"] == "ALLOW"
         paced = decide(request(sha="2" * 40), ledger, caller=LANE, now=NOW + 30)
-        assert paced["reason"] == "BUILD_PACED" and paced["after_pacing"] == "SERVICE_LIMIT_REACHED", paced
+        assert paced["reason"] == "BUILD_PACED" and paced["after_wait"] == "SERVICE_LIMIT_REACHED", paced
         assert "priority_request" not in paced and "priority" not in paced["remedy"], paced
 
 
@@ -387,7 +393,7 @@ def test_pacing_alone_keeps_its_short_retry():
         ledger = metering.MemoryLedger()
         decide(request(sha="1" * 40), ledger, caller=LANE, now=NOW)
         paced = decide(request(sha="2" * 40), ledger, caller=LANE, now=NOW + 30)
-        assert paced["retry_after"] == 91 and "after_pacing" not in paced and "resets_at" not in paced, paced
+        assert paced["retry_after"] == 91 and "after_wait" not in paced and "resets_at" not in paced, paced
         codes = [r["code"] for r in paced["advice"]["recommendations"]]
         assert "BUDGET_USED_UP" not in codes, codes
 
@@ -404,6 +410,7 @@ def test_priority_is_bounded_per_project_and_never_for_the_shared_bearer():
         assert spent["reason"] == "BUILD_PACED" and "priority_request" not in spent, spent
         shared = decide(request(sha="4" * 40, priority=ask), ledger, caller=None, now=NOW + 30)
         assert shared["reason"] == "BUILD_PACED" and "priority_request" not in shared
+        assert "priority" not in shared["remedy"], "no priority offer, so the remedy does not mention one"
 
 
 def test_a_burst_is_deferred_even_with_priority():
@@ -733,7 +740,7 @@ def test_missing_provider_credential_names_the_setting_and_says_not_to_retry():
         result = decide(request(), metering.MemoryLedger(), provide=real)
         assert result["decision"] == "REVERIFY_REQUIRED" and result["reason"] == "PROVIDER_EVIDENCE_UNAVAILABLE", result
         assert "Do not retry" in result["remedy"] and "ACP_VERCEL_TOKEN" in result["remedy"], result
-        assert result["retry_after"] == metering.MISSING_CREDENTIAL_RETRY_SECONDS, result
+        assert "retry_after" not in result, "only the owner clears it, so no time is given"
         assert result["provider_error"]["missing_setting"] == "ACP_VERCEL_TOKEN", result
         other = decide(request(), metering.MemoryLedger(), provide=evidence(available=False, kind="UNAVAILABLE"))
         assert "Retry in a minute" in other["remedy"] and "retry_after" not in other, other
@@ -755,8 +762,8 @@ def test_missing_credential_notifies_the_owner_once_per_provider_host_and_day():
             [("vercel", "ACP_VERCEL_TOKEN", "local", "WARNING")], events()
         again = decide(request(), metering.MemoryLedger(), provide=real, now=NOW + 600)
         assert len(events()) == 1
-        assert {k: first[k] for k in ("decision", "reason", "remedy", "retry_after")} == \
-            {k: again[k] for k in ("decision", "reason", "remedy", "retry_after")}
+        assert {k: first[k] for k in ("decision", "reason", "remedy")} == \
+            {k: again[k] for k in ("decision", "reason", "remedy")}
         with patch.dict(os.environ, {"VERCEL": "1"}):
             decide(request(), metering.MemoryLedger(), provide=real, now=NOW + 1200)
         assert [e["host"] for e in events()] == ["local", "vercel"]
@@ -1575,6 +1582,122 @@ def test_a_commit_with_no_ci_at_all_may_deploy():
         out = decide(request(trigger="railway_up", ref=None), metering.MemoryLedger(), caller=COORDINATOR,
                      provide=released(readiness(total=0)))
         assert out["decision"] == "ALLOW", out
+
+
+
+# ---- #174: retry_after is a time asking again can succeed ----------------------------------------------------
+DAY = 86400
+
+
+def assert_wait_is_honest(answer, retry):
+    """Every REVERIFY_REQUIRED wait: with retry_after, the same request asked at that time (the wait's own cause
+    cleared) is allowed; without one, the answer names what waiting cannot clear and says so."""
+    assert answer["decision"] == "REVERIFY_REQUIRED", answer
+    if "retry_after" in answer:
+        again = retry(answer["retry_after"])
+        assert again["decision"] == "ALLOW", (answer["reason"], answer.get("after_wait"), again)
+    else:
+        assert answer.get("after_wait") and "does not get this through" in answer["remedy"], answer
+
+
+def test_a_burst_names_the_budget_behind_it_and_retries_after_the_reset():
+    limits = {"hosted_build": {"min_spacing_seconds": 0, "per_project_per_day": 5}}
+    with env(limits=limits):
+        fresh()
+        ledger = metering.MemoryLedger()
+        for n in range(5):
+            assert decide(request(sha=str(n) * 40), ledger, caller=LANE, now=NOW + n * 60)["decision"] == "ALLOW"
+        burst = decide(request(sha="9" * 40), ledger, caller=LANE, now=NOW + 300)
+        assert burst["reason"] == "BUILD_BURST" and burst["after_wait"] == "BUDGET_EXCEEDED", burst
+        assert burst["retry_after"] > 1501 and burst["resets_at"].endswith("T00:00:00Z"), burst
+        assert_wait_is_honest(burst, lambda wait: decide(request(sha="9" * 40), ledger, caller=LANE,
+                                                         now=NOW + 300 + wait))
+
+
+def test_a_saturated_service_names_the_budget_behind_it():
+    full = [{"provider": "vercel", "source": "live", "deployments_today": 10, "in_flight": 4, "projects_in_flight": {}}]
+    with env(limits={"hosted_build": {"per_project_per_day": 1}}):
+        fresh()
+        ledger = metering.MemoryLedger()
+        assert decide(request(sha="1" * 40), ledger, caller=LANE, provide=evidence(builds=[SITE]),
+                      now=NOW)["decision"] == "ALLOW"
+        busy = decide(request(sha="2" * 40), ledger, caller=LANE, provide=evidence(builds=[SITE], capacity=full),
+                      now=NOW + 1000)
+        assert busy["reason"] == "SERVICE_AT_CAPACITY" and busy["after_wait"] == "BUDGET_EXCEEDED", busy
+        assert "priority_request" not in busy, "priority never waives a saturated service"
+        assert_wait_is_honest(busy, lambda wait: decide(request(sha="2" * 40), ledger, caller=LANE,
+                                                        provide=evidence(builds=[SITE]), now=NOW + 1000 + wait))
+
+
+def test_pacing_names_the_owner_requirement_behind_a_lanes_production_push():
+    with env():
+        fresh()
+        ledger = metering.MemoryLedger()
+        main = "refs/heads/main"
+        assert decide(request(ref=main, sha="1" * 40), ledger, caller=COORDINATOR, now=NOW)["decision"] == "ALLOW"
+        paced = decide(request(ref=main, sha="2" * 40), ledger, caller=LANE, now=NOW + 30)
+        assert paced["reason"] == "BUILD_PACED" and paced["after_wait"] == "OWNER_REQUIRED", paced
+        assert "retry_after" not in paced and "priority_request" not in paced, "no wait or priority clears it"
+        assert paced["grant_request"] and "coordinator" in paced["remedy"], paced
+        assert_wait_is_honest(paced, None)
+        later = decide(request(ref=main, sha="2" * 40), ledger, caller=LANE, now=NOW + 1000)
+        assert later["reason"] == "OWNER_REQUIRED", "the refusal pacing named is the one that follows"
+        ledger.grant_issue({"grant_id": "g-1", "action": "hosted_build", "resource_owner": OWNER.lower(),
+                            "resource_name": REPO.lower(), "uses_total": 1, "uses_left": 1, "issued_at": NOW,
+                            "expires_at": NOW + DAY, "issued_by": "owner", "reason": "x"})
+        assert decide(request(ref=main, sha="4" * 40), ledger, caller=COORDINATOR,
+                      now=NOW + 1010)["decision"] == "ALLOW"
+        granted = decide(request(ref=main, sha="3" * 40), ledger, caller=LANE, now=NOW + 1030)
+        assert granted["reason"] == "BUILD_PACED" and "after_wait" not in granted, ("a grant clears what follows", granted)
+        assert grant_unused(ledger), "naming what follows takes no grant"
+        assert_wait_is_honest(granted, lambda wait: decide(request(ref=main, sha="3" * 40), ledger, caller=LANE,
+                                                           now=NOW + 1030 + wait))
+
+
+def grant_unused(ledger):
+    return ledger.grants["g-1"]["uses_left"] == 1
+
+
+def test_pending_ci_on_a_deploy_names_the_budget_behind_it():
+    with env(limits={"hosted_build": {"per_project_per_day": 1}}):
+        fresh()
+        ledger = metering.MemoryLedger()
+        deploy = request(trigger="railway_up", ref=None)
+        assert decide(deploy, ledger, caller=COORDINATOR, provide=released(readiness()), now=NOW)["decision"] == "ALLOW"
+        pending = decide(deploy, ledger, caller=COORDINATOR, provide=released(readiness(pending=["test"])),
+                         now=NOW + 1000)
+        assert pending["reason"] == "CI_PENDING" and pending["after_wait"] == "BUDGET_EXCEEDED", pending
+        assert pending["retry_after"] > metering.CI_PENDING_RETRY_SECONDS, pending
+        assert_wait_is_honest(pending, lambda wait: decide(deploy, ledger, caller=COORDINATOR,
+                                                           provide=released(readiness()), now=NOW + 1000 + wait))
+
+
+def test_pending_ci_alone_keeps_its_short_retry():
+    with env():
+        fresh()
+        ledger = metering.MemoryLedger()
+        deploy = request(trigger="railway_up", ref=None)
+        pending = decide(deploy, ledger, caller=COORDINATOR, provide=released(readiness(pending=["test"])), now=NOW)
+        assert pending["retry_after"] == metering.CI_PENDING_RETRY_SECONDS and "after_wait" not in pending, pending
+        assert_wait_is_honest(pending, lambda wait: decide(deploy, ledger, caller=COORDINATOR,
+                                                           provide=released(readiness()), now=NOW + wait))
+
+
+def test_the_merge_gates_ci_wait_names_the_owner_requirement_behind_a_lanes_merge():
+    doc = {"formatVersion": 1, "gates": [{"name": "fast", "command": "make test", "when": ["pull_request"],
+                                          "runner": "macos", "timeoutMinutes": 10}]}
+    gated = policy(required_ci={"gates": ["fast"], "sources": ["run", "reported"]})
+    with env(policy_body=gated), patch.object(gateway, "read_ci_doc", lambda o, n, s: doc), \
+            patch.object(gateway, "commit_tree", lambda o, n, s: "b" * 40):
+        fresh()
+        ledger = metering.MemoryLedger()
+        merge = request(action="production_merge", ref="refs/heads/main")
+        pending = decide(merge, ledger, caller=LANE, now=NOW)
+        assert pending["reason"] == "CI_PENDING" and pending["after_wait"] == "OWNER_REQUIRED", pending
+        assert "retry_after" not in pending and pending["grant_request"], pending
+        assert_wait_is_honest(pending, None)
+        coordinator = decide(merge, ledger, caller=COORDINATOR, now=NOW + 1)
+        assert coordinator["reason"] == "CI_PENDING" and "after_wait" not in coordinator, coordinator
 
 
 if __name__ == "__main__":

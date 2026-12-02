@@ -3585,6 +3585,12 @@ def authorize(request, verifier=None, admin=False, now=None, caller=None, provid
             refused = merge_ci_refusal(policy, claim["owner"], claim["name"], context.get("ref"),
                                        context.get("new_sha"), ledger, read_ci_doc, commit_tree, now)
             if refused is not None:
+                if refused.decision == "REVERIFY_REQUIRED" and refused.extra.get("retry_after"):
+                    # The merge itself is checked only once CI passes: name now what refuses it then.
+                    after = metering.after_wait_for(action, policy, claim, context, caller,
+                                                    budget_policy()["limits"], seen, ledger, now)
+                    if after:
+                        metering.name_after_wait(refused, after, action, claim, context, "CI")
                 return metered_finish(refused)
         return metered_finish(metering.evaluate_repo(action, policy, claim, context, caller,
                                                      budget_policy()["limits"], seen, ledger, now,

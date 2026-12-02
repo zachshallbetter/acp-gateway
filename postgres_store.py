@@ -1116,6 +1116,13 @@ class PostgresStore:
         return {**dict(stored), "issued_at": float(stored["issued_at"]), "expires_at": float(stored["expires_at"]),
                 "created": created}
 
+    def grant_available(self, action, owner, name, now):
+        """Whether grant_take would find a grant, without taking one."""
+        return self.connection.execute(
+            "SELECT 1 FROM budget_grants WHERE action=%s AND uses_left > 0 AND expires_at > %s "
+            "AND (resource_owner IS NULL OR (resource_owner=%s AND resource_name=%s)) LIMIT 1",
+            (action, _timestamp(now), (owner or "").lower(), (name or "").lower())).fetchone() is not None
+
     def grant_take(self, action, owner, name, now):
         row = self.connection.execute(
             "UPDATE budget_grants SET uses_left = uses_left - 1 WHERE grant_id = ("

@@ -454,7 +454,6 @@ def _caller_may_reach_production(caller):
 
 
 CI_PENDING_RETRY_SECONDS = 60
-MISSING_CREDENTIAL_RETRY_SECONDS = 3600   # the owner has to act, so agents are told to wait an hour
 
 
 def release_refusal(release, owner, name, builds, owner_rollback=False):
@@ -536,8 +535,7 @@ def evaluate_repo(action, policy, claim, context, caller, limits, evidence, ledg
                            "deployment on every host that serves ACP. Tell your coordinator, commit locally, "
                            "and ask again once it is set.",
                            provider_error={"provider": evidence.get("provider"), "kind": evidence.get("kind"),
-                                           "missing_setting": setting},
-                           retry_after=MISSING_CREDENTIAL_RETRY_SECONDS)
+                                           "missing_setting": setting})     # no retry_after: no wait clears it
         return Outcome("REVERIFY_REQUIRED", reason,
                        f"ACP could not read {evidence.get('provider') or 'provider'} evidence "
                        f"({evidence.get('detail') or 'unavailable'}), so it cannot tell whether this would "
@@ -561,6 +559,12 @@ def evaluate_repo(action, policy, claim, context, caller, limits, evidence, ledg
     refused = release_refusal(evidence.get("release"), owner, name, evidence["builds"],
                               owner_rollback=(caller or {}).get("kind") == "owner")
     if refused:
+        if refused.reason == "CI_PENDING":
+            capacity = {c["provider"]: c for c in evidence.get("capacity") or []}
+            after = _after_wait(ledger, limits, metered, action, owner, name, caller, building, capacity, now,
+                                production)
+            if after:
+                _name_after_wait(refused, after, action, owner, name, context, "CI")
         return refused
     # A push of one commit builds once, so asking again is a replay. A CLI deploy or a manual
     # dispatch starts a new run each time, so each invocation is its own record.
@@ -626,7 +630,7 @@ def evaluate_repo(action, policy, claim, context, caller, limits, evidence, ledg
     # be fixing, so they inform but never refuse; a merge, whose commit GitHub has, is checked exactly.
     if any(w.get("read_at") for w in unbounded):
         advice.setdefault("recommendations", []).append({
-            "code": "WORKFLOW_UNBOUNDED_ON_BRANCH",
+            "code": "WORKFLOW_UNBOUNDED_ON_BRANCH", "blocking": False,
             "text": "On " + str(unbounded[0]["read_at"]) + ", " + ", ".join(w["path"] for w in unbounded) +
                     " lack a timeout or a concurrency group; if this push does not bound them, the merge is "
                     "refused until it does."})
@@ -665,25 +669,23 @@ def evaluate_repo(action, policy, claim, context, caller, limits, evidence, ledg
             open_ = _priority_open(ledger, limits, caller, {"blocking": "continue_work", "reason": "-" * 8},
                                    building, day) if paced["reason"] in ("BUILD_PACED", "BUILD_IN_FLIGHT") \
                 else None
-            detail, remedy, retry_after, behind = paced["detail"], paced["remedy"], paced["retry_after"], {}
-            if exceeded:
-                # The budget is checked only once pacing clears, so say now that it refuses this push too:
-                # otherwise the agent waits out the pacing and meets a second refusal.
-                reason, over, resets_at, reset_in = _budget_terms(action, exceeded, now)
-                waived = open_ if exceeded["kind"] == "project" else None
-                detail += f" Once pacing clears, this push is refused for its budget too ({reason}): {over}"
-                remedy = (f"Waiting {retry_after} seconds does not get this push through. Commit locally and keep "
-                          f"working; push once the budget resets at {resets_at}, with everything batched"
-                          + ("; if you cannot continue without this push, ask for priority, which waives both "
-                             "(see priority_request)" if waived else "")
-                          + f"; or ask the owner for a grant: {grant_command(action, owner, name, context.get('reason'))}")
-                retry_after = max(retry_after, reset_in)
-                open_ = waived
-                behind = {"after_pacing": reason, "resets_at": resets_at}
-            return Outcome("REVERIFY_REQUIRED", paced["reason"], detail, remedy,
-                           retry_after=retry_after,
-                           budget={"day": day, "usage": usage, "exceeded": exceeded},
-                           **({"priority_request": _priority_request(open_)} if open_ else {}), **behind, **common)
+            out = Outcome("REVERIFY_REQUIRED", paced["reason"], paced["detail"], paced["remedy"],
+                          retry_after=paced["retry_after"], budget={"day": day, "usage": usage, "exceeded": exceeded},
+                          **common)
+            # Pacing returns before the production and budget checks, so name now what refuses this push once
+            # pacing clears: otherwise the agent waits out the pacing and meets a second refusal.
+            after = _after_wait(ledger, limits, metered, action, owner, name, caller, building, capacity, now,
+                                production)
+            if after:
+                open_ = open_ if after["waivable_by_priority"] else None
+                _name_after_wait(out, after, action, owner, name, context, "pacing", priority=bool(open_))
+            if open_ and not after:
+                out.remedy += " If you cannot continue without this push, ask for priority, which waives pacing " \
+                              "(see priority_request)."
+            if open_:
+                out.extra["priority_request"] = _priority_request(
+                    open_, ["pacing", "project_budget"] if after else ["pacing"])
+            return out
 
     grant = None
     if production and not _caller_may_reach_production(caller):
@@ -740,6 +742,70 @@ def evaluate_repo(action, policy, claim, context, caller, limits, evidence, ledg
                    budget={"day": day, "usage": _usage(ledger, action, limits, metered, owner, name, building,
                                                        capacity, day, now)[0]},
                    grant_id=grant, **common)
+
+
+def _after_wait(ledger, limits, metered, action, owner, name, caller, building, capacity, now, production):
+    """The refusal this request meets once the wait it was given (pacing, pending CI) clears, from what is known
+    now, or None. Read-only: it takes no grant and records nothing. One owner grant covers both checks, as in
+    evaluate_repo, so an available grant clears both."""
+    grant = ledger.grant_available(action, owner, name, now)
+    if production and not _caller_may_reach_production(caller) and not grant:
+        return {"reason": "OWNER_REQUIRED", "waivable_by_priority": False}
+    if not building or grant:
+        return None
+    usage, exceeded = _usage(ledger, action, limits, metered, owner, name, building, capacity, budget_day(now), now)
+    if not exceeded or (action in AWARE_BUDGETS and _caller_may_reach_production(caller)):
+        return None                                   # a coordinator's merge count is awareness, never a refusal
+    reason, over, resets_at, reset_in = _budget_terms(action, exceeded, now)
+    return {"reason": reason, "over": over, "resets_at": resets_at, "reset_in": reset_in,
+            "waivable_by_priority": exceeded["kind"] == "project" and action == "hosted_build"}
+
+
+def _name_after_wait(out, after, action, owner, name, context, wait, priority=False):
+    """Rewrite a REVERIFY_REQUIRED answer so it names the refusal waiting behind it (`after_wait`), says waiting
+    does not help, and sets retry_after to when asking again can succeed: the budget reset, or none at all when
+    only the owner or a coordinator can clear it."""
+    waited = out.extra.get("retry_after")
+    grant = grant_command(action, owner, name, context.get("reason"))
+    if after["reason"] == "OWNER_REQUIRED":
+        out.detail += (f" Once {wait} clears, this still needs the coordinator's credential or an owner grant: it "
+                       "deploys production, and this caller cannot.")
+        out.remedy = (f"Waiting{f' {waited} seconds' if waited else ''} does not get this through. Hand it to your "
+                      f"coordinator, or ask the owner for a one-use grant: {grant}")
+        out.extra.pop("retry_after", None)
+        out.extra["grant_request"] = grant_request(action, owner, name, context.get("reason"))
+    else:
+        out.detail += f" Once {wait} clears, this is refused for its budget too ({after['reason']}): {after['over']}"
+        out.remedy = (f"Waiting{f' {waited} seconds' if waited else ''} does not get this through. Commit locally "
+                      f"and keep working; ask again once the budget resets at {after['resets_at']}, with "
+                      "everything batched"
+                      + ("; if you cannot continue without it, ask for priority, which waives both (see "
+                         "priority_request)" if priority else "")
+                      + f"; or ask the owner for a grant: {grant}")
+        out.extra["retry_after"] = max(waited or 0, after["reset_in"])
+        out.extra["resets_at"] = after["resets_at"]
+    out.extra["after_wait"] = after["reason"]
+    return out
+
+
+def after_wait_for(action, policy, claim, context, caller, limits, evidence, ledger, now):
+    """`_after_wait` for a refusal decided outside evaluate_repo (the merge CI gate), from the same evidence."""
+    if ledger is None or limits is None or not (evidence or {}).get("available"):
+        return None
+    owner, name = claim["owner"], claim["name"]
+    metered = policy.get("metered") or {"production_branches": ["main"], "providers": {}}
+    branch = (context.get("ref") or "")[len("refs/heads/"):]
+    production = action == "production_merge" or branch in metered["production_branches"] \
+        or context.get("trigger") in BRANCH_INDEPENDENT_TRIGGERS
+    building = [dict(b, repository=(owner.lower(), name.lower())) if b["provider"] == "github_actions" else b
+                for b in evidence["builds"] if b["would_build"]]
+    capacity = {c["provider"]: c for c in evidence.get("capacity") or []}
+    return _after_wait(ledger, limits, metered, action, owner, name, caller, building, capacity, now, production)
+
+
+def name_after_wait(out, after, action, claim, context, wait):
+    """Public form of _name_after_wait for the gateway."""
+    return _name_after_wait(out, after, action, claim["owner"], claim["name"], context, wait)
 
 
 def _sibling_counted(ledger, action, owner, name, context, building):
@@ -909,15 +975,13 @@ def _pacing(ledger, limits, building, capacity, now, priority_ok):
                     "detail": f"A build of {b['provider']} project {b['project']} is already running; another "
                               "push now starts a second build behind it.",
                     "remedy": "Commit locally and push when it finishes (ask again in about a minute); your next "
-                              "push carries every commit made meanwhile. If you cannot continue without this "
-                              "push, ask for priority (see priority_request)."}
+                              "push carries every commit made meanwhile."}
         if spacing and recent and now - recent[-1] < spacing:
             wait = int(recent[-1] + spacing - now) + 1
             return {"reason": "BUILD_PACED", "build": b, "retry_after": wait,
                     "detail": f"{b['provider']} project {b['project']} built {int(now - recent[-1])} seconds ago; "
                               f"builds of one project are spaced at least {spacing} seconds apart.",
-                    "remedy": f"Commit locally and push in {wait} seconds with everything batched. If you cannot "
-                              "continue without this push, ask for priority (see priority_request)."}
+                    "remedy": f"Commit locally and push in {wait} seconds with everything batched."}
     return None
 
 
@@ -938,8 +1002,14 @@ def _priority_open(ledger, limits, caller, priority, builds, day):
     return {"remaining": remaining} if remaining > 0 else None
 
 
-def _priority_request(open_):
+PRIORITY_WAIVES = ("pacing", "project_budget")   # never a service limit, a burst, a saturated service or the owner
+
+
+def _priority_request(open_, waives):
+    """How to ask for priority, and exactly which refusals it waives for this request."""
+    assert waives and set(waives) <= set(PRIORITY_WAIVES), waives
     return {"field": "context.priority", "blocking": list(PRIORITY_BLOCKING), "remaining_today": open_["remaining"],
+            "waives": list(waives),
             "example": {"blocking": "continue_work", "reason": "the lane needs this branch built to continue"}}
 
 
@@ -980,13 +1050,13 @@ def _budget_refusal(ledger, action, owner, name, context, exceeded, usage, day, 
         project=project_id(exceeded["build"]) if exceeded.get("build") else None)
     remedy = (f"{COLLABORATE} Commit locally and keep working; push once the budget resets at {resets_at}, "
               "with everything batched"
-              + ("; if you cannot continue without this push, ask for priority (see priority_request)"
-                 if priority_open else "")
+              + ("; if you cannot continue without this push, ask for priority, which waives this project's "
+                 "budget (see priority_request)" if priority_open else "")
               + f"; or ask the owner for a grant: {grant_command(action, owner, name, context.get('reason'))}")
     return Outcome("AUTH_REQUIRED", reason, detail, remedy,
                    budget={"day": day, "usage": usage, "exceeded": {k: v for k, v in exceeded.items() if k != "build"}},
                    grant_request=grant_request(action, owner, name, context.get("reason")), resets_at=resets_at,
-                   **({"priority_request": _priority_request(priority_open)} if priority_open else {}),
+                   **({"priority_request": _priority_request(priority_open, ["project_budget"])} if priority_open else {}),
                    **{**common, "advice": advice})
 
 
@@ -999,7 +1069,7 @@ def advise(ledger, limits, metered, claim, context, action, building, capacity, 
 
     def recommend(code, text):
         if not any(r["code"] == code for r in recommendations):
-            recommendations.append({"code": code, "text": text})
+            recommendations.append({"code": code, "text": text, "blocking": False})
 
     for b in building:
         pid = project_id(b)
@@ -1291,6 +1361,12 @@ class MemoryLedger:
         created = row["grant_id"] not in self.grants
         self.grants.setdefault(row["grant_id"], dict(row))
         return {**self.grants[row["grant_id"]], "created": created}
+
+    def grant_available(self, action, owner, name, now):
+        return any(g["action"] == action and g["uses_left"] > 0 and g["expires_at"] > now and
+                   (g["resource_owner"] is None or ((g["resource_owner"] or "").lower() == (owner or "").lower()
+                                                    and (g["resource_name"] or "").lower() == (name or "").lower()))
+                   for g in self.grants.values())
 
     def grant_take(self, action, owner, name, now):
         for grant_id in sorted(self.grants):

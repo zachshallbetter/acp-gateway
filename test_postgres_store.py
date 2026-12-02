@@ -271,8 +271,12 @@ class PostgresStoreTests(unittest.TestCase):
             self.assertFalse(again["created"])
             self.assertAlmostEqual(again["expires_at"], now + 600, places=3)
         with postgres_store.transaction() as store:
+            self.assertTrue(store.grant_available("production_merge", "Synthetic", "Granted", now))
+            self.assertTrue(store.grant_available("production_merge", "synthetic", "granted", now),
+                            "looking takes no use")
             self.assertEqual(store.grant_take("production_merge", "Synthetic", "Granted", now), grant_id)
         with postgres_store.transaction() as store:
+            self.assertFalse(store.grant_available("production_merge", "synthetic", "granted", now))
             self.assertIsNone(store.grant_take("production_merge", "synthetic", "granted", now))
         lease = uuid.uuid4().hex + uuid.uuid4().hex
         session = "session-" + uuid.uuid4().hex[:8]
