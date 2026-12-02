@@ -1123,8 +1123,20 @@ def validated_policy(raw):
                          "number": number})
     manifest = validated_manifest(raw.get("artifact_manifest"), policy_id)
     metered = metering.validated_metered(raw.get("metered"), policy_id)
+    required_ci = raw.get("required_ci")
+    if required_ci is not None:
+        if not isinstance(required_ci, dict) or set(required_ci) != {"gates", "sources"}:
+            raise ValueError(f"{policy_id}: required_ci must be {{gates, sources}}")
+        gates_, sources_ = required_ci["gates"], required_ci["sources"]
+        if not isinstance(gates_, list) or not gates_ or len(set(gates_)) != len(gates_) or not all(
+                isinstance(g, str) and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,39}", g) for g in gates_):
+            raise ValueError(f"{policy_id}: required_ci.gates must be distinct gate names from ci.json")
+        if not isinstance(sources_, list) or not sources_ or not set(sources_) <= {"run", "reported"}:
+            raise ValueError(f"{policy_id}: required_ci.sources must list run and/or reported")
     normalised = {"policy_id": policy_id, "version": version, "status": status, "repository": repo,
                   "protected_actions": sorted(set(actions)), "recovery_authorizations": recovery}
+    if required_ci is not None:
+        normalised["required_ci"] = {"gates": list(required_ci["gates"]), "sources": sorted(set(required_ci["sources"]))}
     if declared:
         # Binds a ProjectsV2 board to this governed resource, which is what lets
         # the board read -- the only ACP call some clients make -- be gated.
@@ -3568,6 +3580,11 @@ def authorize(request, verifier=None, admin=False, now=None, caller=None, provid
             except Exception as exc:                         # unavailable evidence, never permission
                 seen = {"available": False, "kind": "UNAVAILABLE", "provider": "providers",
                         "detail": type(exc).__name__}
+        if action == "production_merge" and policy.get("required_ci"):
+            refused = merge_ci_refusal(policy, claim["owner"], claim["name"], context.get("ref"),
+                                       context.get("new_sha"), ledger, read_ci_doc, commit_tree, now)
+            if refused is not None:
+                return metered_finish(refused)
         return metered_finish(metering.evaluate_repo(action, policy, claim, context, caller,
                                                      budget_policy()["limits"], seen, ledger, now,
                                                      trace["request_id"]))
@@ -5891,7 +5908,7 @@ def _ci_gates(doc):
     return gates
 
 
-def enqueue_ci_jobs(owner, name, ref, sha, reason, ledger, read_ci, tree_of, now):
+def enqueue_ci_jobs(owner, name, ref, sha, reason, ledger, read_ci, tree_of, now, accepted_sources=None):
     """Queue the project's gates for `reason` on an exact commit. Gates already passed for the commit's tree and
     toolchain are not queued again; queued jobs for older commits of the same ref are cancelled."""
     if reason not in CI_JOB_REASONS:
@@ -5912,7 +5929,8 @@ def enqueue_ci_jobs(owner, name, ref, sha, reason, ledger, read_ci, tree_of, now
     for gate in _ci_gates(doc):
         if reason not in gate.get("when", []):
             continue
-        if ledger.ci_result_lookup(owner, name, tree, gate["name"], toolchain):
+        prior = ledger.ci_result_lookup(owner, name, tree, gate["name"], toolchain)
+        if prior and (accepted_sources is None or (prior.get("source") or "reported") in accepted_sources):
             skipped.append({"gate": gate["name"], "why": "already passed on this tree"})
             continue
         job_id = metering.record_key("ci_job", owner.lower(), name.lower(), sha, gate["name"])
@@ -6005,6 +6023,80 @@ def commit_tree(owner, name, sha):
 
 def branch_head(owner, name, ref):
     return providers._github_ref_sha(owner, name, ref, _github_token_for, providers._fetch)
+
+
+CI_PENDING_RETRY_SECONDS = 60
+
+
+def merge_ci_refusal(policy, owner, name, ref, sha, ledger, read_ci, tree_of, now):
+    """The refusal for a production merge whose required CI has not passed on the merged tree, else None (#159).
+    Missing gates are queued for internal runners as pre_merge jobs; queued or running ones answer CI_PENDING."""
+    required = policy.get("required_ci")
+    if not required:
+        return None
+    if ledger is None:
+        return metering.Outcome("REVERIFY_REQUIRED", "REPORT_STORE_UNAVAILABLE",
+                                "This ACP deployment has no shared store, so it cannot read CI results.",
+                                "Send the merge to the ACP endpoint that runs on PostgreSQL.")
+    try:
+        tree = tree_of(owner, name, sha)
+        doc = read_ci(owner, name, sha)
+    except (GatewayError, providers.ProviderError) as exc:
+        tree, doc = None, None
+        unreadable = type(exc).__name__
+    else:
+        unreadable = None
+    if not tree:
+        return metering.Outcome("REVERIFY_REQUIRED", "CI_EVIDENCE_UNAVAILABLE",
+                                f"ACP could not read the tree of {sha[:12]} ({unreadable or 'not on GitHub'}), so it "
+                                "cannot tell whether the required CI passed.",
+                                "Ask again in a minute; push the head first if it is not on GitHub.",
+                                retry_after=CI_PENDING_RETRY_SECONDS)
+    toolchain = ci_toolchain_digest(doc)
+    jobs = {j["gate_name"]: j for j in ledger.ci_jobs_list(owner, name, limit=200) if j["sha"] == sha}
+    failed, pending, missing, wrong_source = [], [], [], []
+    for gate in required["gates"]:
+        row = ledger.ci_result_latest(owner, name, tree, gate, toolchain)
+        if row and row["exit_code"] == 0 and (row.get("source") or "reported") in required["sources"]:
+            continue
+        if row and row["exit_code"] != 0:
+            failed.append(gate)
+        elif jobs.get(gate, {}).get("state") in ("queued", "claimed"):
+            pending.append(gate)
+        elif row and row["exit_code"] == 0:
+            wrong_source.append(gate)
+        else:
+            missing.append(gate)
+    if failed:
+        return metering.Outcome("DENY", "CI_FAILED",
+                                f"Required CI failed on {sha[:12]}: {', '.join(failed)}.",
+                                "Fix it, push, and merge the head whose required gates pass "
+                                f"(`.agents/acp/acp gate {failed[0]}`).", ci={"tree": tree, "failed": failed})
+    queued = []
+    if missing or wrong_source:
+        gates_doc = {**(doc or {}), "gates": [dict(g, when=["pre_merge"]) for g in _ci_gates(doc)
+                                              if g["name"] in set(missing) | set(wrong_source)]}
+        if gates_doc["gates"]:
+            # Queued under the merge's own ref, so a newer merge attempt supersedes an older one's jobs.
+            out = enqueue_ci_jobs(owner, name, ref, sha, "pre_merge", ledger, lambda *a: gates_doc,
+                                  lambda *a: tree, now, accepted_sources=required["sources"])
+            queued = [j["gate"] for j in out["queued"]]
+    if pending or queued:
+        return metering.Outcome("REVERIFY_REQUIRED", "CI_PENDING",
+                                f"Required CI on {sha[:12]} has not finished: {', '.join(pending + queued)}.",
+                                f"Ask again in {CI_PENDING_RETRY_SECONDS} seconds; internal runners are running it. "
+                                "Or run it yourself and report it (`.agents/acp/acp gate NAME`), where reported "
+                                "results count.", retry_after=CI_PENDING_RETRY_SECONDS,
+                                ci={"tree": tree, "pending": pending + queued})
+    if not missing and not wrong_source:
+        return None                                  # every required gate passed on this tree
+    unrunnable = [g for g in missing + wrong_source if g not in {x["name"] for x in _ci_gates(doc)}]
+    return metering.Outcome("DENY", "CI_REQUIRED",
+                            f"The policy requires {', '.join(required['gates'])} to pass on {sha[:12]}'s tree "
+                            f"(from: {', '.join(required['sources'])}); missing: {', '.join(missing + wrong_source)}"
+                            + (f". ci.json at this commit has no gate named {', '.join(unrunnable)}" if unrunnable else "")
+                            + ".", "Add the gate to .agents/project/ci.json, or run `.agents/acp/acp gate NAME` on the "
+                            "head and report it, then merge again.", ci={"tree": tree, "missing": missing + wrong_source})
 
 
 def post_ci_check(row):

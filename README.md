@@ -583,6 +583,22 @@ ACP queues a project's gates (`.agents/project/ci.json`) as jobs for internal ru
   [--label gpu] --repo OWNER/* --apply`. A runner credential reaches only claim, report and the results lookup.
 - `GET /internal/ci-jobs?owner=&name=` lists a repository's jobs.
 
+### Required CI before a production merge
+
+A repository's signed policy can require CI to pass on the tree being merged (#159):
+`scripts/policy-admin.py require-ci OWNER/NAME --gate fast --gate full [--source run] --apply` sets
+`required_ci: {gates, sources}`. `sources` says which results count: `run` (an internal runner), `reported`
+(`acp gate`), or both, the default until runners exist. `--remove` drops the requirement. For a
+`production_merge` of a governed repository with `required_ci`, ACP reads the head's tree and `ci.json`, then:
+
+- `ALLOW` continues to the usual merge checks when every required gate has a passing result, from an accepted
+  source, for that tree and toolchain. A squash merge or rebase with the same tree needs no rerun.
+- `DENY CI_FAILED` when a required gate's newest result on the tree failed.
+- `REVERIFY_REQUIRED CI_PENDING` (`retry_after` 60) when a required gate is queued or running. A missing gate is
+  queued then as a `pre_merge` job for internal runners.
+- `DENY CI_REQUIRED` when a required gate can't run: `ci.json` at that commit doesn't have it.
+- `REVERIFY_REQUIRED CI_EVIDENCE_UNAVAILABLE` when the tree can't be read.
+
 ### Recovery is separate from containment
 
 A trust failure freezes protected actions. It never authorizes destructive

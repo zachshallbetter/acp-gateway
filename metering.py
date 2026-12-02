@@ -1151,6 +1151,14 @@ class MemoryLedger:
                       key=lambda r: (r["created_at"], r["record_key"]))
         return dict(rows[0]) if rows else None
 
+    def ci_result_latest(self, owner, name, tree_sha, gate_name, toolchain_digest):
+        rows = sorted((r for r in self.ci_reports.values()
+                       if r["resource_owner"] == owner.lower() and r["resource_name"] == name.lower()
+                       and r.get("tree_sha") == tree_sha and r.get("gate_name") == gate_name
+                       and r.get("toolchain_digest") == toolchain_digest),
+                      key=lambda r: (-r["created_at"], r["record_key"]))
+        return dict(rows[0]) if rows else None
+
     def ci_job_insert(self, job):
         if job["job_id"] in self.ci_jobs:
             return False

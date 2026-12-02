@@ -568,6 +568,45 @@ def cmd_protect(args) -> int:
     return 0
 
 
+def cmd_require_ci(args) -> int:
+    """Set (or remove) the CI a production merge must pass on the merged tree: gate names from the repository's
+    .agents/project/ci.json, and which results count (run by an internal runner, reported by an agent, or both)."""
+    rp = load_register_policy()
+    owner, _, name = args.repository.partition("/")
+    if not owner or not name:
+        raise SystemExit(f"error: repositories are OWNER/NAME, not {args.repository!r}")
+    if not args.remove and not args.gate:
+        raise SystemExit("error: name at least one --gate, or pass --remove")
+    key = keychain("ACP_POLICY_SIGNING_KEY")
+    version, document = production_policy()
+    policies = list(document["policies"] if isinstance(document, dict) else document)
+    policy = find_policy(policies, owner, name)
+    if policy is None:
+        raise SystemExit(f"error: no production policy governs {owner}/{name}; enroll it first")
+    updated_policy = {k: v for k, v in policy.items() if k not in ("signature", "signing_key_id", "required_ci")}
+    if not args.remove:
+        updated_policy["required_ci"] = {"gates": list(dict.fromkeys(args.gate)),
+                                         "sources": sorted(set(args.source or ["run", "reported"]))}
+    updated_policy["version"] = int(policy["version"]) + 1
+    signed = rp.sign(updated_policy, key, KEY_ID)
+    remaining = [signed if p is policy else p for p in policies]
+    updated = {**document, "policies": remaining} if isinstance(document, dict) else remaining
+    states = rp.validate(updated, key, KEY_ID)
+    bad = {pid: r["state"] for pid, r in states.items() if r["state"] != "ACTIVE"}
+    if bad:
+        raise SystemExit(f"error: the new document does not load cleanly: {bad}. Nothing was changed.")
+    what = "no required CI" if args.remove else (f"requires {', '.join(signed['required_ci']['gates'])} "
+                                                 f"from {', '.join(signed['required_ci']['sources'])}")
+    print(f"require-ci {signed['policy_id']} v{signed['version']} for {owner}/{name}: {what}")
+    if not report_change(policy, signed):
+        return refuse_unchanged(args.apply)
+    if not args.apply:
+        print("dry run: pass --apply to write it")
+        return 0
+    write_document(version, updated)
+    return 0
+
+
 def github_read(path: str, field: str) -> str:
     """One read-only GitHub API value through the owner's signed-in gh CLI."""
     result = subprocess.run(["gh", "api", path, "--jq", field], capture_output=True, text=True)
@@ -972,6 +1011,13 @@ def main() -> int:
     enroll.add_argument("--apply", action="store_true")
     coverage = sub.add_parser("coverage", help="every live Vercel project, metered or flagged with its fix")
     coverage.add_argument("repository", nargs="?", metavar="OWNER/NAME")
+    require_ci = sub.add_parser("require-ci", help="set the CI a production merge must pass on the merged tree")
+    require_ci.add_argument("repository", metavar="OWNER/NAME")
+    require_ci.add_argument("--gate", action="append", help="a gate name from the repository's ci.json (repeat)")
+    require_ci.add_argument("--source", action="append", choices=["run", "reported"],
+                            help="which results count: run (internal runner), reported (acp gate); default both")
+    require_ci.add_argument("--remove", action="store_true", help="drop the requirement")
+    require_ci.add_argument("--apply", action="store_true")
     caller = sub.add_parser("caller", help="issue a lane, coordinator or CI runner credential")
     caller.add_argument("caller_id")
     caller.add_argument("--kind", required=True, choices=["lane", "coordinator", "runner"])
@@ -985,7 +1031,8 @@ def main() -> int:
     if not (HERE / "gateway.py").exists():
         raise SystemExit("error: run this from an acp-gateway checkout")
     return {"register": cmd_register, "grant": cmd_grant, "repin": cmd_repin,
-            "unregister": cmd_unregister, "meter": cmd_meter, "protect": cmd_protect, "recover": cmd_recover, "budget-policy": cmd_budget_policy,
+            "unregister": cmd_unregister, "meter": cmd_meter, "protect": cmd_protect,
+            "require-ci": cmd_require_ci, "recover": cmd_recover, "budget-policy": cmd_budget_policy,
             "budget-grant": cmd_budget_grant, "caller": cmd_caller, "enroll": cmd_enroll,
             "coverage": cmd_coverage}[args.command](args)
 

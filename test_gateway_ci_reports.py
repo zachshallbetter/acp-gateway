@@ -394,6 +394,100 @@ def test_the_caller_registry_accepts_runners_only_with_labels():
             assert gateway.load_callers(json.dumps(signed({**base, "callers": [entry]})))["error"], entry
 
 
+# ---- the merge gate (#159) ------------------------------------------------------------------------------
+REQUIRED = {"required_ci": {"gates": ["fast", "full"], "sources": ["reported", "run"]}}
+
+
+def merge_check(ledger, policy=REQUIRED, doc=CI_DOC, tree=TREE, sha=SHA):
+    return gateway.merge_ci_refusal(policy, OWNER, REPO, "refs/heads/main", sha, ledger, lambda *a: doc,
+                                    lambda *a: tree, NOW)
+
+
+def passed(ledger, gate, exit_code=0, caller=LANE):
+    with env(**CHECKS):
+        fresh()
+        report(body(name=gate, toolchain_sha256=gateway.ci_toolchain_digest(CI_DOC), exit_code=exit_code),
+               ledger=ledger, caller=caller)
+
+
+def test_a_merge_with_every_required_gate_passed_on_the_tree_goes_through():
+    ledger = metering.MemoryLedger()
+    passed(ledger, "fast")
+    passed(ledger, "full")
+    assert merge_check(ledger) is None
+    assert merge_check(ledger, policy={}) is None, "no required_ci, no gate"
+
+
+def test_missing_gates_are_queued_for_runners_and_the_merge_waits():
+    ledger = metering.MemoryLedger()
+    passed(ledger, "fast")
+    out = merge_check(ledger)
+    assert (out.decision, out.reason) == ("REVERIFY_REQUIRED", "CI_PENDING"), out.detail
+    assert out.extra["ci"]["pending"] == ["full"] and out.extra["retry_after"] == 60
+    job = next(iter(ledger.ci_jobs.values()))
+    assert (job["gate_name"], job["reason"], job["ref"]) == ("full", "pre_merge", "refs/heads/main")
+    again = merge_check(ledger)
+    assert again.reason == "CI_PENDING" and len(ledger.ci_jobs) == 1, "a queued job is waited for, not re-queued"
+
+
+def test_a_failed_required_gate_refuses_the_merge():
+    ledger = metering.MemoryLedger()
+    passed(ledger, "fast")
+    passed(ledger, "full", exit_code=2)
+    out = merge_check(ledger)
+    assert (out.decision, out.reason) == ("DENY", "CI_FAILED") and out.extra["ci"]["failed"] == ["full"], out.detail
+
+
+def test_a_required_gate_ci_json_does_not_have_is_named():
+    ledger = metering.MemoryLedger()
+    policy = {"required_ci": {"gates": ["e2e"], "sources": ["reported"]}}
+    out = merge_check(ledger, policy=policy)
+    assert (out.decision, out.reason) == ("DENY", "CI_REQUIRED") and "no gate named e2e" in out.detail, out.detail
+
+
+def test_once_runners_are_required_an_agent_report_does_not_count():
+    ledger = metering.MemoryLedger()
+    passed(ledger, "fast")
+    passed(ledger, "full")
+    out = merge_check(ledger, policy={"required_ci": {"gates": ["fast", "full"], "sources": ["run"]}})
+    assert out.reason == "CI_PENDING" and sorted(out.extra["ci"]["pending"]) == ["fast", "full"], out.detail
+
+
+def test_an_unreadable_tree_asks_again_rather_than_guessing():
+    out = merge_check(metering.MemoryLedger(), tree=None)
+    assert (out.decision, out.reason) == ("REVERIFY_REQUIRED", "CI_EVIDENCE_UNAVAILABLE"), out.detail
+
+
+def test_required_ci_is_validated_in_the_policy():
+    from test_gateway_metering import policy as metering_policy
+    good = metering_policy(required_ci={"gates": ["fast"], "sources": ["run"]})
+    assert gateway.validated_policy(good)["required_ci"] == {"gates": ["fast"], "sources": ["run"]}
+    for bad in ({"gates": [], "sources": ["run"]}, {"gates": ["Fast"], "sources": ["run"]},
+                {"gates": ["fast"], "sources": ["ci"]}, {"gates": ["fast"]}, ["fast"]):
+        try:
+            gateway.validated_policy(metering_policy(required_ci=bad))
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {bad}")
+
+
+def test_a_production_merge_through_authorize_waits_for_required_ci_then_allows():
+    from test_gateway_metering import COORDINATOR, decide, evidence, policy as metering_policy, request
+    ledger = metering.MemoryLedger()
+    merging = metering_policy(metered={"production_branches": ["main"], "providers": {}},
+                              required_ci={"gates": ["fast"], "sources": ["reported"]})
+    with env(policy_body=merging), patch.object(gateway, "read_ci_doc", lambda *a: CI_DOC), \
+            patch.object(gateway, "commit_tree", lambda *a: TREE):
+        fresh()
+        merge = request("production_merge", ref="refs/heads/main", sha=SHA)
+        out = decide(merge, ledger, caller=COORDINATOR, provide=evidence(builds=[]))
+        assert (out["decision"], out["reason"]) == ("REVERIFY_REQUIRED", "CI_PENDING"), out
+        with patch.dict(os.environ, CHECKS):
+            report(body(name="fast", toolchain_sha256=gateway.ci_toolchain_digest(CI_DOC)), ledger=ledger)
+        out = decide(merge, ledger, caller=COORDINATOR, provide=evidence(builds=[]))
+        assert out["decision"] == "ALLOW", out
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:

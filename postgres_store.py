@@ -1015,6 +1015,15 @@ class PostgresStore:
             "ORDER BY created_at DESC, job_id LIMIT %s", (owner.lower(), name.lower(), limit)).fetchall()
         return [self._ci_job_row(r) for r in rows]
 
+    def ci_result_latest(self, owner, name, tree_sha, gate_name, toolchain_digest):
+        """The newest result (pass or fail) for this tree, gate and toolchain, or None."""
+        row = self.connection.execute(
+            "SELECT " + ", ".join(self._CI_REPORT_COLUMNS) + " FROM ci_reports WHERE resource_owner=%s AND "
+            "resource_name=%s AND tree_sha=%s AND gate_name=%s AND toolchain_digest IS NOT DISTINCT FROM %s "
+            "ORDER BY created_at DESC, record_key LIMIT 1",
+            (owner.lower(), name.lower(), tree_sha, gate_name, toolchain_digest)).fetchone()
+        return None if row is None else {**row, "created_at": _epoch(row["created_at"])}
+
     def ci_report_set_check(self, key, check_run_id):
         """Record the check run posted for a report, once; a report that already has one keeps it."""
         self.connection.execute(

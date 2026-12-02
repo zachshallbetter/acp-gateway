@@ -82,7 +82,7 @@ def same_repository(a, b):
            (str(rb.get("owner", "")).lower(), str(rb.get("name", "")).lower())
 
 
-CARRIED_FIELDS = ("boards", "notice", "artifact_manifest", "recovery_authorizations")
+CARRIED_FIELDS = ("boards", "notice", "artifact_manifest", "recovery_authorizations", "required_ci")
 
 
 def merge(existing, policy):
