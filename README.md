@@ -564,6 +564,25 @@ different exit code for the same key is refused (`CI_REPORT_CONFLICT`).
 `ACP local gate` check run through the checks-only App (see docs/GITHUB_APP.md); without it, or when
 GitHub does not answer, the answer says `check.posted: false` and the same report posts it later.
 
+### Internal CI jobs: ACP schedules, runners run
+
+ACP queues a project's gates (`.agents/project/ci.json`) as jobs for internal runners (#158):
+
+- **Queued** when a pull request opens, reopens or is marked ready (the `pull_request` gates, beside the
+  `hosted_build` decision; a failure to queue never changes it); before a merge (#159); or by
+  `POST /internal/ci-jobs/enqueue {repository, ref, sha, reason}` from a lane, coordinator or the owner for a branch
+  head. One job per repository, commit and gate. A gate that already passed on the commit's tree and toolchain is
+  not queued, and a newer commit on the same ref cancels the older one's queued jobs.
+- **Claimed** by a runner (`POST /internal/ci-jobs/claim {labels, tools}`): the oldest job whose `runner` is one of
+  the credential's labels, whose `requires` the runner's tools cover, in a repository the credential covers. The
+  lease is the gate's timeout plus five minutes; an expired lease returns the job to the queue, and a third loss
+  fails it (`RUNNER_LOST`).
+- **Reported** by that runner through `POST /internal/ci-report` with `gate.job_id`. The commit, tree and gate are
+  the job's, the result is recorded as `source: run`, the check says it was run by ACP's runner, and the job is done.
+- **Runner credentials** are issued by the owner: `scripts/policy-admin.py caller NAME --kind runner --label linux
+  [--label gpu] --repo OWNER/* --apply`. A runner credential reaches only claim, report and the results lookup.
+- `GET /internal/ci-jobs?owner=&name=` lists a repository's jobs.
+
 ### Recovery is separate from containment
 
 A trust failure freezes protected actions. It never authorizes destructive

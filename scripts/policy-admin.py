@@ -828,14 +828,19 @@ def cmd_caller(args) -> int:
     where = f"file {token_file}" if token_file else f"Keychain account {account}"
     if token_file and os.path.lexists(token_file):
         raise SystemExit(f"error: {token_file} already exists; name a new file for the token")
-    print(f"{args.kind} {args.caller_id} for {', '.join(args.repo)}; token in {where}")
+    labels = getattr(args, "label", None) or []
+    if (args.kind == "runner") != bool(labels):
+        raise SystemExit("error: a runner needs --label (linux, macos or gpu); lanes and coordinators take none")
+    print(f"{args.kind} {args.caller_id} for {', '.join(args.repo)}"
+          + (f", labels {', '.join(labels)}" if labels else "") + f"; token in {where}")
     if not args.apply:
         print("dry run: pass --apply to create the token and store the caller list in ACP")
         return 0
     token = secrets.token_urlsafe(32)
     callers = [c for c in current["callers"] if c["caller_id"] != args.caller_id]
     callers.append({"caller_id": args.caller_id, "kind": args.kind, "repos": args.repo,
-                    "token_sha256": hashlib.sha256(token.encode()).hexdigest()})
+                    "token_sha256": hashlib.sha256(token.encode()).hexdigest(),
+                    **({"labels": sorted(set(labels))} if labels else {})})
     document = {"callers_id": "acp-callers", "version": int(current.get("version", 0)) + 1, "callers": callers}
     signed = signed_document(document, key, "callers", rp)
     if token_file:
@@ -967,9 +972,11 @@ def main() -> int:
     enroll.add_argument("--apply", action="store_true")
     coverage = sub.add_parser("coverage", help="every live Vercel project, metered or flagged with its fix")
     coverage.add_argument("repository", nargs="?", metavar="OWNER/NAME")
-    caller = sub.add_parser("caller", help="issue a lane or coordinator credential")
+    caller = sub.add_parser("caller", help="issue a lane, coordinator or CI runner credential")
     caller.add_argument("caller_id")
-    caller.add_argument("--kind", required=True, choices=["lane", "coordinator"])
+    caller.add_argument("--kind", required=True, choices=["lane", "coordinator", "runner"])
+    caller.add_argument("--label", action="append", choices=["linux", "macos", "gpu"],
+                        help="for a runner: the job labels it may claim (repeat for several)")
     caller.add_argument("--repo", action="append", required=True, metavar="OWNER/NAME|OWNER/*")
     caller.add_argument("--token-file", metavar="PATH",
                         help="write the new token to this new file (mode 0600) instead of the macOS Keychain")

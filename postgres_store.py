@@ -946,6 +946,75 @@ class PostgresStore:
             (owner.lower(), name.lower(), tree_sha, gate_name, toolchain_digest)).fetchone()
         return None if row is None else {**row, "created_at": _epoch(row["created_at"])}
 
+    # ---------------------------------------------------------- CI job queue
+
+    _CI_JOB_COLUMNS = ("job_id", "resource_owner", "resource_name", "ref", "sha", "tree_sha", "gate_name", "command",
+                       "runner", "requires", "timeout_minutes", "toolchain_digest", "reason", "state", "attempts",
+                       "claimed_by", "lease_until", "outcome", "created_at", "updated_at")
+
+    def _ci_job_row(self, row):
+        if row is None:
+            return None
+        out = dict(row)
+        for column in ("lease_until", "created_at", "updated_at"):
+            out[column] = _epoch(out[column]) if out[column] is not None else None
+        return out
+
+    def ci_job_insert(self, job):
+        """Queue a job; False when the same repository, commit and gate is already queued (idempotent)."""
+        values = [job[c] if c != "requires" else json.dumps(job[c]) for c in self._CI_JOB_COLUMNS]
+        for column in ("lease_until", "created_at", "updated_at"):
+            i = self._CI_JOB_COLUMNS.index(column)
+            values[i] = _timestamp(values[i]) if values[i] is not None else None
+        cursor = self.connection.execute(
+            "INSERT INTO ci_jobs (" + ", ".join(self._CI_JOB_COLUMNS) + ") VALUES ("
+            + ", ".join(["%s"] * len(values)) + ") ON CONFLICT (job_id) DO NOTHING", values)
+        return cursor.rowcount == 1
+
+    def ci_job_get(self, job_id):
+        return self._ci_job_row(self.connection.execute(
+            "SELECT " + ", ".join(self._CI_JOB_COLUMNS) + " FROM ci_jobs WHERE job_id=%s", (job_id,)).fetchone())
+
+    def ci_job_cancel_ref(self, owner, name, ref, keep_sha, now):
+        """Cancel queued jobs for older commits of a ref; a newer commit supersedes them."""
+        return self.connection.execute(
+            "UPDATE ci_jobs SET state='cancelled', outcome='SUPERSEDED', updated_at=%s WHERE resource_owner=%s AND "
+            "resource_name=%s AND ref=%s AND sha<>%s AND state='queued'",
+            (_timestamp(now), owner.lower(), name.lower(), ref, keep_sha)).rowcount
+
+    def ci_job_requeue_expired(self, now, max_attempts=3):
+        """Claimed jobs whose lease ran out go back to the queue, or fail after max_attempts."""
+        stamp = _timestamp(now)
+        self.connection.execute(
+            "UPDATE ci_jobs SET state='failed', outcome='RUNNER_LOST', updated_at=%s WHERE state='claimed' AND "
+            "lease_until < %s AND attempts >= %s", (stamp, stamp, max_attempts))
+        self.connection.execute(
+            "UPDATE ci_jobs SET state='queued', claimed_by=NULL, lease_until=NULL, updated_at=%s WHERE "
+            "state='claimed' AND lease_until < %s", (stamp, stamp))
+
+    def ci_job_candidates(self, runners, limit=50):
+        rows = self.connection.execute(
+            "SELECT " + ", ".join(self._CI_JOB_COLUMNS) + " FROM ci_jobs WHERE state='queued' AND runner = ANY(%s) "
+            "ORDER BY created_at, job_id LIMIT %s FOR UPDATE SKIP LOCKED", (list(runners), limit)).fetchall()
+        return [self._ci_job_row(r) for r in rows]
+
+    def ci_job_claim(self, job_id, caller_id, now, lease_until):
+        cursor = self.connection.execute(
+            "UPDATE ci_jobs SET state='claimed', claimed_by=%s, attempts=attempts+1, lease_until=%s, updated_at=%s "
+            "WHERE job_id=%s AND state='queued'", (caller_id, _timestamp(lease_until), _timestamp(now), job_id))
+        return cursor.rowcount == 1
+
+    def ci_job_finish(self, job_id, state, outcome, now):
+        self.connection.execute(
+            "UPDATE ci_jobs SET state=%s, outcome=%s, lease_until=NULL, updated_at=%s WHERE job_id=%s",
+            (state, outcome, _timestamp(now), job_id))
+
+    def ci_jobs_list(self, owner, name, limit=50):
+        rows = self.connection.execute(
+            "SELECT " + ", ".join(self._CI_JOB_COLUMNS) + " FROM ci_jobs WHERE resource_owner=%s AND resource_name=%s "
+            "ORDER BY created_at DESC, job_id LIMIT %s", (owner.lower(), name.lower(), limit)).fetchall()
+        return [self._ci_job_row(r) for r in rows]
+
     def ci_report_set_check(self, key, check_run_id):
         """Record the check run posted for a report, once; a report that already has one keeps it."""
         self.connection.execute(

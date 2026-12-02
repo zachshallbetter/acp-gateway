@@ -301,16 +301,16 @@ class PostgresStoreTests(unittest.TestCase):
     def test_runtime_accepts_only_additive_newer_migrations(self):
         with psycopg.connect(DSN) as connection:
             connection.execute("INSERT INTO schema_migrations (version, checksum, applied_at, additive) "
-                               "VALUES (11, %s, CURRENT_TIMESTAMP, true)", ("a" * 64,))
+                               "VALUES (12, %s, CURRENT_TIMESTAMP, true)", ("a" * 64,))
         try:
             postgres_store.validate_schema()             # a newer, additive migration: still runs
             with psycopg.connect(DSN) as connection:
-                connection.execute("UPDATE schema_migrations SET additive = false WHERE version = 11")
+                connection.execute("UPDATE schema_migrations SET additive = false WHERE version = 12")
             with self.assertRaises(postgres_store.StorageError):
                 postgres_store.validate_schema()         # not additive: refuses
         finally:
             with psycopg.connect(DSN) as connection:
-                connection.execute("DELETE FROM schema_migrations WHERE version = 11")
+                connection.execute("DELETE FROM schema_migrations WHERE version = 12")
         postgres_store.validate_schema()
 
     def test_applied_migration_records_whether_it_is_additive(self):
@@ -429,6 +429,36 @@ class PostgresStoreTests(unittest.TestCase):
                 connection.execute("DELETE FROM ci_reports")
                 connection.execute("ALTER TABLE ci_reports ENABLE TRIGGER ci_reports_append_only")
 
+    def test_ci_jobs_queue_claim_supersede_requeue_and_finish(self):
+        base = {"resource_owner": "example-org", "resource_name": "widget", "ref": "refs/heads/feature",
+                "tree_sha": "b" * 40, "command": "make test", "runner": "linux", "requires": ["docker"],
+                "timeout_minutes": 10, "toolchain_digest": None, "reason": "pull_request", "state": "queued",
+                "attempts": 0, "claimed_by": None, "lease_until": None, "outcome": None,
+                "created_at": 1_800_000_000.0, "updated_at": 1_800_000_000.0}
+        one = {**base, "job_id": "1" * 64, "sha": "a" * 40, "gate_name": "fast"}
+        two = {**base, "job_id": "2" * 64, "sha": "c" * 40, "gate_name": "fast", "created_at": 1_800_000_001.0}
+        try:
+            with postgres_store.transaction() as store:
+                self.assertTrue(store.ci_job_insert(one))
+                self.assertFalse(store.ci_job_insert(one), "the same job is queued once")
+                self.assertTrue(store.ci_job_insert(two))
+                self.assertEqual(store.ci_job_cancel_ref("Example-Org", "widget", "refs/heads/feature", "c" * 40,
+                                                         1_800_000_002.0), 1)
+                candidates = store.ci_job_candidates(["linux"])
+                self.assertEqual([c["job_id"] for c in candidates], ["2" * 64])
+                self.assertEqual(candidates[0]["requires"], ["docker"])
+                self.assertTrue(store.ci_job_claim("2" * 64, "titan-1", 1_800_000_003.0, 1_800_000_100.0))
+                self.assertFalse(store.ci_job_claim("2" * 64, "titan-2", 1_800_000_003.0, 1_800_000_100.0))
+                store.ci_job_requeue_expired(1_800_000_200.0)
+                self.assertEqual(store.ci_job_get("2" * 64)["state"], "queued", "an expired lease requeues it")
+                store.ci_job_claim("2" * 64, "titan-1", 1_800_000_201.0, 1_800_000_300.0)
+                store.ci_job_finish("2" * 64, "done", "success", 1_800_000_250.0)
+                listed = store.ci_jobs_list("Example-Org", "widget")
+                self.assertEqual({j["job_id"]: j["state"] for j in listed}, {"1" * 64: "cancelled", "2" * 64: "done"})
+        finally:
+            with psycopg.connect(DSN) as connection:
+                connection.execute("DELETE FROM ci_jobs")
+
     def test_signed_documents_cannot_be_rewritten_or_removed(self):
         for statement in ("UPDATE signed_documents SET written_by = 'x'", "DELETE FROM signed_documents",
                           "TRUNCATE signed_documents"):
@@ -462,7 +492,7 @@ class PostgresStoreTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
-        self.assertEqual([version for version, *_ in migration_files()], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+        self.assertEqual([version for version, *_ in migration_files()], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
         postgres_store.validate_schema()
 
 

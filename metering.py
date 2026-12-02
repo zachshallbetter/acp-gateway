@@ -1129,7 +1129,7 @@ class MemoryLedger:
     tests and single-process tools do."""
 
     def __init__(self):
-        self.rows, self.grants, self.leases, self.ci_reports = {}, {}, {}, {}
+        self.rows, self.grants, self.leases, self.ci_reports, self.ci_jobs = {}, {}, {}, {}, {}
 
     def ledger_get(self, key):
         return self.rows.get(key)
@@ -1150,6 +1150,55 @@ class MemoryLedger:
                        and r.get("toolchain_digest") == toolchain_digest and r["exit_code"] == 0),
                       key=lambda r: (r["created_at"], r["record_key"]))
         return dict(rows[0]) if rows else None
+
+    def ci_job_insert(self, job):
+        if job["job_id"] in self.ci_jobs:
+            return False
+        self.ci_jobs[job["job_id"]] = dict(job)
+        return True
+
+    def ci_job_get(self, job_id):
+        job = self.ci_jobs.get(job_id)
+        return dict(job) if job else None
+
+    def ci_job_cancel_ref(self, owner, name, ref, keep_sha, now):
+        n = 0
+        for job in self.ci_jobs.values():
+            if (job["resource_owner"], job["resource_name"], job["ref"]) == (owner.lower(), name.lower(), ref) \
+                    and job["sha"] != keep_sha and job["state"] == "queued":
+                job.update(state="cancelled", outcome="SUPERSEDED", updated_at=now)
+                n += 1
+        return n
+
+    def ci_job_requeue_expired(self, now, max_attempts=3):
+        for job in self.ci_jobs.values():
+            if job["state"] == "claimed" and job["lease_until"] is not None and job["lease_until"] < now:
+                if job["attempts"] >= max_attempts:
+                    job.update(state="failed", outcome="RUNNER_LOST", updated_at=now)
+                else:
+                    job.update(state="queued", claimed_by=None, lease_until=None, updated_at=now)
+
+    def ci_job_candidates(self, runners, limit=50):
+        rows = sorted((j for j in self.ci_jobs.values() if j["state"] == "queued" and j["runner"] in runners),
+                      key=lambda j: (j["created_at"], j["job_id"]))
+        return [dict(j) for j in rows[:limit]]
+
+    def ci_job_claim(self, job_id, caller_id, now, lease_until):
+        job = self.ci_jobs.get(job_id)
+        if not job or job["state"] != "queued":
+            return False
+        job.update(state="claimed", claimed_by=caller_id, attempts=job["attempts"] + 1, lease_until=lease_until,
+                   updated_at=now)
+        return True
+
+    def ci_job_finish(self, job_id, state, outcome, now):
+        self.ci_jobs[job_id].update(state=state, outcome=outcome, lease_until=None, updated_at=now)
+
+    def ci_jobs_list(self, owner, name, limit=50):
+        rows = sorted((j for j in self.ci_jobs.values()
+                       if (j["resource_owner"], j["resource_name"]) == (owner.lower(), name.lower())),
+                      key=lambda j: (-j["created_at"], j["job_id"]))
+        return [dict(j) for j in rows[:limit]]
 
     def ci_report_set_check(self, key, check_run_id):
         row = self.ci_reports.get(key)

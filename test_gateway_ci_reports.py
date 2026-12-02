@@ -263,6 +263,137 @@ def test_post_ci_check_sends_one_completed_check_run_for_the_exact_commit():
     assert sent[0][2] == "Bearer app-jwt", "the installation is found with the checks App's own JWT"
 
 
+# ---- the job queue (#158) -------------------------------------------------------------------------------
+from test_gateway_metering import signed  # noqa: E402
+
+RUNNER = {"kind": "runner", "id": "titan-1", "repos": [f"{OWNER}/*"], "labels": ["linux"]}
+MAC = {"kind": "runner", "id": "mac-1", "repos": [f"{OWNER}/*"], "labels": ["macos"]}
+CI_DOC = {"formatVersion": 1, "toolchain": {"versions": {"rust": "1.88"}}, "gates": [
+    {"name": "fast", "command": "cargo clippy", "when": ["pull_request"], "runner": "linux", "timeoutMinutes": 20},
+    {"name": "full", "command": "cargo test", "when": ["pre_merge"], "runner": "linux", "timeoutMinutes": 45},
+    {"name": "mac", "command": "swift test", "when": ["pull_request"], "runner": "macos", "timeoutMinutes": 30,
+     "requires": ["xcode"]},
+    {"name": "Broken", "command": "x", "when": ["pull_request"], "runner": "linux", "timeoutMinutes": 5}]}
+
+
+def enqueue(ledger, sha=SHA, reason="pull_request", doc=CI_DOC, tree=TREE, now=NOW):
+    return gateway.enqueue_ci_jobs(OWNER, REPO, "refs/heads/feature", sha, reason, ledger,
+                                   lambda o, n, s: doc, lambda o, n, s: tree, now)
+
+
+def test_opening_a_pull_request_queues_its_pull_request_gates_once():
+    ledger = metering.MemoryLedger()
+    out = enqueue(ledger)
+    assert sorted(j["gate"] for j in out["queued"]) == ["fast", "mac"], out
+    again = enqueue(ledger)
+    assert again["queued"] == [] and {s["why"] for s in again["skipped"]} == {"already queued for this commit"}
+    assert sorted(j["gate"] for j in enqueue(ledger, reason="pre_merge")["queued"]) == ["full"]
+    assert enqueue(ledger, doc=None)["queued"] == [], "no ci.json, no jobs"
+    try:
+        enqueue(ledger, reason="nightly")
+    except gateway.TargetError as exc:
+        assert exc.code == "INVALID_REQUEST"
+    else:
+        raise AssertionError("an unknown reason is refused")
+
+
+def test_a_gate_already_passed_on_the_tree_is_not_queued_and_a_newer_commit_supersedes():
+    ledger = metering.MemoryLedger()
+    with env(**CHECKS):
+        fresh()
+        toolchain = gateway.ci_toolchain_digest(CI_DOC)
+        report(body(name="fast", toolchain_sha256=toolchain), ledger=ledger)
+    out = enqueue(ledger)
+    assert [j["gate"] for j in out["queued"]] == ["mac"] and out["skipped"][0]["gate"] == "fast", out
+    newer = enqueue(ledger, sha=SHA2, tree="e" * 40)
+    assert newer["cancelled_older"] == 1, "the older commit's queued mac job is cancelled"
+
+
+def test_a_runner_claims_only_what_its_labels_tools_and_repositories_allow():
+    ledger = metering.MemoryLedger()
+    enqueue(ledger)
+    assert gateway.claim_ci_job({"labels": ["macos"], "tools": []}, MAC, NOW, ledger)["job"] is None, \
+        "the mac gate requires xcode"
+    mac = gateway.claim_ci_job({"labels": ["macos"], "tools": ["xcode"]}, MAC, NOW, ledger)["job"]
+    assert mac["gate_name"] == "mac" and mac["tree_sha"] == TREE
+    linux = gateway.claim_ci_job({}, RUNNER, NOW, ledger)
+    assert linux["job"]["gate_name"] == "fast" and linux["lease_until"] == NOW + 20 * 60 + 300
+    assert gateway.claim_ci_job({}, RUNNER, NOW, ledger)["job"] is None, "nothing left for linux"
+    for caller, body_, code in ((LANE, {}, "RUNNER_REQUIRED"), (RUNNER, {"labels": ["gpu"]}, "LABEL_NOT_PERMITTED")):
+        try:
+            gateway.claim_ci_job(body_, caller, NOW, ledger)
+        except gateway.TargetError as exc:
+            assert exc.code == code, exc.code
+        else:
+            raise AssertionError(code)
+    outsider = dict(RUNNER, id="other", repos=["Someone-Else/*"])
+    enqueue(ledger, sha=SHA2, tree="e" * 40)
+    assert gateway.claim_ci_job({}, outsider, NOW, ledger)["job"] is None, "a runner sees only its repositories"
+
+
+def test_an_expired_lease_requeues_the_job_and_a_third_loss_fails_it():
+    ledger = metering.MemoryLedger()
+    enqueue(ledger, doc={"formatVersion": 1, "gates": [CI_DOC["gates"][0]]})
+    now = NOW
+    for attempt in range(3):
+        job = gateway.claim_ci_job({}, RUNNER, now, ledger)["job"]
+        assert job is not None, attempt
+        now += 20 * 60 + 301
+    assert gateway.claim_ci_job({}, RUNNER, now, ledger)["job"] is None
+    assert next(iter(ledger.ci_jobs.values()))["outcome"] == "RUNNER_LOST"
+
+
+def test_a_runner_reports_its_claimed_job_and_the_result_is_marked_run():
+    ledger = metering.MemoryLedger()
+    enqueue(ledger)
+    job = gateway.claim_ci_job({}, RUNNER, NOW, ledger)["job"]
+    payload = body(job_id=job["job_id"], exit_code=1)
+    with env(**CHECKS):
+        fresh()
+        post = Posts()
+        out = gateway.report_ci(payload, RUNNER, NOW, ledger, lambda *a: "0" * 40, post, lambda *a: None)
+        assert out["conclusion"] == "failure" and out["gate"] == "fast" and out["tree"] == TREE, out
+        assert post.rows[0]["source"] == "run" and post.rows[0]["job_id"] == job["job_id"]
+        assert ledger.ci_job_get(job["job_id"])["state"] == "done"
+        for bad_caller, bad_body, code in ((dict(RUNNER, id="titan-2"), body(job_id=job["job_id"]), "JOB_NOT_CLAIMED"),
+                                           (RUNNER, body(job_id="0" * 64), "JOB_NOT_FOUND"),
+                                           (LANE, body(job_id=job["job_id"]), "INVALID_REQUEST")):
+            try:
+                gateway.report_ci(bad_body, bad_caller, NOW, ledger, lambda *a: SHA, post, lambda *a: TREE)
+            except gateway.TargetError as exc:
+                assert exc.code == code, (code, exc.code)
+            else:
+                raise AssertionError(code)
+
+
+def test_a_runner_credential_reaches_only_its_routes():
+    gateway.refuse_runner(RUNNER, "/internal/ci-jobs/claim")
+    gateway.refuse_runner(RUNNER, "/internal/ci-report")
+    gateway.refuse_runner(LANE, "/internal/authorize")
+    for route in ("/internal/authorize", "/internal/report", "/internal/ci-jobs/enqueue", "/internal/budget"):
+        try:
+            gateway.refuse_runner(RUNNER, route)
+        except gateway.TargetError as exc:
+            assert exc.code == "RUNNER_NOT_PERMITTED"
+        else:
+            raise AssertionError(route)
+
+
+def test_the_caller_registry_accepts_runners_only_with_labels():
+    from test_gateway_metering import KEY
+    base = {"callers_id": "acp-callers", "version": 1}
+    ok = signed({**base, "callers": [{"caller_id": "titan-1", "kind": "runner", "repos": [f"{OWNER}/*"],
+                                       "token_sha256": "a" * 64, "labels": ["linux", "gpu"]}]})
+    with patch.dict(os.environ, {"ACP_POLICY_SIGNING_KEY": KEY}):
+        assert gateway.load_callers(json.dumps(ok))["error"] is None
+        for entry in ({"caller_id": "t", "kind": "runner", "repos": [f"{OWNER}/*"], "token_sha256": "a" * 64},
+                      {"caller_id": "t", "kind": "lane", "repos": [f"{OWNER}/*"], "token_sha256": "a" * 64,
+                       "labels": ["linux"]},
+                      {"caller_id": "t", "kind": "runner", "repos": [f"{OWNER}/*"], "token_sha256": "a" * 64,
+                       "labels": ["windows"]}):
+            assert gateway.load_callers(json.dumps(signed({**base, "callers": [entry]})))["error"], entry
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:

@@ -241,6 +241,19 @@ def callers_registry():
     return value
 
 
+CI_RUNNER_LABELS = ("linux", "macos", "gpu")
+# A runner claims CI jobs and reports their results; it can do nothing else through ACP.
+RUNNER_ROUTES = frozenset({"/internal/ci-jobs/claim", "/internal/ci-report", "/internal/ci-results"})
+
+
+def refuse_runner(caller, route):
+    """A runner credential reaches only the routes a runner needs (claim a job, report it, read results)."""
+    if caller and caller.get("kind") == "runner" and route not in RUNNER_ROUTES:
+        raise TargetError(403, "RUNNER_NOT_PERMITTED", f"A runner credential cannot use {route}.",
+                          remedy="Runners claim jobs (POST /internal/ci-jobs/claim) and report them "
+                                 "(POST /internal/ci-report); nothing else.")
+
+
 def load_callers(raw):
     """Verify one caller document's text: {"callers": [...], "error", "configured"}."""
     value = {"callers": [], "error": None, "configured": bool(raw)}
@@ -255,12 +268,19 @@ def load_callers(raw):
                 raise ValueError("ACP_CALLERS signature does not verify")
             seen = set()
             for entry in doc["callers"]:
-                if not isinstance(entry, dict) or set(entry) != {"caller_id", "kind", "repos", "token_sha256"}:
-                    raise ValueError("each caller is exactly {caller_id, kind, repos, token_sha256}")
+                base = {"caller_id", "kind", "repos", "token_sha256"}
+                if not isinstance(entry, dict) or set(entry) not in (base, base | {"labels"}):
+                    raise ValueError("each caller is exactly {caller_id, kind, repos, token_sha256}, plus labels "
+                                     "for a runner")
                 if not CALLER_ID_RE.match(str(entry["caller_id"])) or entry["caller_id"] in seen:
                     raise ValueError("caller_id must be a unique short lowercase identifier")
-                if entry["kind"] not in ("lane", "coordinator"):
-                    raise ValueError("caller kind must be lane or coordinator; the owner uses the admin credential")
+                if entry["kind"] not in ("lane", "coordinator", "runner"):
+                    raise ValueError("caller kind must be lane, coordinator or runner; the owner uses the admin "
+                                     "credential")
+                if (entry["kind"] == "runner") != ("labels" in entry) or "labels" in entry and (
+                        not isinstance(entry["labels"], list) or not entry["labels"]
+                        or not set(entry["labels"]) <= set(CI_RUNNER_LABELS)):
+                    raise ValueError("a runner names its labels (linux, macos, gpu); other callers name none")
                 if not isinstance(entry["repos"], list) or not entry["repos"] or \
                         not all(isinstance(r, str) and REPO_PATTERN_RE.match(r) for r in entry["repos"]):
                     raise ValueError("caller repos must be a non-empty list of owner/name or owner/*")
@@ -284,7 +304,8 @@ def caller_for(handler):
         presented = hashlib.sha256(header[7:].encode()).hexdigest()
         for entry in callers_registry()["callers"]:
             if hmac.compare_digest(presented, entry["token_sha256"]):
-                caller = {"kind": entry["kind"], "id": entry["caller_id"], "repos": list(entry["repos"])}
+                caller = {"kind": entry["kind"], "id": entry["caller_id"], "repos": list(entry["repos"]),
+                          **({"labels": list(entry["labels"])} if entry.get("labels") else {})}
                 break
     if caller is not None and admin_authorized(handler):
         caller = {"kind": "owner", "id": "owner", "repos": None}
@@ -3038,6 +3059,15 @@ def authorize(request, verifier=None, admin=False, now=None, caller=None, provid
             body, token = build_capability("operation", parsed, claim, policy, action, scope_of, now, trace["keys"])
             extra.update(capability=body, capability_token=token,
                          authorized_action={"action": action, **{k: v for k, v in scope_of.items() if v}})
+            if action == "hosted_build" and context.get("trigger") == "pull_request" and ledger is not None:
+                # Opening a pull request queues its pull_request gates for internal runners (#158). The head is on
+                # GitHub by now. A failure to queue never changes the decision; it is reported beside it.
+                try:
+                    extra["ci_jobs"] = enqueue_ci_jobs(claim["owner"], claim["name"], context["ref"],
+                                                       context["new_sha"], "pull_request", ledger, read_ci_doc,
+                                                       commit_tree, now)
+                except (GatewayError, providers.ProviderError) as exc:
+                    extra["ci_jobs"] = {"queued": [], "error": type(exc).__name__}
         elif outcome.decision == "ALLOW":
             extra["authorized_action"] = {"action": action}
         return finish(outcome.decision, outcome.reason, outcome.detail, remedy=outcome.remedy, **extra)
@@ -5629,7 +5659,7 @@ def posture_view(now=None):
 
 CI_REPORT_FIELDS = {"repository", "ref", "sha", "gate"}
 CI_GATE_FIELDS = {"command", "exit_code", "duration_seconds", "log_sha256", "machine_id", "receipt_id", "name",
-                  "toolchain_sha256"}
+                  "toolchain_sha256", "job_id"}
 CI_REPORTERS = ("lane", "coordinator", "owner")
 CI_CHECK_NAME = "ACP local gate"
 CHECKS_SETTINGS = ("ACP_CHECKS_APP_ID", "ACP_CHECKS_PRIVATE_KEY")
@@ -5681,6 +5711,9 @@ def _ci_report_shape(body):
     if gate.get("name") is not None and (not isinstance(gate["name"], str)
                                          or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,39}", gate["name"])):
         bad("gate.name", "gate.name must be the gate's name from .agents/project/ci.json.", "e.g. \"fast\".")
+    if gate.get("job_id") is not None and (not isinstance(gate["job_id"], str)
+                                           or not re.fullmatch(r"[0-9a-f]{64}", gate["job_id"])):
+        bad("gate.job_id", "gate.job_id must be the id of the job a runner claimed.", "Runners only; agents leave it out.")
     if gate.get("toolchain_sha256") is not None and (not isinstance(gate["toolchain_sha256"], str) or
                                                      not re.fullmatch(r"[0-9a-f]{64}", gate["toolchain_sha256"])):
         bad("gate.toolchain_sha256", "gate.toolchain_sha256 must be 64 hex characters.",
@@ -5703,6 +5736,11 @@ def report_ci(body, caller, now, ledger, head_sha_of, post_check, tree_of=None):
     the branch head or None; post_check(row) returns the check run id.
     """
     owner, name, ref, sha, gate = _ci_report_shape(body)
+    if caller and caller.get("kind") == "runner":
+        return report_ci_job(owner, name, ref, sha, gate, caller, now, ledger, post_check)
+    if gate.get("job_id"):
+        raise TargetError(400, "INVALID_REQUEST", "Only a runner reports a job's result.", field="gate.job_id",
+                          remedy="Leave gate.job_id out when reporting a gate you ran yourself.")
     if not caller or caller.get("kind") not in CI_REPORTERS:
         raise TargetError(403, "CALLER_REQUIRED",
                           "A local gate result is reported by a lane, a coordinator or the owner, not the shared "
@@ -5731,6 +5769,33 @@ def report_ci(body, caller, now, ledger, head_sha_of, post_check, tree_of=None):
     if not tree:
         raise UpstreamError(502, "TREE_UNAVAILABLE", f"GitHub did not return the tree of {sha[:12]}.",
                             remedy="Report again in a minute; nothing was recorded.")
+    return record_ci_result(owner, name, ref, sha, tree, gate, caller, now, ledger, post_check)
+
+
+def report_ci_job(owner, name, ref, sha, gate, caller, now, ledger, post_check):
+    """A runner's result for a job it claimed: the commit, tree and gate are the job's, so no branch-head check."""
+    if ledger is None:
+        raise TargetError(503, "REPORT_STORE_UNAVAILABLE", "This ACP deployment has no shared store.")
+    job = ledger.ci_job_get(gate.get("job_id") or "") if gate.get("job_id") else None
+    if job is None:
+        raise TargetError(404, "JOB_NOT_FOUND", "A runner reports the result of a job it claimed (gate.job_id).",
+                          remedy="Claim a job first: POST /internal/ci-jobs/claim.", field="gate.job_id")
+    if job["state"] != "claimed" or job["claimed_by"] != caller["id"]:
+        raise TargetError(409, "JOB_NOT_CLAIMED", f"Job {job['job_id'][:12]} is {job['state']}"
+                          + (f", claimed by {job['claimed_by']}" if job.get("claimed_by") else "") + ".",
+                          remedy="Report only a job this runner holds; an expired lease returned it to the queue.")
+    if (job["resource_owner"], job["resource_name"], job["ref"], job["sha"]) != (owner.lower(), name.lower(), ref, sha):
+        raise TargetError(409, "JOB_MISMATCH", "The report names a different repository, ref or commit than the job.",
+                          remedy="Send the job's repository, ref and sha exactly.")
+    gate = dict(gate, name=job["gate_name"], toolchain_sha256=gate.get("toolchain_sha256") or job.get("toolchain_digest"))
+    out = record_ci_result(owner, name, ref, sha, job["tree_sha"], gate, caller, now, ledger, post_check,
+                           source="run", job_id=job["job_id"])
+    ledger.ci_job_finish(job["job_id"], "done", "success" if gate["exit_code"] == 0 else "failure", now)
+    return out
+
+
+def record_ci_result(owner, name, ref, sha, tree, gate, caller, now, ledger, post_check, source="reported",
+                     job_id=None):
     key = ci_result_key(owner, name, tree, gate)
     row = ledger.ci_report_get(key)
     replayed = row is not None
@@ -5746,7 +5811,7 @@ def report_ci(body, caller, now, ledger, head_sha_of, post_check, tree_of=None):
                "machine_id": gate["machine_id"], "receipt_id": gate.get("receipt_id"),
                "caller_kind": caller["kind"], "caller_id": caller["id"], "check_run_id": None, "created_at": now,
                "tree_sha": tree, "gate_name": gate.get("name"), "toolchain_digest": gate.get("toolchain_sha256"),
-               "source": "reported", "job_id": None}
+               "source": source, "job_id": job_id}
         ledger.ci_report_insert(row)
     if row.get("check_run_id"):
         check = {"posted": True, "check_run_id": row["check_run_id"]}
@@ -5797,6 +5862,151 @@ def ci_result_view(query, caller, ledger):
                                                 "check_run_id": row.get("check_run_id")}}
 
 
+CI_JOB_REASONS = ("pull_request", "pre_merge", "release")
+CI_LEASE_GRACE_SECONDS = 300
+
+
+def ci_toolchain_digest(doc):
+    """The digest of a ci.json's declared tool versions, or None. Toolchain files are in the tree already; versions
+    of tools outside the repository are not, so they are what a pass also depends on. The client computes the same."""
+    versions = ((doc or {}).get("toolchain") or {}).get("versions") or {}
+    if not isinstance(versions, dict) or not versions:
+        return None
+    return metering.record_key("toolchain", *sorted(f"{k}={v}" for k, v in versions.items()))
+
+
+def _ci_gates(doc):
+    """The well-formed gates of a ci.json read from GitHub; anything malformed is left out, never guessed."""
+    gates = []
+    for gate in (doc or {}).get("gates") or []:
+        if not isinstance(gate, dict):
+            continue
+        name, command, runner, timeout = gate.get("name"), gate.get("command"), gate.get("runner"), gate.get("timeoutMinutes")
+        when, requires = gate.get("when") or [], gate.get("requires") or []
+        if isinstance(name, str) and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,39}", name) and isinstance(command, str) \
+                and 1 <= len(command) <= 512 and runner in CI_RUNNER_LABELS and isinstance(timeout, int) \
+                and not isinstance(timeout, bool) and 1 <= timeout <= 360 and isinstance(when, list) \
+                and isinstance(requires, list) and all(isinstance(r, str) for r in requires):
+            gates.append(gate)
+    return gates
+
+
+def enqueue_ci_jobs(owner, name, ref, sha, reason, ledger, read_ci, tree_of, now):
+    """Queue the project's gates for `reason` on an exact commit. Gates already passed for the commit's tree and
+    toolchain are not queued again; queued jobs for older commits of the same ref are cancelled."""
+    if reason not in CI_JOB_REASONS:
+        raise TargetError(400, "INVALID_REQUEST", f"reason must be one of {', '.join(CI_JOB_REASONS)}.", field="reason")
+    if ledger is None:
+        raise TargetError(503, "REPORT_STORE_UNAVAILABLE", "This ACP deployment has no shared store.",
+                          remedy="Ask the ACP endpoint that runs on PostgreSQL.")
+    doc = read_ci(owner, name, sha)
+    if doc is None:
+        return {"queued": [], "skipped": [], "detail": "no .agents/project/ci.json at this commit"}
+    tree = tree_of(owner, name, sha)
+    if not tree:
+        raise UpstreamError(502, "TREE_UNAVAILABLE", f"GitHub did not return the tree of {sha[:12]}.",
+                            remedy="Ask again once the commit is on GitHub.")
+    toolchain = ci_toolchain_digest(doc)
+    cancelled = ledger.ci_job_cancel_ref(owner, name, ref, sha, now)
+    queued, skipped = [], []
+    for gate in _ci_gates(doc):
+        if reason not in gate.get("when", []):
+            continue
+        if ledger.ci_result_lookup(owner, name, tree, gate["name"], toolchain):
+            skipped.append({"gate": gate["name"], "why": "already passed on this tree"})
+            continue
+        job_id = metering.record_key("ci_job", owner.lower(), name.lower(), sha, gate["name"])
+        job = {"job_id": job_id, "resource_owner": owner.lower(), "resource_name": name.lower(), "ref": ref,
+               "sha": sha, "tree_sha": tree, "gate_name": gate["name"], "command": gate["command"],
+               "runner": gate["runner"], "requires": sorted(set(gate.get("requires") or [])),
+               "timeout_minutes": gate["timeoutMinutes"], "toolchain_digest": toolchain, "reason": reason,
+               "state": "queued", "attempts": 0, "claimed_by": None, "lease_until": None, "outcome": None,
+               "created_at": now, "updated_at": now}
+        if ledger.ci_job_insert(job):
+            queued.append({"job_id": job_id, "gate": gate["name"], "runner": gate["runner"]})
+        else:
+            skipped.append({"gate": gate["name"], "why": "already queued for this commit"})
+    return {"queued": queued, "skipped": skipped, "cancelled_older": cancelled, "tree": tree}
+
+
+def enqueue_ci_request(body, caller, now, ledger, read_ci, tree_of, head_sha_of):
+    """POST /internal/ci-jobs/enqueue: a lane, coordinator or the owner queues the gates for a branch head."""
+    if not isinstance(body, dict) or set(body) - {"repository", "ref", "sha", "reason"}:
+        raise TargetError(400, "INVALID_REQUEST", "Send {repository: {owner, name}, ref, sha, reason}.")
+    repo = body.get("repository") if isinstance(body.get("repository"), dict) else {}
+    owner, name = repo.get("owner") or "", repo.get("name") or ""
+    ref, sha, reason = body.get("ref"), body.get("sha"), body.get("reason") or "pull_request"
+    if not REPO_PATTERN_RE.match(f"{owner}/{name}") or not isinstance(ref, str) or not metering._valid_ref(ref) \
+            or not isinstance(sha, str) or not metering.FULL_SHA.match(sha):
+        raise TargetError(400, "INVALID_REQUEST", "repository, a refs/heads/ ref and a full sha are required.")
+    if not caller or caller.get("kind") not in CI_REPORTERS or not caller_covers(caller, owner, name):
+        raise TargetError(403, "CALLER_OUT_OF_SCOPE", f"Queue jobs for {owner}/{name} with a lane, coordinator or "
+                          "owner credential that covers it.", remedy="Send your lane or coordinator credential.")
+    if head_sha_of(owner, name, ref) != sha:
+        raise TargetError(409, "REVISION_MISMATCH", f"{ref} on GitHub is not at {sha}.",
+                          remedy="Push the commit first; jobs are queued for a branch head.")
+    return enqueue_ci_jobs(owner, name, ref, sha, reason, ledger, read_ci, tree_of, now)
+
+
+def claim_ci_job(body, caller, now, ledger):
+    """POST /internal/ci-jobs/claim: a runner takes the oldest job it can run (its labels, its tools, its
+    repositories), with a lease of the gate's timeout plus a grace period."""
+    if not caller or caller.get("kind") != "runner":
+        raise TargetError(403, "RUNNER_REQUIRED", "Only a runner credential claims CI jobs.",
+                          remedy="The owner issues one: scripts/policy-admin.py caller NAME --kind runner --label linux.")
+    if not isinstance(body, dict) or set(body) - {"labels", "tools"}:
+        raise TargetError(400, "INVALID_REQUEST", "Send {labels: [...], tools: [...]}.")
+    labels = body.get("labels") or caller.get("labels") or []
+    tools = set(body.get("tools") or [])
+    if not isinstance(labels, list) or not set(labels) <= set(caller.get("labels") or []):
+        raise TargetError(403, "LABEL_NOT_PERMITTED", "A runner claims only jobs for the labels its credential names.",
+                          remedy=f"This credential's labels: {', '.join(caller.get('labels') or [])}.")
+    if ledger is None:
+        raise TargetError(503, "REPORT_STORE_UNAVAILABLE", "This ACP deployment has no shared store.")
+    ledger.ci_job_requeue_expired(now)
+    for job in ledger.ci_job_candidates(labels):
+        if not caller_covers(caller, job["resource_owner"], job["resource_name"]):
+            continue
+        if not set(job.get("requires") or []) <= tools:
+            continue
+        lease = now + job["timeout_minutes"] * 60 + CI_LEASE_GRACE_SECONDS
+        if ledger.ci_job_claim(job["job_id"], caller["id"], now, lease):
+            return {"job": {k: job[k] for k in ("job_id", "resource_owner", "resource_name", "ref", "sha", "tree_sha",
+                                                "gate_name", "command", "runner", "requires", "timeout_minutes",
+                                                "toolchain_digest", "reason")}, "lease_until": lease}
+    return {"job": None}
+
+
+def ci_jobs_view(query, caller, ledger):
+    owner, name = query.get("owner") or "", query.get("name") or ""
+    if not REPO_PATTERN_RE.match(f"{owner}/{name}"):
+        raise TargetError(400, "INVALID_REQUEST", "Pass ?owner= and ?name= naming a repository.", field="owner")
+    if not caller or not caller_covers(caller, owner, name):
+        raise TargetError(403, "CALLER_OUT_OF_SCOPE", f"Your credential does not cover {owner}/{name}.")
+    if ledger is None:
+        raise TargetError(503, "REPORT_STORE_UNAVAILABLE", "This ACP deployment has no shared store.")
+    return {"jobs": [{k: j[k] for k in ("job_id", "ref", "sha", "gate_name", "runner", "reason", "state", "attempts",
+                                        "claimed_by", "outcome", "created_at", "updated_at")}
+                     for j in ledger.ci_jobs_list(owner, name)]}
+
+
+def _github_token_for(owner):
+    return owner_token(owner)[0]
+
+
+def read_ci_doc(owner, name, sha):
+    """The project's .agents/project/ci.json at an exact commit, or None."""
+    return providers.github_json_file(owner, name, ".agents/project/ci.json", sha, _github_token_for)
+
+
+def commit_tree(owner, name, sha):
+    return providers.github_commit_tree(owner, name, sha, _github_token_for)
+
+
+def branch_head(owner, name, ref):
+    return providers._github_ref_sha(owner, name, ref, _github_token_for, providers._fetch)
+
+
 def post_ci_check(row):
     """Post one completed `ACP local gate` check run for a report through the checks-only App."""
     jwt = rs256_jwt(os.environ["ACP_CHECKS_APP_ID"], os.environ["ACP_CHECKS_PRIVATE_KEY"], time.time())
@@ -5813,9 +6023,11 @@ def post_ci_check(row):
     installation = call(f"/repos/{owner}/{name}/installation", "Bearer " + jwt)["id"]
     token = call(f"/app/installations/{int(installation)}/access_tokens", "Bearer " + jwt, "POST")["token"]
     passed = row["exit_code"] == 0
-    summary = (f"Reported by {row['caller_kind']} {row['caller_id']}, not run by ACP. ACP verified the reporter's "
-               f"scope and that {row['sha'][:12]} is the head of {row['ref']}.\n\n"
-               f"- Command: `{row['command']}`\n- Exit code: {row['exit_code']}\n"
+    summary = ((f"Run by ACP's runner {row['caller_id']} for a job ACP queued on {row['sha'][:12]}.\n\n"
+                if row.get("source") == "run" else
+                f"Reported by {row['caller_kind']} {row['caller_id']}, not run by ACP. ACP verified the reporter's "
+                f"scope and that {row['sha'][:12]} is the head of {row['ref']}.\n\n")
+               + f"- Command: `{row['command']}`\n- Exit code: {row['exit_code']}\n"
                f"- Duration: {row['duration_seconds']:.0f}s\n- Machine: {row['machine_id']}\n"
                f"- Log SHA-256: `{row['log_sha256']}`" + (f"\n- Register receipt: {row['receipt_id']}"
                                                          if row.get("receipt_id") else ""))
@@ -5850,6 +6062,9 @@ ENDPOINTS = {
                                 "lane, coordinator or owner credential",
     "GET /internal/ci-results?owner=&name=&tree=&gate=&toolchain=": "whether a pass exists for that tree, gate and "
                                                                     "toolchain",
+    "POST /internal/ci-jobs/enqueue": "queue a branch head's gates from its ci.json; lane, coordinator or owner",
+    "POST /internal/ci-jobs/claim": "a runner takes the oldest job its labels, tools and repositories allow",
+    "GET /internal/ci-jobs?owner=&name=": "a repository's queued, running and finished CI jobs",
     "POST /internal/integrity/snapshot": "report observed workspace state against the protected manifest",
     "GET /internal/security/integrity?owner=&name=": "expected vs observed artifact state (admin)",
     "GET /internal/security/status": "policy, authority, provider and containment health (admin)",
@@ -6079,6 +6294,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self._with_database_transaction(self.do_GET)
         self.admin = admin_authorized(self)
         try:
+            refuse_runner(caller_for(self), route)
             self.reply(200, self.internal(route, first))
         except GatewayError as exc:
             self.reply(exc.status, exc.payload())
@@ -6142,6 +6358,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if route == "/internal/ci-results":
             return ci_result_view({k: first(k) for k in ("owner", "name", "tree", "gate", "toolchain")},
                                   caller_for(self), store_ledger())
+        if route == "/internal/ci-jobs":
+            return ci_jobs_view({k: first(k) for k in ("owner", "name")}, caller_for(self), store_ledger())
         if route == "/internal/coverage":
             caller = caller_for(self)
             if first("owner") or first("name"):
@@ -6214,6 +6432,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise TargetError(404, "NOT_FOUND", f"No route {route}.", endpoints=ENDPOINTS)
         if route in ("/internal/authorize", "/internal/recover", "/internal/recovery/complete",
                      "/internal/verify-capability", "/internal/report", "/internal/ci-report",
+                     "/internal/ci-jobs/claim", "/internal/ci-jobs/enqueue",
                      "/internal/integrity/snapshot", "/internal/subagent/release", "/internal/budget/grant",
                      "/internal/posture/refresh", "/internal/documents"):
             raise TargetError(405, "METHOD_NOT_ALLOWED", f"{route} is a POST.",
@@ -6242,6 +6461,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 else None
             return self._with_database_transaction(self.do_POST)
         try:
+            refuse_runner(caller_for(self), route)
             if route == "/internal/authorize":
                 memo = getattr(self, "_evidence", None) or {}
                 self.reply(200, authorize(self.json_body(), verifier=_from_memo(memo, "verify", github_evidence),
@@ -6272,13 +6492,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.reply(200, report_event(self.json_body(event=True), caller=caller_for(self)))
                 return
             if route == "/internal/ci-report":
-                token_for = lambda owner: owner_token(owner)[0]
                 self.reply(200, report_ci(self.json_body(), caller_for(self), time.time(), store_ledger(),
-                                          lambda o, n, ref: providers._github_ref_sha(o, n, ref, token_for,
-                                                                                      providers._fetch),
-                                          post_ci_check,
-                                          lambda o, n, sha: providers.github_commit_tree(o, n, sha, token_for,
-                                                                                        providers._fetch)))
+                                          branch_head, post_ci_check, commit_tree))
+                return
+            if route == "/internal/ci-jobs/claim":
+                self.reply(200, claim_ci_job(self.json_body(), caller_for(self), time.time(), store_ledger()))
+                return
+            if route == "/internal/ci-jobs/enqueue":
+                self.reply(200, enqueue_ci_request(self.json_body(), caller_for(self), time.time(), store_ledger(),
+                                                   read_ci_doc, commit_tree, branch_head))
                 return
             if route == "/internal/integrity/snapshot":
                 self.reply(200, integrity_snapshot(self.json_body(snapshot=True),
