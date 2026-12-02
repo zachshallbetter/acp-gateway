@@ -1413,8 +1413,8 @@ RAILWAY_API = {"provider": "railway", "project": "api", "project_id": "rw-1", "w
                "why": "railway up always builds and deploys"}
 
 
-def released(release):
-    base = evidence(builds=[RAILWAY_API])
+def released(release, builds=None):
+    base = evidence(builds=builds or [RAILWAY_API])
 
     def provide(action, policy_body, claim, context):
         return {**base(action, policy_body, claim, context), "release": release}
@@ -1459,6 +1459,46 @@ def test_failed_ci_is_refused_and_named():
                      provide=released(readiness(failed=["test (failure)"], pending=["lint"])))
         assert out["decision"] == "DENY" and out["reason"] == "CI_FAILED", out
         assert "test (failure)" in out["detail"]
+
+
+def test_a_deploy_older_than_production_is_refused_except_for_the_owner():
+    vercel = [{"provider": "vercel", "project": "widget", "would_build": True, "why": "deploys"}]
+    owner = {"kind": "owner", "id": "owner", "repos": None}
+    with env():
+        for order, reason in (("behind", "DEPLOY_OLDER_THAN_PRODUCTION"), ("diverged", "DEPLOY_OLDER_THAN_PRODUCTION"),
+                              ("unknown", "PRODUCTION_REVISION_UNREADABLE")):
+            fresh()
+            release = {**readiness(), "production": [{"project_id": "prj_widget", "sha": "9" * 40, "order": order}]}
+            ledger = metering.MemoryLedger()
+            out = decide(request(trigger="cli_deploy", ref="refs/heads/main"), ledger, caller=COORDINATOR,
+                         provide=released(release, builds=vercel))
+            assert out["decision"] == "DENY" and out["reason"] == reason, (order, out)
+            assert out["remedy"] and ledger.ledger_count(metering.budget_day(NOW), ["hosted_build"]) == 0
+            if order != "unknown":
+                assert "roll production back" in out["detail"], out["detail"]
+            rollback = decide(request(trigger="cli_deploy", ref="refs/heads/main"), ledger, caller=owner,
+                              provide=released(release, builds=vercel))
+            assert rollback["decision"] == "ALLOW", ("the owner may roll back on purpose", order, rollback)
+        for order in ("ahead", "identical"):
+            fresh()
+            release = {**readiness(), "production": [{"project_id": "prj_widget", "sha": "9" * 40, "order": order}]}
+            out = decide(request(trigger="cli_deploy", ref="refs/heads/main"), metering.MemoryLedger(),
+                         caller=COORDINATOR, provide=released(release, builds=vercel))
+            assert out["decision"] == "ALLOW", (order, out)
+
+
+def test_a_deployment_is_named_only_on_a_cli_deploy():
+    with env():
+        fresh()
+        for bad in ({"deployment": "widget.vercel.app"},
+                    {"trigger": "cli_deploy", "deployment": "not a host"},
+                    {"trigger": "cli_deploy", "deployment": 7}):
+            try:
+                decide(request(**bad), metering.MemoryLedger(), caller=COORDINATOR)
+            except gateway.TargetError as exc:
+                assert exc.status == 400 and exc.remedy, exc
+            else:
+                raise AssertionError(f"expected INVALID_REQUEST for {bad}")
 
 
 def test_running_or_unstarted_ci_asks_again_later_and_counts_nothing():

@@ -86,14 +86,15 @@ ATTRIBUTION_FIELDS = frozenset({"session_id", "host_session_id", "message_addres
 RUNNING_FIELDS = frozenset({"project", "command", "session_id", "receipt_id", "since"})
 
 CONTEXT_FIELDS = frozenset({"trigger", "provider", "workflow", "run_id", "tool_use_id", "model",
-                            "reason", "machine_id", "admission", "priority", "base_ref", "pr_event"})
+                            "reason", "machine_id", "admission", "priority", "base_ref", "pr_event",
+                            "deployment"})
 PR_EVENTS = ("opened", "reopened", "ready_for_review")
 PRIORITY_BLOCKING = ("continue_work", "release", "fix")
 HOSTED = ("hosted_build", "production_merge")
 CONTEXT_LIMITS = {"context.trigger": 32, "context.provider": 32, "context.workflow": 256,
                   "context.run_id": 32, "context.tool_use_id": 128, "context.model": 64,
                   "context.reason": 512, "context.machine_id": 128, "context.base_ref": 256,
-                  "context.pr_event": 32}
+                  "context.pr_event": 32, "context.deployment": 256}
 
 
 class MeteringError(ValueError):
@@ -143,6 +144,12 @@ def validate_context(action, context, session_id):
         elif context.get("base_ref") is not None or context.get("pr_event") is not None:
             raise MeteringError("context.base_ref and context.pr_event are for the pull_request trigger only.",
                                 "context.base_ref", "Leave them out, or send trigger: pull_request.")
+        if context.get("deployment") is not None and (trigger != "cli_deploy" or not isinstance(
+                context["deployment"], str) or not re.fullmatch(r"(https://)?[A-Za-z0-9][A-Za-z0-9.-]{0,250}/?",
+                                                               context["deployment"])):
+            raise MeteringError("context.deployment is a Vercel deployment id or URL, for a cli_deploy only.",
+                                "context.deployment", "Send the deployment `vercel redeploy` or `vercel promote` "
+                                "names, e.g. my-app-abc123.vercel.app, or leave it out.")
         priority = context.get("priority")
         if priority is not None:
             if action != "hosted_build":
@@ -450,7 +457,7 @@ CI_PENDING_RETRY_SECONDS = 60
 MISSING_CREDENTIAL_RETRY_SECONDS = 3600   # the owner has to act, so agents are told to wait an hour
 
 
-def release_refusal(release, owner, name, builds):
+def release_refusal(release, owner, name, builds, owner_rollback=False):
     """The refusal for a production CLI deploy whose commit is not merged or whose CI is not green, else None.
 
     `release` is the provider evidence's readiness of the named commit; None when this is not such a deploy."""
@@ -464,6 +471,21 @@ def release_refusal(release, owner, name, builds):
                        f"Deploy from a checkout of {branch}, or run `acp deploy` with the commit, then ask again.",
                        builds=builds)
     sha = release["sha"]
+    behind = [p for p in release.get("production") or [] if p["order"] != "identical" and p["order"] != "ahead"]
+    if behind and not owner_rollback:
+        p = behind[0]
+        if p["order"] == "unknown":
+            return Outcome("DENY", "PRODUCTION_REVISION_UNREADABLE",
+                           f"ACP cannot tell whether {sha[:12]} is newer than what production runs for Vercel "
+                           f"project {p['project_id']} (its current deployment has no commit ACP can compare).",
+                           f"Ship through git: merge into {branch} and let the production build run, or ask the "
+                           "owner to deploy it.", builds=builds, release=release)
+        return Outcome("DENY", "DEPLOY_OLDER_THAN_PRODUCTION",
+                       f"Production for Vercel project {p['project_id']} runs {p['sha'][:12]}, and {sha[:12]} is "
+                       + ("older than it" if p["order"] == "behind" else "not built on top of it")
+                       + ", so this deploy would roll production back.",
+                       f"Deploy {branch}'s head instead (a redeploy of the newest production deployment, or "
+                       "`acp deploy`). Rolling production back is the owner's call.", builds=builds, release=release)
     if not release["merged"]:
         return Outcome("DENY", "NOT_ON_PRODUCTION_BRANCH",
                        f"Commit {sha[:12]} is not on {branch} of {owner}/{name}, so it has not been merged. "
@@ -535,7 +557,9 @@ def evaluate_repo(action, policy, claim, context, caller, limits, evidence, ledg
                        f"The owner enrolls the {TRIGGER_PROVIDER[trigger]} project for this repository "
                        f"(scripts/policy-admin.py enroll), then ask again.",
                        builds=evidence["builds"])
-    refused = release_refusal(evidence.get("release"), owner, name, evidence["builds"])
+    # The owner may roll production back on purpose; nobody else ships a commit older than production's.
+    refused = release_refusal(evidence.get("release"), owner, name, evidence["builds"],
+                              owner_rollback=(caller or {}).get("kind") == "owner")
     if refused:
         return refused
     # A push of one commit builds once, so asking again is a replay. A CLI deploy or a manual

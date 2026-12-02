@@ -748,8 +748,14 @@ def test_a_commit_is_looked_up_without_its_file_patches():
 
 
 # ---- production CLI deploys: merged and green ---------------------------------
-def release_routes(status="behind", runs=(), workflow=CI_BOUNDED):
+PRODUCTION_SHA = "9" * 40
+
+
+def release_routes(status="behind", runs=(), workflow=CI_BOUNDED, order="ahead", production_sha=PRODUCTION_SHA):
     return {**github_routes(workflow), "/compare/main...": {"status": status},
+            f"/compare/{production_sha}...": {"status": order},
+            "/v6/deployments?": {"deployments": [{"uid": "dpl_prod", "meta": {"githubCommitSha": production_sha}}]
+                                 if production_sha else []},
             "/check-runs": {"total_count": len(runs), "check_runs": list(runs)},
             "/v9/projects/": VERCEL_PROJECT, "AcpProject": RAILWAY_PROJECT}
 
@@ -803,6 +809,49 @@ def test_no_check_runs_yet_is_expected_ci_when_a_workflow_runs_on_push():
         fresh()
         no_push_ci = "on: pull_request\njobs: {t: {runs-on: x, timeout-minutes: 5, steps: [{run: t}]}}\n"
         assert railway_up(Fake(release_routes("identical", [], no_push_ci)))["release"]["ci_expected"] is False
+
+
+GREEN = [{"name": "t", "status": "completed", "conclusion": "success"}]
+
+
+def production_deploy(routes, **context):
+    return providers.build_evidence("hosted_build", POLICY, CLAIM,
+                                    {"trigger": "cli_deploy", "ref": "refs/heads/main", "new_sha": SHA, **context},
+                                    token_for, NOW, Fake(routes))
+
+
+def test_a_production_cli_deploy_reads_where_its_commit_stands_against_production():
+    with creds():
+        for order in ("ahead", "identical", "behind", "diverged"):
+            fresh()
+            seen = production_deploy(release_routes("identical", GREEN, order=order))
+            assert seen["release"]["production"] == [{"project_id": "prj_widget", "sha": PRODUCTION_SHA,
+                                                      "order": order}], seen["release"]
+
+
+def test_a_redeploy_ships_the_named_deployments_commit_not_the_checkout():
+    old = "1" * 40
+    with creds():
+        fresh()
+        routes = {"/v13/deployments/": {"id": "dpl_old", "meta": {"githubCommitSha": old}},
+                  **release_routes("identical", GREEN, order="behind")}
+        seen = production_deploy(routes, deployment="https://widget-abc123.vercel.app")
+        assert seen["release"]["sha"] == old and seen["release"]["production"][0]["order"] == "behind", seen
+        fresh()
+        upload = {"/v13/deployments/": {"id": "dpl_upload", "meta": {}}, **release_routes("identical", GREEN)}
+        assert production_deploy(upload, deployment="widget-up.vercel.app")["release"] == \
+            {"sha": None, "branch": "main"}, "a folder upload has no commit ACP can check"
+
+
+def test_a_production_deployment_with_no_commit_is_unknown_and_not_compared():
+    with creds():
+        fresh()
+        routes = release_routes("identical", GREEN, production_sha=None)
+        fake = Fake(routes)
+        seen = providers.build_evidence("hosted_build", POLICY, CLAIM,
+                                        {"trigger": "cli_deploy", "ref": "refs/heads/main", "new_sha": SHA},
+                                        token_for, NOW, fake)
+        assert seen["release"]["production"] == [{"project_id": "prj_widget", "sha": None, "order": "unknown"}]
 
 
 def test_a_deploy_without_a_commit_records_none_and_a_preview_is_not_checked():

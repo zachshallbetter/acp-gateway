@@ -259,7 +259,8 @@ Reason codes are stable: `POLICY_NOT_FOUND`, `POLICY_INVALID`,
 `NO_HOSTED_BUILD`, `PROVIDER_NOT_METERED`, `OVER_BUDGET_NOTED`, `BUDGET_EXCEEDED`, `PRIORITY_GRANTED`,
 `BUILD_PACED`, `BUILD_IN_FLIGHT`, `BUILD_BURST`, `SERVICE_AT_CAPACITY`, `SERVICE_LIMIT_REACHED`,
 `SERVICE_OVER_LIMIT`, `OWNER_REQUIRED`, `WORKFLOW_UNBOUNDED`, `INVOCATION_REUSED`,
-`DEPLOY_COMMIT_REQUIRED`, `NOT_ON_PRODUCTION_BRANCH`, `CI_FAILED`, `CI_PENDING`,
+`DEPLOY_COMMIT_REQUIRED`, `NOT_ON_PRODUCTION_BRANCH`, `DEPLOY_OLDER_THAN_PRODUCTION`,
+`PRODUCTION_REVISION_UNREADABLE`, `CI_FAILED`, `CI_PENDING`,
 `SUBAGENT_LIMIT_REACHED`, `BUILD_ADMITTED`, `BUILD_DUPLICATE`, `BUILD_UNATTRIBUTED`,
 `BUILD_PRIVATE_CACHE`, `PROJECT_SHARE_EXCEEDED`, `REPOSITORY_NOT_GOVERNED`, `METERED_ACTION_NOT_ENABLED`,
 `CALLER_NOT_PERMITTED`, `PROVIDER_EVIDENCE_UNAVAILABLE`,
@@ -364,7 +365,13 @@ A repository opts in by listing the first three in its policy's
    a production CLI deploy (`railway up`, or `vercel deploy` to the production branch) ships the
    commit it names in `new_sha`, so ACP refuses one that names none (`DEPLOY_COMMIT_REQUIRED`), one
    not merged into the first production branch (`NOT_ON_PRODUCTION_BRANCH`), and one whose check
-   runs failed (`CI_FAILED`); while check runs are still going, or none has started though a
+   runs failed (`CI_FAILED`). A Vercel production CLI deploy must also not be behind what
+   production runs: ACP compares it with each project's current production deployment and refuses
+   one that is older or not built on top of it (`DEPLOY_OLDER_THAN_PRODUCTION`), or whose
+   production commit it cannot read (`PRODUCTION_REVISION_UNREADABLE`); only the owner's
+   credential may roll production back. `vercel redeploy` and `vercel promote` ship the deployment
+   they name, so the client sends it as `context.deployment` and ACP checks that deployment's
+   commit, not the caller's checkout. While check runs are still going, or none has started though a
    workflow runs on pushes to that branch, it answers `REVERIFY_REQUIRED` `CI_PENDING` with
    `retry_after`. `acp deploy` waits for that and deploys a clean checkout of the commit;
 4. reads the live state of each service it would build on (Vercel: today's

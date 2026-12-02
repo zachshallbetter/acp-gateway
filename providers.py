@@ -194,6 +194,31 @@ def vercel_project(project_id, now=None, fetch=_fetch, team_id=None):
     return _cached(_CACHE, ("vercel-project", team_id, project_id), SETTINGS_TTL, now, load)
 
 
+def _deployment_sha(row, where):
+    meta = _need("vercel", row, "meta", dict, where, optional=True) or {}
+    sha = meta.get("githubCommitSha")
+    return sha if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha) else None
+
+
+def vercel_deployment_sha(id_or_url, team_id=None, fetch=_fetch):
+    """The commit a deployment was built from (GET /v13/deployments/{idOrUrl}), or None when it was not built
+    from a git commit (a folder upload). Never cached: the caller names a deployment to ship it."""
+    target = re.sub(r"^https?://", "", id_or_url or "").rstrip("/")
+    raw = fetch("vercel", _vercel_url("/v13/deployments/" + quote(target, safe=""), team_id),
+                os.getenv("ACP_VERCEL_TOKEN", "").strip())
+    _need("vercel", raw, "id", str, "deployment")
+    return _deployment_sha(raw, "deployment")
+
+
+def vercel_production_sha(project_id, team_id=None, fetch=_fetch):
+    """The commit the project's current production deployment was built from, or None when there is none or it
+    came from a folder upload (GET /v6/deployments, newest READY production deployment). Never cached."""
+    raw = fetch("vercel", _vercel_url("/v6/deployments", team_id, projectId=project_id, target="production",
+                                      state="READY", limit=1), os.getenv("ACP_VERCEL_TOKEN", "").strip())
+    rows = _need("vercel", raw, "deployments", list, "deployments")
+    return _deployment_sha(rows[0], "deployments[]") if rows else None
+
+
 def vercel_deployments_per_day(project_id, days=7, now=None, fetch=_fetch, team_id=None):
     """Deployment counts per UTC day, newest first (GET /v7/deployments)."""
     now = time.time() if now is None else now
@@ -941,6 +966,22 @@ MAX_CHECK_RUN_PAGES = 3      # 300 check runs on one commit
 CHECK_PASSING = frozenset({"success", "neutral", "skipped"})
 
 
+def github_commit_order(owner, name, base, head, token_for, fetch=_fetch):
+    """Where `head` stands against `base`: identical, ahead (built on top of it), behind (older) or diverged.
+    unknown when GitHub has either commit missing."""
+    try:
+        raw = _github(f"/repos/{quote(owner)}/{quote(name)}/compare/{quote(base)}...{quote(head)}",
+                      token_for, owner, fetch)
+    except ProviderError as exc:
+        if exc.detail in ("HTTP 404", "HTTP 422"):
+            return "unknown"
+        raise
+    status = _need("github_actions", raw, "status", str, "compare")
+    if status not in ("identical", "behind", "ahead", "diverged"):
+        raise ProviderError("github_actions", "DIVERGED", f"compare.status {status!r} is not recognised")
+    return status
+
+
 def github_release_readiness(owner, name, sha, branch, token_for, fetch=_fetch):
     """Whether a commit may be deployed to production: merged into `branch`, and its CI finished green.
 
@@ -1075,9 +1116,23 @@ def build_evidence(action, policy, claim, context, token_for, now=None, fetch=_f
         production = metered.get("production_branches") or ["main"]
         if trigger == "railway_up" or (trigger == "cli_deploy" and branch in production):
             # A CLI deploy to production ships whatever commit it names, so ACP checks that commit:
-            # merged into the production branch, and its CI finished green.
-            release = github_release_readiness(owner, name, sha, production[0], token_for, fetch) \
-                if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha or "") else {"sha": None, "branch": production[0]}
+            # merged into the production branch, and its CI finished green. A redeploy or promote of an
+            # existing deployment ships that deployment's commit, whatever the caller's checkout holds.
+            vercel = providers.get("vercel") or {}
+            shipped = sha
+            if trigger == "cli_deploy" and context.get("deployment"):
+                shipped = vercel_deployment_sha(context["deployment"], vercel.get("team_id"), fetch)
+            release = github_release_readiness(owner, name, shipped, production[0], token_for, fetch) \
+                if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", shipped or "") else {"sha": None, "branch": production[0]}
+            if trigger == "cli_deploy" and release.get("sha"):
+                # Never behind what production runs: a redeploy of an older deployment is a rollback.
+                release["production"] = []
+                for project_id in vercel.get("project_ids", []):
+                    current = vercel_production_sha(project_id, vercel.get("team_id"), fetch)
+                    release["production"].append({
+                        "project_id": project_id, "sha": current,
+                        "order": github_commit_order(owner, name, current, shipped, token_for, fetch)
+                        if current else "unknown"})
     except ProviderError as exc:
         return {"available": False, "kind": exc.kind, "provider": exc.provider, "detail": exc.detail,
                 **({"missing_setting": exc.missing_setting} if exc.missing_setting else {})}
