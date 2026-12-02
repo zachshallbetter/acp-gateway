@@ -301,16 +301,16 @@ class PostgresStoreTests(unittest.TestCase):
     def test_runtime_accepts_only_additive_newer_migrations(self):
         with psycopg.connect(DSN) as connection:
             connection.execute("INSERT INTO schema_migrations (version, checksum, applied_at, additive) "
-                               "VALUES (12, %s, CURRENT_TIMESTAMP, true)", ("a" * 64,))
+                               "VALUES (13, %s, CURRENT_TIMESTAMP, true)", ("a" * 64,))
         try:
             postgres_store.validate_schema()             # a newer, additive migration: still runs
             with psycopg.connect(DSN) as connection:
-                connection.execute("UPDATE schema_migrations SET additive = false WHERE version = 12")
+                connection.execute("UPDATE schema_migrations SET additive = false WHERE version = 13")
             with self.assertRaises(postgres_store.StorageError):
                 postgres_store.validate_schema()         # not additive: refuses
         finally:
             with psycopg.connect(DSN) as connection:
-                connection.execute("DELETE FROM schema_migrations WHERE version = 12")
+                connection.execute("DELETE FROM schema_migrations WHERE version = 13")
         postgres_store.validate_schema()
 
     def test_applied_migration_records_whether_it_is_additive(self):
@@ -417,6 +417,11 @@ class PostgresStoreTests(unittest.TestCase):
                 found = store.ci_result_lookup("Example-Org", "widget", "b" * 40, "full", "d" * 64)
                 self.assertEqual(found["record_key"], row["record_key"])
                 self.assertIsNone(store.ci_result_lookup("example-org", "widget", "b" * 40, "full", "e" * 64))
+            run = {**row, "record_key": "e" * 64, "tree_sha": "c" * 40, "caller_kind": "runner", "caller_id": "mac-1",
+                   "source": "run", "job_id": "1" * 64}
+            with postgres_store.transaction() as store:
+                store.ci_report_insert(run)                         # a runner's result for a claimed job
+                self.assertEqual(store.ci_report_get(run["record_key"])["caller_kind"], "runner")
             for statement in ("UPDATE ci_reports SET exit_code = 1", "UPDATE ci_reports SET check_run_id = 9",
                               "UPDATE ci_reports SET tree_sha = repeat('c', 40)",
                               "DELETE FROM ci_reports", "TRUNCATE ci_reports"):
@@ -492,7 +497,7 @@ class PostgresStoreTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
-        self.assertEqual([version for version, *_ in migration_files()], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+        self.assertEqual([version for version, *_ in migration_files()], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
         postgres_store.validate_schema()
 
 
