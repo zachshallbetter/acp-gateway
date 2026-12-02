@@ -1,0 +1,28 @@
+{
+  "formatVersion": 1,
+  "template": "python",
+  "toolchain": {
+    "files": [
+      ".python-version",
+      "pyproject.toml",
+      "uv.lock",
+      "requirements.txt"
+    ],
+    "versions": {
+      "python": "3.12"
+    }
+  },
+  "gates": [
+    {
+      "name": "fast",
+      "command": "uv sync --frozen --quiet && for t in test_*.py; do case $t in test_postgres_store.py|test_migrate_db.py|test_vercel_build.py) continue;; esac; .venv/bin/python \"$t\" || exit 1; done",
+      "when": [
+        "pull_request",
+        "pre_merge",
+        "release"
+      ],
+      "runner": "macos",
+      "timeoutMinutes": 15
+    }
+  ]
+}
