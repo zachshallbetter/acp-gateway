@@ -2579,7 +2579,7 @@ def _strict_object(value, allowed, label, nested=()):
         return {}
     if not isinstance(value, dict):
         raise TargetError(400, "INVALID_REQUEST", f"{label} must be a JSON object.",
-                          remedy="See GET /internal/app-status for the endpoint list and the README for the "
+                          remedy="See GET /internal/app-status for the endpoint list and docs/AUTHORIZATION.md for the "
                                  "authorize contract.", field=label)
     unknown = sorted(set(value) - allowed)
     if unknown:
@@ -3703,7 +3703,7 @@ def administer(body, now=None):
     now = time.time() if now is None else now
     if not isinstance(body, dict):
         raise TargetError(400, "INVALID_REQUEST", "The request body must be a JSON object.",
-                          remedy="See the recovery contract in the README.")
+                          remedy="See the recovery contract in docs/CONTAINMENT.md.")
     unknown = sorted(set(body) - ADMIN_FIELDS)
     if unknown:
         raise TargetError(400, "INVALID_REQUEST", f"Unknown field(s): {', '.join(unknown)}.",
@@ -3933,7 +3933,7 @@ def report_event(body, now=None, caller=None):
     now = time.time() if now is None else now
     if not isinstance(body, dict):
         raise TargetError(400, "INVALID_REQUEST", "The report body must be a JSON object.",
-                          remedy="See the report contract in the README.")
+                          remedy="See the report contract in docs/TELEMETRY.md.")
     unknown = sorted(set(body) - REPORT_FIELDS)
     if unknown:
         raise TargetError(400, "INVALID_REQUEST", f"Unknown field(s): {', '.join(unknown)}.",
@@ -4877,7 +4877,7 @@ def parse_snapshot(body):
     """Strict, bounded, and normalising. No unbounded filesystem inventories."""
     if not isinstance(body, dict):
         raise TargetError(400, "INVALID_REQUEST", "The snapshot body must be a JSON object.",
-                          remedy="See the integrity contract in the README.")
+                          remedy="See the integrity contract in docs/INTEGRITY.md.")
     unknown = sorted(set(body) - SNAPSHOT_FIELDS)
     if unknown:
         raise TargetError(400, "INVALID_REQUEST", f"Unknown field(s): {', '.join(unknown)}.",
@@ -6699,7 +6699,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
             raise TargetError(400, "INVALID_JSON", "The request body is not valid JSON.",
-                              remedy="Send a JSON object; see the authorize contract in the README.")
+                              remedy="Send a JSON object; see the authorize contract in docs/AUTHORIZATION.md.")
 
     _raw_body = None
     _rollback = None

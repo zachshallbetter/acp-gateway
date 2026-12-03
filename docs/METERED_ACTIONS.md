@@ -1,12 +1,220 @@
-# Metered actions: client contract and rollout
+# Metered actions
 
-ACP decides five actions that cost money or reach production: `hosted_build`, `production_merge`,
-`manual_ci`, `local_heavy_build` and `heavy_subagent`, and a sixth that shares the machine:
-`build_admission`, asked by the `reg` build register before a build takes a slot. The README's Policy authority section says how
-ACP decides them. This document covers what a client sends, what it does with the answer, and how the
-feature reaches production.
+Some agent actions cost money or reach production: a push that starts a hosted
+build, a production merge, a manual CI run, a heavy local build, an expensive
+subagent. ACP decides each one against a signed budget and the provider's own
+evidence, so routine work proceeds without asking the owner, and the owner is
+asked only past a budget or for production.
 
-## Request
+Six actions are metered. Two of them involve `reg`, a machine-wide build
+register that local agent sessions share:
+
+| Action | Covers | Who may ask |
+|---|---|---|
+| `hosted_build` | a push, `vercel deploy` or `railway up` that starts a Vercel build, Railway deploy or GitHub Actions run | any caller; a production branch needs a coordinator |
+| `production_merge` | a merge or promote that deploys production | coordinator or owner |
+| `manual_ci` | `workflow_dispatch` or a rerun | any caller; a production branch needs a coordinator |
+| `local_heavy_build` | a heavy build outside the `reg` build register | any caller, with a reason |
+| `heavy_subagent` | an opus or fable subagent | any caller, with a reason; 6 at once per session |
+| `build_admission` | a build taking a `reg` slot: attributed, not a duplicate, within its project's share | the register, on the requesting session's behalf |
+
+A repository opts in by listing the first three in its policy's
+`protected_actions` and naming its providers in `metered`
+(`scripts/policy-admin.py meter`). For each request ACP:
+
+1. verifies the repository through GitHub, as for any protected action;
+2. reads provider evidence: which connected Vercel projects, Railway services
+   and workflows this exact commit would build (`vercel.json` and the
+   workflows are read at `new_sha`), and whether those workflows are bounded.
+   A workflow builds when its `push` trigger runs for the branch, or, for a
+   branch with an open pull request, when its `pull_request` or
+   `pull_request_target` trigger runs for that PR's base branch (a push to an
+   open PR is a `synchronize` event; a workflow that runs both ways is one build).
+   Opening, reopening or marking ready a pull request (`trigger: pull_request`
+   with `base_ref` and `pr_event`) builds the head's workflows whose
+   `pull_request` types include that activity for the base. A workflow whose
+   jobs all name `self-hosted` in `runs-on` uses no GitHub-hosted minutes and
+   is not counted; any other `runs-on` (a hosted image, a runner group, an
+   expression) is, except in a public repository, where GitHub's standard
+   images (`ubuntu-*`, `macos-*`, `windows-*`) are free and not counted
+   (larger runners, groups and expressions still are);
+3. refuses a workflow with no `timeout-minutes` or no concurrency group
+   (`WORKFLOW_UNBOUNDED`), naming the lines to add. A push's commit is not on GitHub yet, so its
+   workflows are read at the branch, and there the same finding only advises
+   (`WORKFLOW_UNBOUNDED_ON_BRANCH` in `advice.recommendations`, never a refusal): the push may be
+   the fix. A merge, whose commit GitHub has, is checked exactly;
+   a production CLI deploy (`railway up`, or `vercel deploy` to the production branch) ships the
+   commit it names in `new_sha`, so ACP refuses one that names none (`DEPLOY_COMMIT_REQUIRED`), one
+   not merged into the first production branch (`NOT_ON_PRODUCTION_BRANCH`), and one whose check
+   runs failed (`CI_FAILED`). A Vercel production CLI deploy must also not be behind what
+   production runs: ACP compares it with each project's current production deployment and refuses
+   one that is older or not built on top of it (`DEPLOY_OLDER_THAN_PRODUCTION`), or whose
+   production commit it cannot read (`PRODUCTION_REVISION_UNREADABLE`); only the owner's
+   credential may roll production back. `vercel redeploy` and `vercel promote` ship the deployment
+   they name, so the client sends it as `context.deployment` and ACP checks that deployment's
+   commit, not the caller's checkout. While check runs are still going, or none has started though a
+   workflow runs on pushes to that branch, it answers `REVERIFY_REQUIRED` `CI_PENDING` with
+   `retry_after`. `acp deploy` waits for that and deploys a clean checkout of the commit;
+4. reads the live state of each service it would build on (Vercel: today's
+   deployments and builds in flight across the team; Railway: today's
+   deployments and the workspace usage limit), falling back to its own ledger
+   for a service it cannot read;
+5. paces builds of each provider project: one already running
+   (`BUILD_IN_FLIGHT`), one less than `min_spacing_seconds` after the last
+   (`BUILD_PACED`), a burst of `burst_builds` in `burst_minutes`
+   (`BUILD_BURST`) or a service with `per_provider_concurrent` builds running
+   (`SERVICE_AT_CAPACITY`) is answered `REVERIFY_REQUIRED` with `retry_after`
+   seconds: commit locally, keep working, push once later. When something
+   else refuses the push once pacing clears (a budget, or a production push
+   by a caller that needs the coordinator or an owner grant), the paced answer
+   names it (`after_wait`) and its `retry_after` runs to the budget reset, or
+   is left out when no wait clears it, so waiting out the pacing never meets a
+   second refusal unannounced. Pending CI on a deploy or a merge does the same;
+6. counts the builds against today's budget (UTC) for each provider project
+   (a Vercel project, a Railway project, or one repository's workflow: a path such as
+   `.github/workflows/ci.yml` names a file in many repositories, so each repository's
+   copy is budgeted and paced on its own) and against each service's ceiling, and records each allowed action once per project, keyed by its
+   explicit fields (action, provider, repository, ref, commit, workflow, run,
+   and the project when one push builds several projects of one provider);
+7. answers `ALLOW` within budget, or `AUTH_REQUIRED` past it with the exact
+   owner grant command. Every repository decision carries `advice`: each
+   project's use today and recent pace, the services' state, what the push
+   triggers, and recommendations such as batching pushes, waiting for a running
+   build, turning off preview builds nobody opens, or not pushing one commit
+   under two branches. Asking again for the same pushed commit is answered from
+   the record and not counted twice, and a lane retrying its own granted push is
+   answered the same way; a CLI deploy (`cli_deploy`, `railway_up`), a manual
+   dispatch or a rerun starts a new run each time, so each invocation is counted.
+   The same `context.tool_use_id` retried by the same caller within ten minutes
+   counts once; reused by another caller or later, it is refused
+   (`INVOCATION_REUSED`), since it would otherwise let later deploys through
+   uncounted. A merge and the push of the same commit start the same builds, so
+   whichever ACP hears of first counts them and the other is answered from that
+   record. Pacing is checked before anything is spent: a deferred push takes no
+   grant and no priority use, and neither a grant nor the coordinator's
+   credential excuses a burst. A commit no provider builds is
+   allowed and not counted (`NO_HOSTED_BUILD`); a CLI deploy to a provider the
+   policy does not meter is refused (`PROVIDER_NOT_METERED`). What builds comes
+   from the repository's evidence for the trigger, never from
+   `context.provider`, and a CLI deploy counts as production whatever ref it
+   claims.
+
+## Default limits
+
+Default limits, signed in `ACP_BUDGET_POLICY` (`scripts/policy-admin.py
+budget-policy`). Each provider project's daily budget is 1.5 times its busiest
+day of the last week, kept between `project_floor` 15 and `project_ceiling` 40
+(`per_project_per_day` fixes one number instead). Service ceilings,
+`per_provider_per_day`, compare with the provider's own count of today's
+deployments where it can be read: Vercel 150, Railway 30, Actions 100; and at
+most 4 Vercel builds in flight (`per_provider_concurrent`). Builds of one project
+are spaced 120 seconds apart (`min_spacing_seconds`), and 5 in 30 minutes is a
+burst (`burst_builds`, `burst_minutes`). 5 production merges per repository; 10
+manual CI runs; 6 concurrent heavy subagents per session. The repository and
+deployment-wide totals (`per_repo_per_day` 20, `per_day_total` 60) are reported
+in `budget.usage` with `enforced: false`, never enforced: one project's builds
+never refuse another's. A policy's `metered` block may set `hosted_build.per_day`
+for each of its projects, `projects: {<project id>: {per_day}}` for one, and its
+merge limit.
+
+## Priority
+
+A lane or coordinator that cannot continue without a push sends
+`context.priority: {blocking: continue_work|release|fix, reason}`. ACP waives
+spacing, a running build of the project and the project's own budget for it
+(`PRIORITY_GRANTED`, counted and recorded as such) up to
+`priority_per_project_per_day` 3 times a project a day. It never waives a burst,
+a saturated service or a service ceiling, and the shared bearer cannot ask.
+Refusals priority would clear carry `priority_request`. Priority is not spent
+when nothing needed waiving.
+
+## Coverage
+
+`GET /internal/coverage` matches every live Vercel project in every team
+the gateway's Vercel credential can read (`GET /v2/teams`), plus the teams policies
+name, to the policies: `METERED`, `MISLINKED` (metered for one repository,
+git-linked to another), `UNMETERED_GOVERNED`, `UNGOVERNED`, `UNLINKED` or
+`MISSING` (a metered id the team no longer has), each with its remedy and one
+`enroll` command per repository. `?owner=&name=` narrows it to one repository,
+which is all a scoped caller may ask; the full audit is for the coordinator, the
+owner or the admin credential. `teams` lists each team scanned with where it came from
+(`credential`, `policy` or `default`) and whether it was read; a team that could not
+be read, or a team list that could not be fetched, appears in `errors` with its
+reason and is never skipped silently. `scripts/policy-admin.py coverage [OWNER/NAME]`
+prints it, and `enroll` prints it for the repository it just enrolled.
+
+## Production merges
+
+A production merge's builds are counted once, as hosted builds, whether ACP hears
+of them through the merge or the push, so for the coordinator and the owner the
+daily merge count is awareness,
+not a gate: past it a merge is allowed, counted and flagged `OVER_BUDGET_NOTED`
+with the count in the answer and in `GET /internal/budget`, and the audit record
+of every decision that crossed a limit carries `budget.exceeded` (`scope`, `used`, `limit`,
+`kind`), so an `OVER_BUDGET_NOTED` can be attributed afterwards. Hosted builds and
+manual CI stay enforced.
+
+## Owner grants
+
+The owner is asked only past a budget or for production, through a grant:
+`scripts/policy-admin.py budget-grant --action hosted_build --repo OWNER/NAME
+--uses 1 --expires 2h --reason "…" --apply`. A grant is bounded in uses and
+time and takes effect at once, without a deployment. Repeating the same grant
+command within the same ten-minute window (UTC, starting on the hour's :00, :10, …)
+answers with the grant it already issued, and how many uses it has left; a run in a
+later window issues a new one, so two runs a minute apart across a window edge issue two. A grant names a repository ACP governs
+or none at all (`REPOSITORY_NOT_GOVERNED` otherwise). Every refusal a grant would clear
+carries `grant_request`: the grant's fields and the complete command that issues it, with
+the request's own reason filled in. The command starts with `ACP_GRANT_COMMAND_PREFIX`,
+by default `python3 scripts/policy-admin.py`; a deployment sets it to the way its operator runs that script
+(for example behind a secret runner, from a checkout path).
+
+## Evidence outside the transaction
+
+On PostgreSQL storage, `POST /internal/authorize` reads the
+request body, then reads GitHub and provider evidence before its database transaction opens (a short
+transaction of its own reads only the policy and the repository's trust record). The decision runs in
+the request transaction and uses that evidence only for exactly the arguments it was read with, and
+reads live otherwise; a failed prefetch leaves the live path. A slow provider therefore never holds
+the instance's database connection.
+
+## Failing closed
+
+No budget policy, unreadable provider evidence, a provider
+response that does not match the expected fields, an unknown action, an
+ungoverned repository, or a deployment without the shared PostgreSQL ledger
+(file storage) all refuse the paid build, each with a remedy. Local work is
+never blocked outright: a refused heavy local build points at `reg build`, a
+refused heavy subagent at sonnet or haiku.
+
+## Posture
+
+`GET /internal/posture` lists every governed repository's Vercel,
+Railway and Actions build behaviour, today's budget use, and the risky settings
+ranked, each with the exact fix and who applies it. Billing, spend caps, build
+machines and concurrency are the owner's to change; ACP reports them and changes
+nothing. `POST /internal/posture/refresh` (owner or coordinator) re-reads the
+providers, at most every 10 minutes per repository and three repositories per request (it answers
+`remaining`; POST again for the next batch);
+`scripts/posture-report.py --refresh` renders the page. A refresh runs in phases so no database
+transaction is open while providers are read: a short transaction chooses the repositories that are
+due (stalest first), the provider reads run with none open, and a second short transaction stores
+what was read. Provider deployment
+counts above what ACP authorized appear as `UNRECORDED_BUILDS`. A Vercel project's build
+machine is judged by what its latest build actually ran on, not only by its setting. The
+report script also compares the policies both production hosts hold and reports any
+difference as `POLICY_DRIFT`. `scripts/policy-admin.py` stores every signed document once,
+in the shared database, which every host reads.
+
+## Provider reads
+
+Provider reads go only to `api.github.com`, `api.vercel.com` and
+`backboard.railway.com`, with an 8-second timeout, a 1 MiB response cap and no
+redirects. Railway queries are fixed and never read variables.
+
+## Client contract
+
+### Request
 
 `POST /internal/authorize` with `Authorization: Bearer <token>` (the caller's own token from
 `ACP_CALLERS`, or the shared bearer) and `Content-Type: application/json`:
@@ -59,7 +267,7 @@ the audit event records the project, command and attribution.
 512 characters. The client does not decide which providers build: ACP reads that from the providers
 at `new_sha`.
 
-## Response
+### Response
 
 The standard decision envelope, plus:
 
@@ -84,7 +292,7 @@ The standard decision envelope, plus:
 | `caller_kind` | metered actions | `shared`, `lane`, `coordinator` or `owner`, as ACP identified the caller. |
 | `notices` | any decision, when the client is on a pre-0.7 layout | `[{code: "CLIENT_LAYOUT_DEPRECATED", text, upgrade}]`, from `principal.client_type` `formal-project-bootstrap` and `client_version` below 0.7.0. Informational: the decision is unchanged. Show it once per run. |
 
-## What the hook does
+### What the hook does
 
 | Answer | Hook effect |
 |---|---|
@@ -104,34 +312,35 @@ A CLI deploy (`cli_deploy`, `railway_up`), `workflow_dispatch` or `rerun` starts
 The hook never retries a refusal unchanged. A retry with the same commit after a grant, a budget
 reset or a fixed workflow is the normal path, and is safe: allowed actions are recorded once.
 
-HOLD and the secrets guard stay local and owner-only. ACP does not replace them.
+A client's local hold switch and secrets guard stay local and owner-only. ACP does not replace them.
 
-## Rollout
+## Enabling metered actions on a deployment
 
-Each step is the owner's, in order. Nothing in this change sets a variable, applies a migration or
-deploys.
-
-1. **Migration 0003.** Applied 2026-11-11. At the time the release check was exact, so the running
-   deployment answered 503 until the new one was promoted. From migration 0004 on, a migration whose
-   first line is `-- acp-migration: additive` is recorded as such, and a running release keeps serving
-   on a database that is ahead of it only by additive migrations; see "Migrations" in the README.
-2. **Budget policy.** `scripts/policy-admin.py budget-policy --apply` signs the default limits and stores
-   them. Every `policy-admin.py` write is one signed document in the shared database, which both hosts load
-   within seconds (README, "Policy configuration and signing").
-3. **Provider credentials.** Set `ACP_VERCEL_TOKEN` (scoped to every team that holds a metered project),
-   `ACP_RAILWAY_TOKEN` and, optionally, a default `ACP_VERCEL_TEAM_ID` on the deployment. The GitHub App needs read access to Actions and Checks for run counts. Organization
-   billing reads need the organization's Administration (read) permission. Personal-account Actions
-   spend is not readable through an App, so the posture report lists it as unreadable.
-4. **Meter repositories.** `scripts/policy-admin.py meter OWNER/NAME --vercel <project id> [--vercel-team <team id>]
-   [--railway-project <id> --railway-service <id>] --apply` for each governed repository. `meter` replaces the
-   providers with the ones named; to add only an action, keeping the metered block, use
-   `scripts/policy-admin.py protect OWNER/NAME database.migrate --apply`. Dry runs print the protected-action and
-   provider changes, and `--apply` refuses when the signed content would not change.
-5. **Callers.** `scripts/policy-admin.py caller <id> --kind coordinator --repo OWNER/* --apply` for each
-   coordinator, and `--kind lane` for each lane. Until then the shared bearer counts as a lane.
-6. **Posture.** `scripts/posture-report.py --refresh` and fix the high findings.
-7. **Hooks.** Release the bootstrap's thin-client hooks (tracked in the bootstrap repository).
-
-Railway on file storage answers every metered action with `BUDGET_LEDGER_UNAVAILABLE`, pointing
-clients at the PostgreSQL endpoint. Set `ACP_STORAGE_BACKEND=postgres` and the shared database URL on
-Railway to have both hosts enforce the same budgets.
+1. **Use PostgreSQL storage.** The budget ledger lives in the shared database
+   (`ACP_STORAGE_BACKEND=postgres`). On file storage every metered action is
+   refused with `BUDGET_LEDGER_UNAVAILABLE`, pointing the client at a
+   PostgreSQL host. Apply the migrations first (see
+   [OPERATIONS.md](OPERATIONS.md#migrations)).
+2. **Sign a budget policy.** `scripts/policy-admin.py budget-policy --apply`
+   signs the default limits and stores them. Every `policy-admin.py` write is
+   one signed document in the shared database, which every host loads within
+   seconds (see [AUTHORIZATION.md](AUTHORIZATION.md#policy-configuration-and-signing)).
+3. **Set provider credentials.** `ACP_VERCEL_TOKEN` (reaching every team that
+   holds a metered project), `ACP_RAILWAY_TOKEN` and, optionally, a default
+   `ACP_VERCEL_TEAM_ID`. The GitHub App needs read access to Actions and Checks
+   for run counts; organization billing reads need the organization's
+   Administration (read) permission. Personal-account Actions spend is not
+   readable through an App, so the posture report lists it as unreadable.
+4. **Meter repositories.** `scripts/policy-admin.py meter OWNER/NAME --vercel <project id>
+   [--vercel-team <team id>] [--railway-project <id> --railway-service <id>] --apply`
+   for each governed repository, or `enroll` to register and meter in one step
+   (see [OPERATIONS.md](OPERATIONS.md#enrolling-a-repository)). `meter` replaces
+   the providers with the ones named; to add only an action and keep the metered
+   block, use `scripts/policy-admin.py protect OWNER/NAME ACTION --apply`. Dry
+   runs print the changes, and `--apply` refuses when the signed content would
+   not change.
+5. **Issue caller credentials.** `scripts/policy-admin.py caller <id> --kind coordinator --repo OWNER/* --apply`
+   for each coordinator, and `--kind lane` for each lane. Until then the shared
+   bearer counts as a lane.
+6. **Read the posture report.** `scripts/posture-report.py --refresh`, then fix
+   the high findings.

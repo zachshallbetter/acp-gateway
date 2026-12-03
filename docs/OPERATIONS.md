@@ -1,0 +1,227 @@
+# Operating a gateway
+
+How to run ACP, deploy your own instance, enroll repositories, migrate the
+database and release a new version. Settings are listed in
+[CONFIGURATION.md](CONFIGURATION.md).
+
+## Running it
+
+```bash
+docker build -t acp-gateway .
+docker run -p 8080:8080 \
+  -e ACP_GATEWAY_TOKEN=... \
+  -e ACP_GITHUB_APP_ID=... \
+  -e ACP_GITHUB_PRIVATE_KEY="$(cat path/to/private-key.pem)" \
+  -e ACP_PROJECT_ALLOWLIST='<owner>:*' \
+  acp-gateway
+```
+
+Or run `python3 gateway.py` directly with the same environment. `api/index.py`
+and `vercel.json` run the same handler on Vercel.
+
+Deploy the gateway as its own service. Do not attach it to a project that also
+hosts a webhook receiver or the product services whose boards it reads.
+
+## Self-hosting
+
+These steps run your own gateway for your own repositories, independent of any
+other deployment. `.env.example` lists the variables in this order.
+
+1. **Create a GitHub App** from [`github-app/manifest.json`](../github-app/manifest.json),
+   as described in [GITHUB_APP.md](GITHUB_APP.md#creating-it-from-the-manifest),
+   under your own account or organization. Install it on the repositories ACP
+   should govern, then set `ACP_GITHUB_APP_ID` and `ACP_GITHUB_PRIVATE_KEY`.
+2. **Generate the secrets**: `ACP_GATEWAY_TOKEN`, `ACP_POLICY_SIGNING_KEY` and
+   `ACP_POLICY_ADMIN_TOKEN`, each from
+   `python3 -c "import secrets; print(secrets.token_urlsafe(32))"`. Keep the
+   signing key and the admin token with the operator; agents get only the
+   gateway token, or a scoped caller token (step 6).
+3. **Write and sign the first policy** with the signing key in the environment:
+   `python3 scripts/register-policy.py --owner OWNER --name NAME --local policy.json --apply`.
+   Point `ACP_POLICY_FILE` at that file, or set `ACP_POLICY` to its contents,
+   and set `ACP_POLICY_SCOPE` to your owners (or `*`).
+4. **Choose storage.** File mode needs `ACP_SECURITY_STATE_FILE`,
+   `ACP_TRUST_STATE_FILE` and `ACP_AUDIT_HASH_CHAIN=1`. PostgreSQL, required
+   for metered actions and for more than one host, needs
+   `ACP_STORAGE_BACKEND=postgres`, `ACP_DATABASE_URL`, `ACP_AUDIT_HASH_CHAIN=1`
+   and `ACP_POLICY_SIGNING_KEY`, and refuses to start without them; apply the
+   migrations first (see [Migrations](#migrations)).
+5. **Start it** with `ACP_REQUIRE_PRODUCTION_CONTROLS=1`, so a missing control
+   stops startup instead of running ungoverned. The gateway warns at boot when
+   no signing key is set. Check `GET /health` and `GET /ready`.
+6. **Issue scoped caller tokens** for agents:
+   `python3 scripts/policy-admin.py caller lane-a --kind lane --repo OWNER/NAME --token-file lane-a.token --apply`.
+   `--token-file` writes the new token to a new 0600 file; without it the token
+   goes to the macOS Keychain.
+7. **Point the operator scripts at your gateway**: `ACP_GATEWAY_HOSTS`
+   (comma-separated hostnames the scripts may send tokens to), `ACP_GATEWAY_URL`,
+   and optionally `ACP_RAILWAY_URL` (a second host to compare policies with) and
+   `ACP_KEYCHAIN_SERVICE`. The scripts read credentials from the environment
+   first, then the macOS Keychain. Set `ACP_GRANT_COMMAND_PREFIX` on the
+   deployment to how your operator runs `scripts/policy-admin.py`, so refusals
+   give agents a command that works.
+
+Metered actions also need a signed budget policy and read-only provider tokens;
+see [METERED_ACTIONS.md](METERED_ACTIONS.md#enabling-metered-actions-on-a-deployment).
+
+## Production hardening
+
+`python3 scripts/validate-deployment.py --url "$ACP_GATEWAY_URL"` checks a
+deployment read-only and prints only sanitized status fields. Add
+`--require-security` once production signing keys, durable state and audit
+storage are enabled. Set `ACP_REQUIRE_PRODUCTION_CONTROLS=1` on a host only
+after those settings and durable storage are in place; the gateway then refuses
+to start if any control is missing. The staged transition, and
+`scripts/harden-railway.py`, which performs it for a Railway host (read-only
+unless given `--apply --confirm-production`), are described in
+[PRODUCTION_HARDENING.md](PRODUCTION_HARDENING.md).
+
+## Enrolling a repository
+
+A repository is governed once ACP holds a signed policy naming it, and metered
+once that policy names the providers that build it. Until then a protected
+action is refused with `POLICY_NOT_FOUND` inside `ACP_POLICY_SCOPE`, and
+answered `ALLOW` / `OUT_OF_POLICY_SCOPE` (`policy_effect: NOT_GOVERNED`)
+outside it.
+
+The operator enrolls repositories with one command:
+
+```bash
+python3 scripts/policy-admin.py enroll OWNER/NAME [OWNER/NAME ...]           # dry run
+python3 scripts/policy-admin.py enroll OWNER/NAME [OWNER/NAME ...] --apply
+```
+
+It needs `ACP_POLICY_SIGNING_KEY`, `ACP_POLICY_ADMIN_TOKEN` and
+`ACP_GATEWAY_TOKEN` in the environment (or the macOS Keychain); run it through a
+secret runner so they stay out of the shell. When a credential is missing,
+`policy-admin.py` prints the full command for the subcommand you ran, with your
+checkout's paths; `ACP_GRANT_COMMAND_PREFIX`, when set, replaces the runner in
+it.
+
+`enroll` registers each repository that isn't governed yet (default protected
+actions, no pinned artifacts), turns on the metered actions, and names the
+Vercel projects linked to the repository on GitHub, across every team the
+signed-in Vercel account belongs to. A site deployed from the CLI has no GitHub
+link: name its project (and a Railway service) explicitly, one repository at a
+time, with `--vercel PRJ --vercel-team TEAM` and
+`--railway-project ID --railway-service ID`. All repositories go into one signed
+version of the policy document, which every host loads within seconds.
+
+Every write command is a dry run until `--apply`, prints the protected-action
+and provider changes it would make, and refuses `--apply` when the signed
+content would not change (storing it would only add a version that invalidates
+decisions made under the current one). Other subcommands:
+
+| Command | Does |
+|---|---|
+| `policy-admin.py protect OWNER/NAME ACTION` | Adds one protected action (for example `database.migrate`) and keeps the metered block as it is. |
+| `policy-admin.py meter OWNER/NAME …` | Replaces the providers with the ones named, so its dry run shows what it would drop. |
+| `policy-admin.py require-ci OWNER/NAME --gate G …` | Requires passing CI before a production merge; see [CI.md](CI.md#required-ci-before-a-production-merge). |
+| `policy-admin.py recover OWNER/NAME ACTION` | Allows one repository transfer, default-branch change or history rewrite; see [AUTHORIZATION.md](AUTHORIZATION.md#recovery-is-separate-from-containment). |
+| `policy-admin.py grant OWNER/NAME --checkout DIR` | Authorizes a commit's changes to pinned files; see [INTEGRITY.md](INTEGRITY.md#moving-the-baseline). |
+| `policy-admin.py caller ID --kind …` | Issues a lane, coordinator or runner credential. |
+| `policy-admin.py budget-policy`, `budget-grant` | Signs the deployment-wide limits; lets one action through past a budget. |
+| `policy-admin.py coverage [OWNER/NAME]` | Lists live Vercel projects and whether a policy meters them. |
+
+`scripts/register-policy.py --local FILE` builds, signs and validates a policy
+in a local file, for review or for a deployment on file storage.
+
+What else a repository needs:
+
+| Requirement | Where |
+| --- | --- |
+| ACP's GitHub App installed on the repository's account | `GET /internal/app-probe?owner=OWNER`; see [GITHUB_APP.md](GITHUB_APP.md) |
+| A client that asks ACP before pushes, deploys, CI runs and merges | see [CLIENTS.md](CLIENTS.md) |
+| A caller credential for its agents (`coordinator` or `lane`) | `policy-admin.py caller`, kept in a secret store, never in a repository file |
+| A board binding, if the project reads a board through ACP | the `boards` field of its policy; see [BOARDS.md](BOARDS.md#binding-a-board-to-a-resource) |
+
+## Migrations
+
+`migrations/NNNN_name.sql` are applied in order by `scripts/migrate-db.py` under
+an ACP `database.migrate` ALLOW, and each one is recorded in
+`schema_migrations` with its checksum. Run it with
+`ACP_DATABASE_MIGRATION_URL` set; `--check` reports without writing and reads
+`ACP_DATABASE_READ_URL` instead when it is set, so a read-only role can check.
+
+One resolver (`db_migrations.classify`) decides what a database's history means
+for a release, and runtime readiness, `migrate-db.py --check` and the production
+build guard all use it:
+
+- **current**: every migration the release ships is applied, unchanged. Newer
+  migrations are allowed only if every one is recorded as additive
+  (`ahead_additive_versions`).
+- **pending**: some of the release's migrations are missing. The production
+  build refuses.
+- **conflict**: a checksum differs, the history has a gap, or a newer migration
+  is not additive. The running release refuses its database and the build
+  refuses.
+
+A migration that only adds (new tables, new columns with defaults, new indexes)
+starts with the line `-- acp-migration: additive`, and that claim is reviewed
+with the SQL. Applying one leaves the running release serving, so the order is:
+migrate, then deploy, with ACP up throughout. A migration without the marker
+needs lockstep (migrate, then promote straight away, with 503s in between), and
+should be split into expand and contract steps instead.
+
+## Releasing
+
+`scripts/release.py` releases a reviewed pull request to both production hosts,
+Vercel and Railway, in one safe order. Run it from a clean checkout of the pull
+request branch, pushed, at the commit to release, with `ACP_GATEWAY_TOKEN` and
+`ACP_DATABASE_READ_URL` in the environment (a secret runner keeps them out of
+the shell and the logs):
+
+```bash
+python3 scripts/release.py --work-item OWNER/NAME#N --dry-run
+python3 scripts/release.py --work-item OWNER/NAME#N
+```
+
+The hosts it releases to come from the `ACP_RELEASE_*` settings
+(`ACP_RELEASE_VERCEL_PROJECT`, `ACP_RELEASE_VERCEL_TEAM`,
+`ACP_RELEASE_VERCEL_URL`, `ACP_RELEASE_RAILWAY_PROJECT`,
+`ACP_RELEASE_RAILWAY_SERVICE`, `ACP_RELEASE_RAILWAY_ENVIRONMENT`,
+`ACP_RELEASE_RAILWAY_URL`, `ACP_RELEASE_DATABASE_ID` and
+`ACP_RELEASE_REPOSITORY`); the defaults are this repository's own hosts.
+`ACP_DATABASE_READ_URL` should be a read-only role, so a release can check
+migrations without being able to change budgets, grants or containment. A
+release with pending migrations stops before changing anything and names the
+command to rerun with `ACP_DATABASE_MIGRATION_URL` added.
+
+1. **Plan.** It checks that the checkout is clean, that HEAD is the published
+   branch tip, and that `main` can fast-forward to it. Nothing is merged yet.
+2. **Migration check.** It reads the production database's migration state. A
+   release with pending migrations and no `ACP_DATABASE_MIGRATION_URL` stops
+   here. `--dry-run` ends after this step.
+3. **Hold.** It refuses while the machine is on hold: a `HOLD` file in the
+   harness directory (`HARNESS_HOME`, default `~/.claude/hooks`; a machine with
+   no such directory has no hold). Its pushes and deploys run in subprocesses
+   that local agent guards cannot see, so it checks the hold itself.
+4. **Migrate.** If migrations are pending, it asks ACP for an exact
+   `database.migrate`, applies them and checks again. It applies only
+   migrations marked additive; anything else stops the release with the fix.
+5. **Merge.** It fast-forwards `main` under an exact `git.protected_ref.update`
+   decided by ACP. Vercel builds `main` and moves the production alias on its
+   own; it builds no other branch from git (`vercel.json`
+   `git.deploymentEnabled`), so production builds happen on release.
+6. **Vercel.** It waits for Vercel's build of that SHA to be READY and the alias
+   to point at it.
+7. **Railway.** It deploys `git archive` of the same SHA to Railway, so nothing
+   outside the commit is uploaded, and waits for SUCCESS.
+8. **Verify.** It checks `/health` and `/ready` on both hosts, and that both
+   report the same `state_authority_id`, asking again twice, ten seconds apart,
+   while a host warms up.
+
+A failure stops the release where it is and says what state each host is in.
+Before the merge it records the deployment each host runs; a stop after the
+merge also prints how to return both to it (`vercel rollback <deployment> --scope <team>`
+and the Railway deployment to redeploy), next to fixing forward. A failed Vercel
+build leaves the alias on the previous deployment and Railway untouched; fix
+forward with a new release. Rerunning after the merge resumes: when `main`
+already holds HEAD, the merge is skipped and the Vercel check, Railway deploy
+and health checks run again. `--dry-run` runs the plan and the migration check and
+changes nothing. `--skip-railway` releases to Vercel only.
+
+`scripts/ff-merge.py --work-item OWNER/NAME#N [--rev REV]` is the merge step on its own,
+for any governed repository whose `main` ACP guards: it refuses a revision that
+is not published or not a fast-forward, asks ACP for the exact update, and
+pushes it at once, never with `--force`.

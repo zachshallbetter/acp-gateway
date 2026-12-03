@@ -1,0 +1,69 @@
+# CI without hosted runners
+
+ACP can stand in for hosted CI. A project's own gate runs locally or on an
+internal runner, ACP records the result against the exact tree it tested and
+posts it to the pull request as a check run, and a signed policy can require a
+passing result before a production merge.
+
+## Local gate reports
+
+A repository's pull requests can carry the result of a local gate instead of a GitHub-hosted run.
+After the repository's documented gate passes or fails through the build register,
+a lane, a coordinator or the owner sends it with their own credential (the shared bearer is refused):
+
+```json
+POST /internal/ci-report
+{"repository": {"owner": "example-org", "name": "example-repo"}, "ref": "refs/heads/feature", "sha": "<40 hex>",
+ "gate": {"command": "cargo test --workspace", "exit_code": 0, "duration_seconds": 412.5,
+          "log_sha256": "<64 hex>", "machine_id": "<host>", "receipt_id": "<register receipt>"}}
+```
+
+ACP checks that the credential covers the repository, that an active policy governs it, and that `sha`
+is the head of `ref` on GitHub (`REVISION_MISMATCH` otherwise). It cannot check the run itself, so the
+record and the check name who reported it. A result is keyed by what was tested: the commit's **tree**
+(read from GitHub, never taken from the caller), the gate (`gate.name` from `.agents/project/ci.json`, else
+the command) and `gate.toolchain_sha256`, a digest of the declared toolchain. A squash merge or a
+rebase with the same tree is the same result, so it is answered from the record (`replayed: true`) and not
+run again; a toolchain change is a new result. One append-only row is kept per key (`ci_reports`), and a
+different exit code for the same key is refused (`CI_REPORT_CONFLICT`).
+`GET /internal/ci-results?owner=&name=&tree=&gate=&toolchain=` answers whether a pass exists, which
+`acp gate` asks before it runs. ACP then posts one completed
+`ACP local gate` check run through the checks-only App (see [GITHUB_APP.md](GITHUB_APP.md)); without it, or when
+GitHub does not answer, the answer says `check.posted: false` and the same report posts it later.
+
+## Internal CI jobs: ACP schedules, runners run
+
+ACP queues a project's gates (`.agents/project/ci.json`) as jobs for internal runners:
+
+- **Queued** when a pull request opens, reopens or is marked ready and its `hosted_build` decision is `ALLOW`
+  (the `pull_request` gates; a failure to queue never changes the decision); before a merge; or by
+  `POST /internal/ci-jobs/enqueue {repository, ref, sha, reason}` from a lane, coordinator or the owner for a branch
+  head. One job per repository, commit and gate. A gate that already passed on the commit's tree and toolchain is
+  not queued, and a newer commit on the same ref cancels the older one's queued jobs.
+- **Claimed** by a runner (`POST /internal/ci-jobs/claim {labels, tools}`): the oldest job whose `runner` is one of
+  the credential's labels, whose `requires` the runner's tools cover, in a repository the credential covers. The
+  lease is the gate's timeout plus five minutes; an expired lease returns the job to the queue, and a third loss
+  fails it (`RUNNER_LOST`).
+- **Reported** by that runner through `POST /internal/ci-report` with `gate.job_id`. The commit, tree and gate are
+  the job's, the result is recorded as `source: run`, the check says it was run by ACP's runner, and the job is done.
+- **Runner credentials** are issued by the owner: `scripts/policy-admin.py caller NAME --kind runner --label linux
+  [--label gpu] --repo OWNER/* --apply`. A runner credential reaches only claim, report and the results lookup.
+- `GET /internal/ci-jobs?owner=&name=` lists a repository's jobs.
+
+## Required CI before a production merge
+
+A repository's signed policy can require CI to pass on the tree being merged:
+`scripts/policy-admin.py require-ci OWNER/NAME --gate fast --gate full [--source run] --apply` sets
+`required_ci: {gates, sources}`. `sources` says which results count: `run` (an internal runner), `reported`
+(`acp gate`), or both (the default). `--remove` drops the requirement. For a
+`production_merge` of a governed repository with `required_ci`, ACP reads the head's tree and `ci.json`, then:
+
+- `ALLOW` continues to the usual merge checks when every required gate has a passing result, from an accepted
+  source, for that tree and toolchain. A squash merge or rebase with the same tree needs no rerun.
+- `DENY CI_FAILED` when a required gate's newest result on the tree failed.
+- `REVERIFY_REQUIRED CI_PENDING` (`retry_after` 60) when a required gate is queued or running. A missing gate is
+  queued then as a `pre_merge` job for internal runners.
+- `DENY CI_REQUIRED` when a required gate has no accepted passing result and none is pending or can be queued:
+  `ci.json` at that commit doesn't have it, the commit's job for it already ended without an accepted pass,
+  or only a result from a source the policy doesn't accept exists.
+- `REVERIFY_REQUIRED CI_EVIDENCE_UNAVAILABLE` when the tree can't be read.

@@ -1,5 +1,5 @@
 name: Bug report
-description: ACP decided, answered or stored something other than what the README documents.
+description: ACP decided, answered or stored something other than what the README or docs/ document.
 labels: [bug]
 body:
   - type: markdown
@@ -16,7 +16,7 @@ body:
     id: expected
     attributes:
       label: What you expected
-      description: The decision or response you expected, quoting the README section if relevant.
+      description: The decision or response you expected, quoting the README or docs/ section if relevant.
     validations:
       required: true
   - type: textarea

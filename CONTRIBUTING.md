@@ -12,12 +12,12 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-Run the gateway locally as the README's "Running it" and "Self-hosting" sections describe, with dummy
-tokens and a scratch policy file. Never use real credentials in development.
+Run the gateway locally as the README's quick start and [docs/OPERATIONS.md](docs/OPERATIONS.md)
+describe, with dummy tokens and a scratch policy file. Never use real credentials in development.
 
 ## Tests
 
-Run every file listed in the README's "Tests" section, for example:
+Run every file listed in the README's "Development" section, for example:
 
 ```sh
 .venv/bin/python test_gateway.py
@@ -27,14 +27,25 @@ Run every file listed in the README's "Tests" section, for example:
 
 They mock GitHub, Vercel and Railway; no network or real credentials are needed. The PostgreSQL
 checks (`test_postgres_store.py`, `test_migrate_db.py`, `test_vercel_build.py`) need
-`ACP_TEST_DATABASE_URL` pointing at a loopback database whose name ends in `_test`.
+`ACP_TEST_DATABASE_URL` pointing at a loopback database whose name ends in `_test`:
+
+```sh
+ACP_TEST_DATABASE_URL=postgresql://127.0.0.1:5432/acp_runtime_test .venv/bin/python test_postgres_store.py
+```
+
+Create a disposable, empty database first. The check applies this release's migrations, exercises
+rollback, concurrent capability consumption, the metered-action ledger, grants and subagent leases
+(including two requests racing for the last budget slot, of which exactly one commits), reconnects to
+persisted containment and audit state, and temporarily removes schema history to prove readiness fails
+closed. It refuses non-loopback and non-test targets, and it does not prove production failover or
+backup recovery.
 
 ## Conventions
 
 - **Conventional commits:** `feat(metering): ...`, `fix(providers): ...`, `docs: ...`.
 - **Fail closed.** Missing or unreadable evidence is never permission; an unknown value is an error.
 - **Reason codes are a contract.** A new refusal gets a reason code and a remedy the agent can act on,
-  and the README's reason-code list and docs/METERED_ACTIONS.md change with it.
+  and the reason-code list in docs/AUTHORIZATION.md and docs/METERED_ACTIONS.md change with it.
 - **One canonical resolver per concept.** Extend the existing helper rather than adding a parallel one.
 - **Migrations are additive** and marked `-- acp-migration: additive`; anything else is a separate,
   reviewed release step.
