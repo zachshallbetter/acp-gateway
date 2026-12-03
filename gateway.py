@@ -2605,7 +2605,9 @@ def _strict_object(value, allowed, label, nested=()):
             clean[name] = _text(item, f"{label}.{name}") if isinstance(item, str) else None
         except ValueError as exc:
             raise TargetError(400, "INVALID_REQUEST", str(exc) + ".",
-                              remedy="Keep every field under the size limit.", field=f"{label}.{name}")
+                              remedy=("Keep every field under the size limit." if "longer than" in str(exc) else
+                                      f"Send a value for {label}.{name}, or leave the field out."),
+                              field=f"{label}.{name}")
         if clean[name] is None:
             raise TargetError(400, "INVALID_REQUEST", f"{label}.{name} must be a string.",
                               remedy="Send scalar string fields only.", field=f"{label}.{name}")
