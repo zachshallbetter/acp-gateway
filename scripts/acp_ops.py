@@ -52,7 +52,7 @@ def checked_gateway(url: str) -> str:
 GATEWAY = checked_gateway(os.environ.get("ACP_GATEWAY_URL", f"https://{GATEWAY_HOSTS[0]}" if GATEWAY_HOSTS else ""))
 KEYCHAIN_SERVICE = os.environ.get("ACP_KEYCHAIN_SERVICE", "ACP Gateway Production")
 DECISION_FIELDS = ("decision", "reason", "request_id", "policy_id", "policy_version", "repository_trust",
-                   "remedy", "detail", "authorized_action")
+                   "remedy", "detail", "authorized_action", "builds")
 FULL_SHA = re.compile(r"\A(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 urlopen = urllib.request.urlopen
 

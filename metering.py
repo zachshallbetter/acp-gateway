@@ -702,7 +702,8 @@ def evaluate_repo(action, policy, claim, context, caller, limits, evidence, ledg
                            grant_request=grant_request(action, owner, name, context.get("reason")), advice=advice)
 
     usage, exceeded = _usage(ledger, action, limits, metered, owner, name, building, capacity, day, now)
-    if exceeded and grant is None and action in AWARE_BUDGETS and _caller_may_reach_production(caller):
+    if (exceeded and exceeded["kind"] == "repository" and grant is None
+            and action in AWARE_BUDGETS and _caller_may_reach_production(caller)):
         # A merge's daily count is awareness for the coordinator or the owner, not a gate: counted,
         # reported and flagged, never refused. The builds it starts are counted once (see _sibling_counted).
         _record(ledger, keys, action, None, claim, context, caller, now, request_id, True, evidence)
@@ -918,6 +919,9 @@ def _usage(ledger, action, limits, metered, owner, name, building, capacity, day
                        "limit": limits["manual_ci"].get("per_day_total"),
                        "used": ledger.ledger_count(day, ["manual_ci"])})
     usage, exceeded = [], None
+    # Report hard limits before the advisory merge count. A service ceiling
+    # also takes precedence over a project budget, which priority can waive.
+    precedence = {"repository": 0, "project": 1, "service": 2, "manual_ci": 1}
     for check in checks:
         enforced = check.get("enforced", True)
         usage.append({"scope": check["scope"], "used": check["used"], "limit": check["limit"],
@@ -926,12 +930,9 @@ def _usage(ledger, action, limits, metered, owner, name, building, capacity, day
                       **({} if enforced else {"enforced": False})})
         over = check.get("over_limit") or (check["limit"] is not None and
                                           check["used"] + check["adding"] > check["limit"])
-        # A service at its limit outranks a project over its budget: priority may waive the second,
-        # never the first, so the service overrun is the one reported when both apply.
-        if enforced and over and (exceeded is None or (check["kind"] == "service" and exceeded["kind"] != "service")):
+        if enforced and over and (exceeded is None or precedence[check["kind"]] > precedence[exceeded["kind"]]):
             exceeded = {"scope": check["scope"], "used": check["used"], "limit": check["limit"],
-                        "kind": "service" if check["kind"] == "service" else
-                        "project" if check["kind"] == "project" else check["kind"],
+                        "kind": check["kind"],
                         **({"build": check["build"]} if "build" in check else {}),
                         **({"provider": check["provider"]} if "provider" in check else {}),
                         **({"over_limit": True} if check.get("over_limit") else {})}

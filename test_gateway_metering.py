@@ -587,6 +587,31 @@ def test_over_budget_note_records_the_limit_crossed_in_the_audit_record():
         assert all("budget" not in e for e in within), "a decision within budget records no exceeded limit"
 
 
+def test_advisory_merge_count_does_not_waive_provider_limits():
+    with env(limits={"production_merge": {"per_repo_per_day": 1},
+                     "hosted_build": {"per_project_per_day": 1, "per_provider_per_day": {"vercel": 2}}}):
+        fresh()
+        ledger = metering.MemoryLedger()
+        merges = {"action": "production_merge", "ref": "refs/heads/main"}
+        first = decide(request(**merges), ledger, caller=COORDINATOR, provide=evidence(builds=[SITE]))
+        assert first["decision"] == "ALLOW", first
+
+        full = [{"provider": "vercel", "source": "live", "deployments_today": 2, "in_flight": 0}]
+        for caller in (COORDINATOR, {"kind": "owner", "id": "owner"}):
+            over_service = decide(request(sha=SHA2, **merges), ledger, caller=caller,
+                                  provide=evidence(builds=[DOCS], capacity=full))
+            assert over_service["decision"] == "AUTH_REQUIRED", over_service
+            assert over_service["reason"] == "SERVICE_LIMIT_REACHED", over_service
+            assert over_service["budget"]["exceeded"]["kind"] == "service", over_service
+
+            over_project = decide(request(sha=SHA2, **merges), ledger, caller=caller,
+                                  provide=evidence(builds=[SITE]))
+            assert over_project["decision"] == "AUTH_REQUIRED", over_project
+            assert over_project["budget"]["exceeded"]["kind"] == "project", over_project
+
+        assert ledger.ledger_count(metering.budget_day(NOW), ["production_merge"]) == 1
+
+
 def test_hosted_builds_past_budget_are_still_refused():
     with env(limits={"hosted_build": {"per_project_per_day": 1}}):
         fresh()

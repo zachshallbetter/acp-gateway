@@ -152,7 +152,10 @@ not a gate: past it a merge is allowed, counted and flagged `OVER_BUDGET_NOTED`
 with the count in the answer and in `GET /internal/budget`, and the audit record
 of every decision that crossed a limit carries `budget.exceeded` (`scope`, `used`, `limit`,
 `kind`), so an `OVER_BUDGET_NOTED` can be attributed afterwards. Hosted builds and
-manual CI stay enforced.
+manual CI stay enforced: when the builds a merge would start cross a project budget
+or a service limit, the merge is refused for that limit (`BUDGET_EXCEEDED`,
+`SERVICE_LIMIT_REACHED`) even past the merge count, and that limit is the one
+reported in `budget.exceeded`.
 
 ## Owner grants
 
