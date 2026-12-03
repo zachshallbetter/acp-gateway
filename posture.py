@@ -207,9 +207,11 @@ def policy_drift(primary, peer, primary_name="vercel", peer_name="railway"):
             "high", "POLICY_DRIFT", policy_id, f"{primary_name}/{peer_name}",
             f"The production hosts hold this policy differently ({primary_name}: {left}; {peer_name}: {right}), "
             "so the same request can be decided differently depending on which host answers.",
-            "Re-run the last scripts/policy-admin.py command that changed it (it writes both hosts), or copy "
-            "policies/production.json to Railway: railway variable set ACP_POLICY --stdin -p <project> "
-            "-s <service> -e <environment>.", owner_only=True))
+            "Both hosts read policies from the shared database, so one of them is not on it or has not refreshed. "
+            "Re-run after ACP_DOCUMENT_TTL_SECONDS (default 15). If it persists, compare /ready's "
+            "state_authority_id and GET /internal/documents/policy's source on each host; a host showing "
+            "env:ACP_POLICY or a different state_authority_id needs ACP_DATABASE_URL set to the shared "
+            "database and a redeploy.", owner_only=True))
     return out
 
 

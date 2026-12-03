@@ -561,6 +561,7 @@ def test_policy_drift_between_hosts_is_a_finding():
         found = posture.policy_drift(same, peer)
         assert len(found) == 1 and found[0]["code"] == "POLICY_DRIFT" and text in found[0]["problem"]
         assert found[0]["severity"] == "high" and found[0]["fix"]
+        assert "ACP_DATABASE_URL" in found[0]["fix"] and "railway variable" not in found[0]["fix"]
 
 
 def test_recorded_builds_clear_the_unrecorded_finding():
