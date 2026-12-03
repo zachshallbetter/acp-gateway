@@ -1585,6 +1585,21 @@ def test_a_commit_with_no_ci_at_all_may_deploy():
 
 
 
+
+def test_an_empty_field_is_told_to_send_a_value_not_to_shorten_it():
+    with env():
+        fresh()
+        body = request()
+        body["repository_claim"]["head_sha"] = ""
+        try:
+            decide(body, metering.MemoryLedger(), caller=LANE)
+        except gateway.TargetError as exc:
+            assert exc.status == 400 and "must be a non-empty string" in str(exc), exc
+            assert "Send a value for repository_claim.head_sha" in exc.remedy, exc.remedy
+            assert "size limit" not in exc.remedy, exc.remedy
+        else:
+            raise AssertionError("an empty head_sha is refused")
+
 # ---- #174: retry_after is a time asking again can succeed ----------------------------------------------------
 DAY = 86400
 
