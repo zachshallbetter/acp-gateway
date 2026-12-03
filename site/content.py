@@ -178,12 +178,6 @@ DOCS = [
      "description": "A procedure for high-uncertainty decisions made with panels of AI systems, in which the person owns the weights, the stakes and the exit.",
      "excerpt": "PDP discounts consensus by where each model’s inputs came from and tests model confidence under controlled pressure. Its paper is a public preprint and hasn’t been peer reviewed.",
      "keywords": ["decision protocol", "AI panels", "consensus", "human ownership"]},
-    {"id": "commitment-assurance", "title": "Distance from Gray", "group": "Research", "status": "v1.0.0, staged", "repo": "research", "path": "commitment-assurance/manuscript/paper.md", "type": "ScholarlyArticle",
-     "full_title": "Distance from Gray: Formal Assurance States, Commitment Clocks, and Epistemic Verification Gates",
-     "bibliography": "commitment-assurance/manuscript/references.bib", "published": "2026-10-24", "affiliation": "Chroma Systems Research",
-     "description": "A formal model of assurance at irreversible commitments: each property is satisfied, violated or gray, judged only on evidence from before the commit.",
-     "excerpt": "Distance from Gray scores every required property against evidence available at commitment time and sends anything still gray to escalation. Worked cases from PostgreSQL commits and Rust merges show that a fully resolved change can still correctly fail.",
-     "keywords": ["formal methods", "software assurance", "epistemic verification", "commitment clocks", "verification gates"]},
 ]
 
 # Relative links inside the documents that point at another document in this library.

@@ -659,7 +659,6 @@ def credits():
     <h2 id="h-ideas">Work this site draws on</h2>
     <p>The Overview draws on the public <a href="https://judgmentmachines.com/books/the-last-undo/read" target="_blank" rel="noopener">introduction to <i>The Last Undo</i></a> from Judgment Machines.</p>
     <p>The facility and instrument artwork come from supplied Judgment Machines ACP mockups. The authorization record on the Overview is illustrative.</p>
-    <p><a href="docs/commitment-assurance.html"><i>Distance from Gray</i></a> is reproduced under the Creative Commons Attribution 4.0 license, with its references resolved from the paper’s own bibliography.</p>
   </div>
 </section>
 <section aria-labelledby="h-type">
