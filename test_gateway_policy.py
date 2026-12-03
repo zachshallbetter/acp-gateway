@@ -335,7 +335,8 @@ def test_a_new_ref_on_the_default_branch_counts_as_a_fast_forward():
     api, calls = creation_api(status="behind")
     found = creation_evidence(api)
     assert found["fast_forward"] is True and found["ref_created"] is True, found
-    assert any(path.endswith("/compare/main...def456") for path in calls), calls
+    assert any(path.endswith("/compare/main...def456" + gateway.providers.COMPARE_STATUS_ONLY)
+               for path in calls), calls
     api, _ = creation_api(status="identical")
     assert creation_evidence(api)["fast_forward"] is True
 

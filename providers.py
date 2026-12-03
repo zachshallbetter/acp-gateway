@@ -1004,6 +1004,11 @@ def github_check_runs(owner, name, ref, token_for, fetch=_fetch):
     return {"ref": ref, "total": total, "by_app": dict(sorted(by_app.items()))}
 
 
+# GitHub's compare response carries every changed file's patch: a production commit some forty commits
+# behind main outgrew the response cap (1 MB). Pages after the first omit files and commits but still
+# carry status, ahead_by and behind_by, which is all ACP reads.
+COMPARE_STATUS_ONLY = "?per_page=1&page=2"
+
 MAX_CHECK_RUN_PAGES = 3      # 300 check runs on one commit
 # A finished check run passes with these conclusions; any other conclusion fails it.
 CHECK_PASSING = frozenset({"success", "neutral", "skipped"})
@@ -1013,7 +1018,7 @@ def github_commit_order(owner, name, base, head, token_for, fetch=_fetch):
     """Where `head` stands against `base`: identical, ahead (built on top of it), behind (older) or diverged.
     unknown when GitHub has either commit missing."""
     try:
-        raw = _github(f"/repos/{quote(owner)}/{quote(name)}/compare/{quote(base)}...{quote(head)}",
+        raw = _github(f"/repos/{quote(owner)}/{quote(name)}/compare/{quote(base)}...{quote(head)}{COMPARE_STATUS_ONLY}",
                       token_for, owner, fetch)
     except ProviderError as exc:
         if exc.detail in ("HTTP 404", "HTTP 422"):
@@ -1034,7 +1039,8 @@ def github_release_readiness(owner, name, sha, branch, token_for, fetch=_fetch):
     if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha or ""):
         raise ProviderError("github_actions", "UNAVAILABLE", "the commit is not a full object id")
     try:
-        raw = _github(f"/repos/{quote(owner)}/{quote(name)}/compare/{quote(branch, safe='')}...{quote(sha)}",
+        raw = _github(f"/repos/{quote(owner)}/{quote(name)}/compare/{quote(branch, safe='')}...{quote(sha)}"
+                      f"{COMPARE_STATUS_ONLY}",
                       token_for, owner, fetch)
         status = _need("github_actions", raw, "status", str, "compare")
         if status not in ("identical", "behind", "ahead", "diverged"):

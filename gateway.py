@@ -5328,7 +5328,8 @@ def github_evidence(claim, context=None, policy=None, known=None):
         if ref_absent and found["repository"]["default_branch"]:
             try:
                 compared = repo_api(owner, f"/repos/{owner}/{name}/compare/"
-                                           f"{found['repository']['default_branch']}...{context['new_sha']}")
+                                           f"{found['repository']['default_branch']}...{context['new_sha']}"
+                                           f"{providers.COMPARE_STATUS_ONLY}")
                 found["fast_forward"] = compared.get("status") in ("behind", "identical")
                 found["ref_created"] = True
             except HTTPError as exc:
@@ -5341,7 +5342,8 @@ def github_evidence(claim, context=None, policy=None, known=None):
             found["fast_forward"] = None
     elif context.get("old_sha") and context.get("new_sha"):
         try:
-            compared = repo_api(owner, f"/repos/{owner}/{name}/compare/{context['old_sha']}...{context['new_sha']}")
+            compared = repo_api(owner, f"/repos/{owner}/{name}/compare/{context['old_sha']}...{context['new_sha']}"
+                                       f"{providers.COMPARE_STATUS_ONLY}")
             found["fast_forward"] = compared.get("status") in ("ahead", "identical")
         except HTTPError as exc:
             # A comparison 404 cannot identify which revision or permission is missing.

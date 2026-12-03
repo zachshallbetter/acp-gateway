@@ -814,6 +814,18 @@ def test_an_unmerged_commit_is_not_merged_and_its_checks_are_not_read():
             assert not [c for c in fake.calls if "/check-runs" in c[1]]
 
 
+def test_every_comparison_asks_for_status_only_so_a_long_history_fits_the_cap():
+    # The first compare page carries every changed file's patch: 40 commits of Peel ran to 1 MB.
+    with creds():
+        fresh()
+        fake = Fake(release_routes("behind", [{"name": "t", "status": "completed", "conclusion": "success"}]))
+        providers.build_evidence("hosted_build", POLICY, CLAIM,
+                                 {"trigger": "cli_deploy", "ref": "refs/heads/main", "new_sha": SHA}, token_for, NOW, fake)
+        compares = [c[1] for c in fake.calls if "/compare/" in c[1]]
+        assert len(compares) == 2, compares
+        assert all(c.endswith(providers.COMPARE_STATUS_ONLY) for c in compares), compares
+
+
 def test_a_commit_github_does_not_have_is_not_merged():
     with creds():
         fresh()
