@@ -84,13 +84,15 @@ CURRENT = ' aria-current="page"'
 
 def header(active, pre=""):
     links = "".join(
-        f'<a href="{pre}{p["file"]}"{CURRENT if p["file"] == active else ""}>'
-        f'<span data-i="{p["icon"]}" data-size="16"></span>{p["nav"]}</a>' for p in NAV)
+        f'<a href="{pre}{p["file"]}"{CURRENT if p["file"] == active else ""}>{p["nav"]}</a>' for p in NAV)
     return (f'<a class="skip" href="#main">Skip to content</a>\n'
             f'<header class="site"><div class="wrap">\n'
-            f'  <a class="brand" href="{pre}index.html"><span class="mark"><span data-i="ShieldCheck" data-size="18"></span></span>Agent Control Plane</a>\n'
+            f'  <a class="brand" href="{pre}index.html"><span class="mark" aria-hidden="true">JM</span><span class="brand-name">Judgment Machines<span class="brand-code">ACP-01</span></span></a>\n'
             f'  <nav class="nav" aria-label="Site">{links}'
             f'<a class="ext" href="{C.SITE["repo"]}" target="_blank" rel="noopener">GitHub</a></nav>\n'
+            '<label class="appearance" hidden><span class="sr-only">Color theme</span>'
+            '<select><option value="system">System</option><option value="light">Light</option>'
+            '<option value="dark">Dark</option></select></label>\n'
             f'</div></header>')
 
 
@@ -113,7 +115,7 @@ def footer(pre=""):
         <li><a href="{pre}humans.txt" type="text/plain">humans.txt</a></li>
       </ul></div>
     </nav>
-    <p class="colophon">Compiled {C.SITE["compiled"]} from acp-gateway (main, 7f5cae0), formal-project-bootstrap v0.7.3, agent-control-plane 0.1.0, the protocols register and Chroma Systems Research. <i>The Last Undo</i> material comes from the public introduction and field card at judgmentmachines.com. Each document keeps its source’s license; see <a href="{pre}credits.html">Credits and Sources</a>.</p>
+    <p class="colophon">Sources include acp-gateway, formal-project-bootstrap v0.7.3, agent-control-plane 0.1.0, the protocols register and Chroma Systems Research. See <a href="{pre}credits.html">Credits and Sources</a> for attribution and licenses.</p>
   </div>
 </footer>'''
 
@@ -160,6 +162,18 @@ def head(*, title, description, og_title=None, path, image, image_alt, graph, pr
         lines.append(f'<meta name="keywords" content="{e(", ".join(keywords))}">')
     lines += [
         '<meta name="color-scheme" content="light dark">',
+        """<script>
+(() => {
+  const requested = new URLSearchParams(location.search).get("theme");
+  let saved;
+  try { saved = localStorage.getItem("acp-theme"); } catch {}
+  const theme = requested === "system" ? null : requested === "light" || requested === "dark" ? requested : saved;
+  if (theme === "light" || theme === "dark") {
+    document.documentElement.dataset.theme = theme;
+    document.querySelector('meta[name="color-scheme"]').content = theme;
+  }
+})();
+</script>""",
         f'<meta name="theme-color" media="(prefers-color-scheme: light)" content="{C.SITE["theme_light"]}">',
         f'<meta name="theme-color" media="(prefers-color-scheme: dark)" content="{C.SITE["theme_dark"]}">',
         f'<meta name="application-name" content="{C.SITE["short_name"]}">',
@@ -431,7 +445,7 @@ def build_doc(d, i):
       <p class="dek">{e(d["excerpt"])}</p>
       {byline}
       <dl class="doc-meta">
-        <div><dt>Updated</dt><dd><time datetime="{modified}">{human_date(modified)}</time></dd></div>
+        <div><dt>Last source commit</dt><dd><time datetime="{modified}">{human_date(modified)}</time></dd></div>
         <div><dt>Reading time</dt><dd>{minutes} min</dd></div>
         <div><dt>Source</dt><dd>{src_html}</dd></div>
         <div><dt>License</dt><dd>{lic_html}</dd></div>
@@ -473,7 +487,7 @@ def page_graph(p, trail):
         software = {"@type": "SoftwareApplication", "@id": url("#software"), "name": C.SITE["name"], "alternateName": "ACP",
                     "description": C.SITE["description"], "applicationCategory": "DeveloperApplication",
                     "applicationSubCategory": "Authorization service for AI agents", "operatingSystem": "macOS, Linux",
-                    "softwareVersion": "0.7.3", "softwareRequirements": "Python 3.11 or later, Git", "url": url(),
+                    "url": url(),
                     "image": url(img), "author": {"@id": url("#author")}, "isAccessibleForFree": True,
                     "installUrl": url("install.html"), "softwareHelp": {"@id": url("docs.html#webpage")},
                     "sameAs": [C.SITE["repo"], "https://github.com/zachshallbetter/formal-project-bootstrap"]}
@@ -485,9 +499,9 @@ def page_graph(p, trail):
     if p["kind"] == "howto":
         steps = [("step-get", "Get the bootstrap", "Clone formal-project-bootstrap and check out the v0.7.3 tag."),
                  ("step-install", "Install it into your project", "Run init-project.py for a new or existing project, or bootstrap upgrade --commit for one on an older bootstrap."),
-                 ("step-connect", "Connect this machine", "Configure the production endpoint set, store the gateway token with acp login, then run acp init in the project."),
+                 ("step-connect", "Connect this machine", "Configure the endpoint set using the operator’s URL. Supply the token and run acp init in the project."),
                  ("step-policy", "Put the repository under a policy", "The repository’s owner registers it once with policy-admin.py register OWNER/NAME --apply."),
-                 ("step-check", "Check everything", "Run acp status. Every line should read OK, and each problem comes with its fix.")]
+                 ("step-check", "Check everything", "Run acp status and review the endpoint, credential, policy and GitHub App checks.")]
         howto = {"@type": "HowTo", "@id": url(path + "#howto"), "name": "Install ACP in a project", "description": p["description"],
                  "image": url(img), "inLanguage": "en",
                  "tool": [{"@type": "HowToTool", "name": "Python 3.11 or later"}, {"@type": "HowToTool", "name": "Git"}],
@@ -502,7 +516,7 @@ def page_graph(p, trail):
         return [website(), person(), coll, crumbs_ld(trail)]
     if p["kind"] == "about":
         return [website(), person(), webpage(path, p["title"], p["description"], img, trail, typ="AboutPage"), crumbs_ld(trail)]
-    art = {"@type": "TechArticle", "@id": url(path + "#article"), "headline": "What ACP does, and what covers it", "description": p["description"],
+    art = {"@type": "TechArticle", "@id": url(path + "#article"), "headline": p["title"], "description": p["description"],
            "author": {"@id": url("#author")}, "publisher": {"@id": url("#author")}, "datePublished": "2026-11-02", "dateModified": C.SITE["compiled"],
            "image": url(img), "mainEntityOfPage": {"@id": url(path + "#webpage")}, "about": {"@id": url("#software")}, "inLanguage": "en"}
     return [website(), person(), webpage(path, p["title"], p["description"], img, trail), crumbs_ld(trail), art]
@@ -558,36 +572,45 @@ def assemble_source_page(name):
 def docs_index():
     p = PAGES["docs.html"]
     groups = []
-    for g, ic, blurb in C.GROUPS:
+    for g, _, blurb in C.GROUPS:
         cards = "".join(f'''
       <li class="doc-card">
         <h3><a href="docs/{d["id"]}.html">{e(d["title"])}</a></h3>
         <p>{e(d["description"])}</p>
         <dl>
           {f'<div><dt>Status</dt><dd>{e(d["status"])}</dd></div>' if d.get("status") else ""}
-          <div><dt>Updated</dt><dd><time datetime="{d["modified"]}">{human_date(d["modified"])}</time></dd></div>
-          <div><dt>Length</dt><dd>{d["minutes"]} min read</dd></div>
+          <div><dt>Last source commit</dt><dd><time datetime="{d["modified"]}">{human_date(d["modified"])}</time></dd></div>
         </dl>
       </li>''' for d in C.DOCS if d["group"] == g)
-        n = sum(1 for d in C.DOCS if d["group"] == g)
         groups.append(f'''
   <section class="lib-sec" id="{slug(g)}" aria-labelledby="h-{slug(g)}">
     <div class="wrap">
-      <div class="lib-head"><span data-i="{ic}" data-size="26"></span><div><h2 id="h-{slug(g)}">{e(g)}</h2><p>{e(blurb)} {n} document{"s" if n > 1 else ""}.</p></div></div>
+      <div class="lib-head"><div><h2 id="h-{slug(g)}">{e(g)}</h2><p>{e(blurb)}</p></div></div>
       <ul class="doc-cards">{cards}
       </ul>
     </div>
   </section>''')
     jump = "".join(f'<li><a href="#{slug(g)}">{e(g)}</a></li>' for g, _, _ in C.GROUPS)
     body = f'''<div class="wrap">
-  <div class="page-head">
-    <div class="eyebrow">Docs</div>
-    <h1>Read the sources</h1>
-    <p>Every document this site draws on, each on its own page with its source, license and last update. Each is also available as plain Markdown, and all of them together in <a href="llms-full.txt">llms-full.txt</a>.</p>
-    <nav aria-label="Document groups"><ul class="jump">{jump}</ul></nav>
-  </div>
+  <header class="reference-lead">
+    <div>
+      <p class="reference-label">ACP-01 / Source index</p>
+      <h1>ACP documentation</h1>
+      <p class="reference-deck">Gateway contract, client commands, and the sources behind them.</p>
+      <p class="reference-summary">Open a document for its source and license. The protocol and research sections give background for the engineering decisions.</p>
+      <div class="product-links">
+        <a class="product-start" href="docs/gateway.html">Gateway specification</a>
+        <a class="product-guide" href="docs/client.html">Client guide</a>
+      </div>
+    </div>
+    <nav class="reference-panel" aria-labelledby="docs-index-title">
+      <h2 id="docs-index-title">Document groups</h2>
+      <ul class="reference-index">{jump}</ul>
+      <a href="llms-full.txt">Complete text collection <span aria-hidden="true">→</span></a>
+    </nav>
+  </header>
 </div>{"".join(groups)}'''
-    (WORK / "docs.html").write_text(wrap_page(p, body))
+    (WORK / "docs.html").write_text(wrap_page(p, body, body_class="docs"))
 
 
 FONT_CREDITS = [
@@ -623,7 +646,7 @@ def credits():
 </section>
 <section aria-labelledby="h-docs">
   <div class="wrap">
-    <div class="head"><h2 id="h-docs">Documents and their licenses</h2><p>Each document is reproduced as it stood on {human_date(C.SITE["compiled"])}. Its license is the one its source repository declares. Where a repository declares none, no license is granted beyond reading it here.</p></div>
+    <div class="head"><h2 id="h-docs">Documents and their licenses</h2><p>The library reads from local source checkouts and pinned releases. The license column records the license associated with each source.</p></div>
     <div class="twrap" role="region" aria-label="Documents and licenses, scrolls sideways" tabindex="0"><table>
       <caption class="sr-only">Every document on this site with its source and license</caption>
       <thead><tr><th scope="col">Document</th><th scope="col">Source</th><th scope="col">License</th></tr></thead>
@@ -634,7 +657,8 @@ def credits():
 <section aria-labelledby="h-ideas">
   <div class="wrap prose-block">
     <h2 id="h-ideas">Work this site draws on</h2>
-    <p><i>The Last Undo</i> is a book from Judgment Machines. The Overview quotes its idea of the last undo and adapts its field card; both come only from the public <a href="https://judgmentmachines.com/books/the-last-undo/read" target="_blank" rel="noopener">introduction</a> and the <a href="https://judgmentmachines.com/assets/last-undo-field-card-v1.0.0.pdf" target="_blank" rel="noopener">field card (PDF)</a>. The ACP readings beside the card’s questions are this site’s own.</p>
+    <p>The Overview draws on the public <a href="https://judgmentmachines.com/books/the-last-undo/read" target="_blank" rel="noopener">introduction to <i>The Last Undo</i></a> from Judgment Machines.</p>
+    <p>The facility and instrument artwork come from supplied Judgment Machines ACP mockups. The authorization record on the Overview is illustrative.</p>
     <p><a href="docs/commitment-assurance.html"><i>Distance from Gray</i></a> is reproduced under the Creative Commons Attribution 4.0 license, with its references resolved from the paper’s own bibliography.</p>
   </div>
 </section>
@@ -763,7 +787,7 @@ def social_images():
     for p in C.PAGES:
         stem = p["file"].removesuffix(".html")
         p["image"] = f"social/page-{stem}.png"
-        lead = {"index": "An authorization service for AI agents", "install": "Set up ACP in a new or existing project",
+        lead = {"index": "Authorization for agent-driven software delivery", "install": "Set up ACP in a new or existing project",
                 "coverage": "Thirteen capabilities and what grounds them", "docs": "Nineteen source documents, each on its own page",
                 "credits": "Sources, licenses and typefaces"}[stem]
         jobs.append((f"page-{stem}", "acp" if stem == "index" else stem, p["title"], lead, "ShieldCheck" if stem == "index" else p["icon"], "acp · " + (p["file"] if stem != "index" else "overview")))
@@ -872,9 +896,9 @@ Privacy: no analytics, cookies or trackers. Fonts load from Google Fonts.
 
 > {C.SITE["description"]}
 
-ACP has three parts. acp-gateway is the policy decision service: it holds signed policies, reads GitHub itself as evidence and returns one of eight decisions (A0 ALLOW to A7 VERIFY_RECOVERY). The ACP client ships in every project made with formal-project-bootstrap, at `.agents/acp/`, and fails closed when it can't get a valid decision. agent-control-plane is an earlier, separate admission tool that isn't connected to the gateway.
+The deployed gateway evaluates signed policies, reads evidence and records decisions. The ACP client ships with formal-project-bootstrap at `.agents/acp/` and fails closed when it can't get a valid decision. Enforcement depends on the caller and the action path it covers. The gateway also provides separate read-only GitHub Projects access.
 
-An ALLOW covers one action, one ref and one commit, and lasts about 60 seconds. Self-reported state never authorizes. Anything ACP can't verify is refused.
+An ALLOW is scoped to the exact action and context. The Overview illustrates a proposed staging release path with an executor and an independent observer. Staging implementation and pilots are on hold.
 
 Each link below is the document's plain Markdown. The HTML page for each is at the same path with `.html`. Everything together: {url("llms-full.txt")}
 
@@ -888,7 +912,7 @@ Each link below is the document's plain Markdown. The HTML page for each is at t
 - [Credits and Sources]({url("credits.html")}): {PAGES["credits.html"]["description"]}
 """)
 
-    full = [f"# {C.SITE['name']}: every document\n\n> {C.SITE['description']}\n\nCompiled {C.SITE['compiled']}. {len(C.DOCS)} documents. Each section gives its source, license and canonical page.\n"]
+    full = [f"# {C.SITE['name']}: every document\n\n> {C.SITE['description']}\n\n{len(C.DOCS)} documents from the local build sources. Each section gives its source, license and canonical page.\n"]
     for d in C.DOCS:
         repo = C.REPOS[d["repo"]]
         raw = source(d).strip()
@@ -1005,7 +1029,7 @@ def main():
     not_found()
     shutil.copy(SRC / "site.css", WORK / "site.css")
     shutil.copy(SRC / "site.js", WORK / "site.js")
-    (WORK / "assets").mkdir(exist_ok=True)
+    shutil.copytree(SRC / "assets", WORK / "assets", dirs_exist_ok=True)
     shutil.copy(C.GATEWAY / "github-app" / "logo.png", WORK / "assets" / "github-app-logo.png")
     print("prerender")
     for name in ("index.html", "install.html", "coverage.html"):

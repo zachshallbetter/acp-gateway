@@ -105,3 +105,40 @@ if (tocLinks.length && "IntersectionObserver" in window) {
 document.querySelectorAll(".toc-inline a").forEach(a => a.addEventListener("click", () => a.closest("details").removeAttribute("open")));
 
 paintIcons();
+
+// Keep a manual appearance choice across the ACP reference pages.
+if (!PRERENDER) {
+  const appearance = document.querySelector(".appearance");
+  const control = appearance.querySelector("select");
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  const root = document.documentElement;
+  function setAppearance(theme) {
+    const explicit = theme === "dark" || theme === "light";
+    if (explicit) root.dataset.theme = theme;
+    else delete root.dataset.theme;
+    meta.content = explicit ? theme : "light dark";
+    control.value = explicit ? theme : "system";
+  }
+  function saveAppearance(theme) {
+    try {
+      if (theme === "system") localStorage.removeItem("acp-theme");
+      else localStorage.setItem("acp-theme", theme);
+    } catch {} // The current page still honors the selection if storage is blocked.
+  }
+  const requested = new URLSearchParams(location.search).get("theme");
+  setAppearance(root.dataset.theme);
+  if (requested === "dark" || requested === "light" || requested === "system") saveAppearance(requested);
+  control.addEventListener("change", () => {
+    setAppearance(control.value);
+    saveAppearance(control.value);
+    const url = new URL(location.href);
+    if (url.searchParams.has("theme")) {
+      url.searchParams.delete("theme");
+      history.replaceState(history.state, "", url);
+    }
+  });
+  window.addEventListener("storage", event => {
+    if (event.key === "acp-theme" || event.key === null) setAppearance(event.newValue);
+  });
+  appearance.hidden = false;
+}

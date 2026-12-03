@@ -17,10 +17,10 @@ SITE = {
     "url": "https://acp.example/",
     "locale": "en_US",
     "lang": "en",
-    "description": "ACP is an authorization service for AI agents. Before an agent pushes, deploys or migrates, ACP checks the facts itself and approves one exact action.",
+    "description": "Agent Control Plane evaluates evidence and signed policy before connected tools take protected actions in software delivery.",
     "compiled": "2026-11-03",
-    "theme_light": "#e9eee9",
-    "theme_dark": "#0b1310",
+    "theme_light": "#f4ebdd",
+    "theme_dark": "#121211",
     "repo": "https://github.com/zachshallbetter/acp-gateway",
 }
 
@@ -51,11 +51,11 @@ REPOS = {
 }
 
 GROUPS = [
-    ("ACP", "ShieldCheck", "The gateway, the client and the contracts that bind them."),
+    ("ACP", "ShieldCheck", "Gateway, GitHub App and bootstrap client."),
     ("Bootstrap doctrine", "FolderTree", "The rules every bootstrapped project runs under."),
-    ("Admission tool", "ClipboardCheck", "The earlier, separate tool that admits and qualifies agent work."),
-    ("Protocols", "FileText", "Formal protocols that ground what ACP does."),
-    ("Research", "BookMarked", "Papers behind the ideas."),
+    ("Admission tool", "ClipboardCheck", "A separate tool for admitting and qualifying work."),
+    ("Protocols", "FileText", "Protocol references."),
+    ("Research", "BookMarked", "Research papers."),
 ]
 
 # type: TechArticle for specifications and guides, ScholarlyArticle for the paper.
@@ -65,7 +65,7 @@ DOCS = [
      "excerpt": "The service an agent asks before it pushes, merges or deploys. This page explains why the rules live outside the workspace, what each decision means, how to run it in a minute, and where the reference documents are.",
      "keywords": ["policy decision point", "AI agent authorization", "GitHub", "containment", "audit log"]},
     {"id": "gateway-github-app", "title": "The GitHub App", "group": "ACP", "repo": "acp-gateway", "path": "docs/GITHUB_APP.md",
-     "description": "The GitHub App behind ACP, read-only except for posting its CI check run: each permission it asks for and why, installations, personal boards, configuration and key rotation.",
+     "description": "The GitHub App behind ACP, read-only except for its CI check run: each permission and why, installations, personal boards, configuration and key rotation.",
      "excerpt": "Agents never hold the App’s private key. They hold a gateway token, and the gateway mints short-lived installation tokens for them. This page lists every permission the App asks for, with the reason for each.",
      "keywords": ["GitHub App", "permissions", "installation token", "key rotation"]},
     {"id": "gateway-authorization", "title": "Authorization decisions", "group": "ACP", "repo": "acp-gateway", "path": "docs/AUTHORIZATION.md",
@@ -198,22 +198,22 @@ LINKS = {
 PAGES = [
     {"file": "index.html", "title": "Agent Control Plane", "nav": "Overview", "icon": "Map", "kind": "home", "priority": "1.0",
      "description": SITE["description"],
-     "excerpt": "Agents can write code, but some actions can’t be taken back. ACP answers before each one: for that action, at that commit, for about a minute, and only on facts it checked itself.",
-     "image_alt": "Agent Control Plane: an agent asks, the gateway checks GitHub for itself, and approves one exact push."},
+     "excerpt": "ACP decides whether a connected tool may take an exact action. Explore how a proposed staging workflow separates the decision, the run, and the result.",
+     "image_alt": "Agent Control Plane, authorization for agent-driven software delivery."},
     {"file": "install.html", "title": "Install ACP", "nav": "Install", "icon": "Download", "kind": "howto", "priority": "0.9",
      "description": "Install ACP in a new or existing project: what you need, setup, connecting to a gateway, registering a policy, daily use, upgrades and removal.",
      "excerpt": "ACP arrives with formal-project-bootstrap. Install the bootstrap, connect your machine to a gateway, and have the repository’s owner register a policy once.",
      "image_alt": "Install ACP: requirements, five setup steps, then push, upgrade and uninstall."},
     {"file": "coverage.html", "title": "ACP Coverage", "nav": "Coverage", "icon": "Layers", "kind": "article", "priority": "0.8",
-     "description": "The thirteen things ACP does, where each is specified and built, the protocols behind them, the eight decision codes and what’s still open.",
-     "excerpt": "Each capability is grouped by when it acts in a change and linked to the exact section that specifies it. Gaps are named, with the issue that tracks each one.",
+     "description": "See which ACP capabilities are available on connected paths, where enforcement depends on integrations, and what is proposed for staging releases.",
+     "excerpt": "Compare current gateway and client capabilities with the proposed staging executor, then explore the details and known gaps.",
      "image_alt": "ACP Coverage: thirteen capabilities, eight decision codes and the protocols behind them."},
     {"file": "docs.html", "title": "ACP Docs", "nav": "Docs", "icon": "BookOpen", "kind": "collection", "priority": "0.8",
      "description": "Every source document behind ACP, each on its own page: the gateway specification, the client guide, bootstrap doctrine, protocols and research.",
-     "excerpt": "Nineteen documents in five groups, each with its source, license, last update and reading time. Every one is also available as plain Markdown.",
+     "excerpt": "Gateway and client references, with source and license information. The collection also includes protocols and research papers.",
      "image_alt": "ACP Docs: nineteen source documents in five groups."},
     {"file": "credits.html", "title": "Credits and Sources", "nav": "Credits", "icon": "Users", "kind": "about", "priority": "0.4",
      "description": "Who made this site, where each document comes from and under which license, the typefaces it uses and the work it draws on.",
-     "excerpt": "Every document here is reproduced from its source repository under that repository’s license. This page lists each one, with the fonts, the original icons and the outside work the site cites.",
+     "excerpt": "Sources, license information, typefaces and artwork used by the local site.",
      "image_alt": "Credits and Sources for the Agent Control Plane site."},
 ]
