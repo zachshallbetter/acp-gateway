@@ -47,8 +47,36 @@ ACP queues a project's gates (`.agents/project/ci.json`) as jobs for internal ru
 - **Reported** by that runner through `POST /internal/ci-report` with `gate.job_id`. The commit, tree and gate are
   the job's, the result is recorded as `source: run`, the check says it was run by ACP's runner, and the job is done.
 - **Runner credentials** are issued by the owner: `scripts/policy-admin.py caller NAME --kind runner --label linux
-  [--label gpu] --repo OWNER/* --apply`. A runner credential reaches only claim, report and the results lookup.
+  [--label gpu] --repo OWNER/* --apply`. A runner credential reaches only claim, report, the results lookup and the
+  log upload.
 - `GET /internal/ci-jobs?owner=&name=` lists a repository's jobs.
+
+## Logs and history
+
+- **Upload.** After reporting, whoever reported the result sends its log:
+  `POST /internal/ci-logs?record_key=<from the report>` with the log file's bytes as a `text/plain` body, at most
+  4 MiB. ACP accepts only the exact bytes the result's `log_sha256` names (`LOG_DIGEST_MISMATCH` otherwise) and only
+  from the same caller (`NOT_THE_REPORTER`). It redacts anything shaped like a credential, then stores the log in a
+  private Vercel Blob store that deletes it after 30 days (the store's own TTL). The `ci_logs` row keeps the
+  location, the stored digest, the byte counts and how many redactions were made. A larger log isn't kept; the
+  result stands without it.
+- **Redaction.** ACP's own secret values; GitHub, AWS, Slack, npm, Stripe, Anthropic, OpenAI and Blob tokens;
+  JWTs; private key blocks; credentials in URLs; bearer tokens; and the value of any `KEY=value` or `KEY: value`
+  whose name contains TOKEN, SECRET, PASSWORD, API_KEY, PRIVATE_KEY, ACCESS_KEY or CREDENTIAL. Each becomes
+  `[redacted]` or `[redacted:<kind>]`.
+- **Read.** `GET /internal/ci-logs?record_key=[&tail_bytes=]` returns the redacted log (its last MiB by default)
+  with `log_sha256` (the record's) and `stored_sha256` (what was stored, checked on every read). Lane, coordinator
+  or owner credentials that cover the repository. After 30 days it answers `available: false` and says the log was
+  deleted.
+- **History.** `GET /internal/ci-runs?owner=&name=[&sha=]` lists results newest first: gate, commit, conclusion,
+  duration, time queued, the job's reason, who ran it on which machine, the check run and the log, plus jobs still
+  queued, running or lost.
+- **Health.** The posture report's `ci` section gives each repository's results over the last 7 days, pass rate,
+  median queue time and slowest gates.
+- **Flakes.** A result is never overwritten, so a gate that failed and then passes on the same tree is refused with
+  `CI_REPORT_CONFLICT`, `flaky: true`; the failure stands.
+- **Where.** Only the Vercel endpoint holds the Blob credential (`BLOB_READ_WRITE_TOKEN`); elsewhere uploads and
+  reads answer `LOG_STORE_UNAVAILABLE`.
 
 ## Required CI before a production merge
 

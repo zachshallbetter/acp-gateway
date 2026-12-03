@@ -22,7 +22,7 @@ from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
 import metering
 import postgres_store
@@ -243,15 +243,17 @@ def callers_registry():
 
 CI_RUNNER_LABELS = ("linux", "macos", "gpu")
 # A runner claims CI jobs and reports their results; it can do nothing else through ACP.
-RUNNER_ROUTES = frozenset({"/internal/ci-jobs/claim", "/internal/ci-report", "/internal/ci-results"})
+RUNNER_ROUTES = frozenset({"/internal/ci-jobs/claim", "/internal/ci-report", "/internal/ci-results",
+                           "/internal/ci-logs"})
 
 
 def refuse_runner(caller, route):
     """A runner credential reaches only the routes a runner needs (claim a job, report it, read results)."""
     if caller and caller.get("kind") == "runner" and route not in RUNNER_ROUTES:
         raise TargetError(403, "RUNNER_NOT_PERMITTED", f"A runner credential cannot use {route}.",
-                          remedy="Runners claim jobs (POST /internal/ci-jobs/claim) and report them "
-                                 "(POST /internal/ci-report); nothing else.")
+                          remedy="Runners claim jobs (POST /internal/ci-jobs/claim), report them "
+                                 "(POST /internal/ci-report) and send their logs (POST /internal/ci-logs); "
+                                 "nothing else.")
 
 
 def load_callers(raw):
@@ -1351,7 +1353,7 @@ AUDIT = []                      # in-process event ring; emit_event writes it
 SECRET_ENV = ("ACP_GATEWAY_TOKEN", "ACP_GITHUB_PRIVATE_KEY", "ACP_POLICY_SIGNING_KEY",
               "ACP_POLICY_ADMIN_TOKEN", "ACP_CAPABILITY_SIGNING_KEY", "ACP_VERCEL_TOKEN", "ACP_RAILWAY_TOKEN",
               "ACP_SECURITY_WEBHOOK_TOKEN", "ACP_DATABASE_URL", "DATABASE_URL", "POSTGRES_URL",
-              "RAILWAY_TOKEN", "RAILWAY_API_TOKEN")
+              "RAILWAY_TOKEN", "RAILWAY_API_TOKEN", "BLOB_READ_WRITE_TOKEN")
 
 
 def secret_values():
@@ -5682,6 +5684,7 @@ def posture_view(now=None):
     rows = ledger.ledger_day(day) if ledger is not None else []
     budget = budget_policy()
     body = posture.report(snapshots, rows, day, {k: budget[k] for k in ("budget_policy_id", "version", "error")})
+    body["ci"] = ci_health(ledger, now)
     if not snapshots:
         body["remedy"] = "No snapshots yet: POST /internal/posture/refresh (owner or coordinator credential)."
     return body
@@ -5830,8 +5833,11 @@ def record_ci_result(owner, name, ref, sha, tree, gate, caller, now, ledger, pos
     if row is not None and row["exit_code"] != gate["exit_code"]:
         raise TargetError(409, "CI_REPORT_CONFLICT",
                           f"{gate.get('name') or gate['command']!r} on this tree was already reported with exit code "
-                          f"{row['exit_code']}; a result is never overwritten.",
-                          remedy="Fix the cause and report the new tree's run.")
+                          f"{row['exit_code']}; a result is never overwritten."
+                          + (" It failed and now passes on the same tree, so the gate is flaky; the failure stands."
+                             if row["exit_code"] != 0 and gate["exit_code"] == 0 else ""),
+                          remedy="Fix the cause (for a flaky gate, what makes it vary) and report the new tree's run.",
+                          flaky=row["exit_code"] != 0 and gate["exit_code"] == 0)
     if row is None:
         row = {"record_key": key, "resource_owner": owner.lower(), "resource_name": name.lower(), "ref": ref,
                "sha": sha, "command": gate["command"], "exit_code": gate["exit_code"],
@@ -6019,6 +6025,255 @@ def ci_jobs_view(query, caller, ledger):
                      for j in ledger.ci_jobs_list(owner, name)]}
 
 
+# ------------------------------------------------------------------ CI logs and history (#160)
+
+CI_LOG_MAX_BYTES = 4 * 1024 * 1024      # under Vercel's 4.5 MB request body limit
+CI_LOG_SHOWN_BYTES = 1024 * 1024        # a read shows the last MiB unless it asks for less
+CI_LOG_TTL_DAYS = 30                    # owner decision (#161 decision 4); the Blob store deletes the blob
+CI_LOG_MEDIA = ("text/plain", "application/octet-stream")
+BLOB_API = "https://vercel.com/api/blob/"
+BLOB_API_VERSION = "13"
+BLOB_URL_RE = re.compile(r"https://[a-z0-9]+\.private\.blob\.vercel-storage\.com/[A-Za-z0-9/._-]{1,400}")
+CI_HEALTH_DAYS = 7
+
+# Shapes of credentials a build log can carry. Each is replaced whole by [redacted:<kind>]; a KEY=value pair keeps
+# its name so the log still says what was set. Matching errs on the side of redacting.
+_LOG_SECRET_SHAPES = (
+    ("private-key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)",
+                               re.S)),
+    ("github-token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})")),
+    ("aws-key", re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")),
+    ("slack-token", re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}")),
+    ("api-key", re.compile(r"\b(?:sk-ant-[A-Za-z0-9_-]{20,}|sk-(?:proj-)?[A-Za-z0-9_-]{20,}|(?:sk|rk)_live_[A-Za-z0-9]{16,}"
+                           r"|npm_[A-Za-z0-9]{30,}|vercel_blob_rw_[A-Za-z0-9_]{16,}|AIza[A-Za-z0-9_-]{35})")),
+    ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
+    ("url-credentials", re.compile(r"(?<=://)[^/\s:@]+:[^/\s@]+(?=@)")),
+    ("bearer", re.compile(r"(?i)(?<=\bbearer )[A-Za-z0-9._~+/=-]{12,}")),
+)
+_LOG_SECRET_ASSIGNMENT = re.compile(
+    r"(?i)\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_KEY|ACCESS_KEY|CREDENTIALS?)[A-Z0-9_]*)"
+    r"(\s*[=:]\s*)(['\"]?)([^\s'\"]{6,})\3")
+
+
+def redact_log(text):
+    """A CI log with everything shaped like a credential replaced, and how many replacements were made. ACP's own
+    secret values go first (scrub), then known token shapes, then values assigned to credential-named keys."""
+    count = 0
+    for value in secret_values():
+        if value in text:
+            count += text.count(value)
+            text = text.replace(value, "[redacted]")
+    for kind, pattern in _LOG_SECRET_SHAPES:
+        text, n = pattern.subn(f"[redacted:{kind}]", text)
+        count += n
+
+    def assignment(match):
+        if match.group(4).startswith("[redacted"):
+            return match.group(0)
+        return f"{match.group(1)}{match.group(2)}{match.group(3)}[redacted]{match.group(3)}"
+    text, n = _LOG_SECRET_ASSIGNMENT.subn(assignment, text)
+    return text, count + n
+
+
+def _blob_token():
+    token = os.environ.get("BLOB_READ_WRITE_TOKEN", "").strip()
+    if not token:
+        raise TargetError(503, "LOG_STORE_UNAVAILABLE",
+                          "This ACP deployment has no log store (BLOB_READ_WRITE_TOKEN is not set).",
+                          remedy="Send logs to the Vercel endpoint (https://acp-gateway.vercel.app), which holds the "
+                                 "private Blob store; only the owner can connect one elsewhere.",
+                          missing_setting="BLOB_READ_WRITE_TOKEN")
+    return token
+
+
+def blob_put(pathname, data):
+    """Store bytes privately at an exact pathname, deleted by the store after CI_LOG_TTL_DAYS. Returns its URL."""
+    request = Request(BLOB_API + "?" + urlencode({"pathname": pathname}), data=data, method="PUT", headers={
+        "Authorization": "Bearer " + _blob_token(), "x-api-version": BLOB_API_VERSION,
+        "x-vercel-blob-access": "private", "x-content-type": "text/plain; charset=utf-8",
+        "x-add-random-suffix": "0", "x-allow-overwrite": "0", "x-ttl-days": str(CI_LOG_TTL_DAYS),
+        "User-Agent": "acp-gateway"})
+    try:
+        with urlopen(request, timeout=20) as response:
+            answer = json.loads(response.read(65536) or b"{}")
+    except HTTPError as exc:
+        raise UpstreamError(502, "LOG_STORE_REFUSED", f"The Blob store refused the log (HTTP {exc.code}).",
+                            remedy="Upload it again; nothing was recorded.")
+    url = answer.get("url") if isinstance(answer, dict) else None
+    if not isinstance(url, str) or not BLOB_URL_RE.fullmatch(url):
+        raise UpstreamError(502, "LOG_STORE_DIVERGED", "The Blob store's answer has no private blob URL.",
+                            remedy="Upload it again; nothing was recorded.")
+    return url
+
+
+def blob_get(url, maximum):
+    """The stored bytes of a private blob (up to maximum + 1, so a caller can tell it was cut), or None once the
+    store has deleted it."""
+    if not BLOB_URL_RE.fullmatch(url or ""):
+        raise TargetError(500, "LOG_LOCATION_INVALID", "The recorded log location is not a private blob URL.",
+                          remedy="Report this to the owner; the log is not read.")
+    request = Request(url, headers={"Authorization": "Bearer " + _blob_token(), "User-Agent": "acp-gateway"})
+    try:
+        with urlopen(request, timeout=20) as response:
+            return response.read(maximum + 1)
+    except HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise UpstreamError(502, "LOG_STORE_REFUSED", f"The Blob store refused the read (HTTP {exc.code}).",
+                            remedy="Read it again in a minute.")
+
+
+def _ci_log_key(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise TargetError(400, "INVALID_REQUEST", "record_key must be the result's record_key (64 hex characters).",
+                          field="record_key", remedy="POST /internal/ci-report returns it.")
+    return value
+
+
+def upload_ci_log(record_key, raw, caller, ledger, now, put=None):
+    """POST /internal/ci-logs?record_key=: keep a result's log. Only whoever reported the result may send it, and
+    only the exact bytes it digested (log_sha256), so the stored log is the one the record describes. ACP redacts
+    it before storing; the record keeps both digests."""
+    key = _ci_log_key(record_key)
+    if ledger is None:
+        raise TargetError(503, "REPORT_STORE_UNAVAILABLE", "This ACP deployment has no shared store.",
+                          remedy="Send the log to the ACP endpoint that runs on PostgreSQL.")
+    row = ledger.ci_report_get(key)
+    if row is None:
+        raise TargetError(404, "RESULT_NOT_FOUND", "No CI result has that record_key.",
+                          remedy="Report the result first (POST /internal/ci-report), then send its log.")
+    if not caller or caller.get("id") != row["caller_id"] or caller.get("kind") != row["caller_kind"]:
+        raise TargetError(403, "NOT_THE_REPORTER", f"Only {row['caller_kind']} {row['caller_id']}, who reported "
+                          "this result, may send its log.", remedy="Send the log from the run that reported it.")
+    if hashlib.sha256(raw).hexdigest() != row["log_sha256"]:
+        raise TargetError(409, "LOG_DIGEST_MISMATCH", "The log's SHA-256 is not the one the result recorded.",
+                          remedy="Send the log file exactly as it was when the result was reported.")
+    existing = ledger.ci_log_get(key)
+    if existing:
+        return {"stored": True, "replayed": True, "record_key": key, **_ci_log_summary(existing, now)}
+    text, redactions = redact_log(raw.decode("utf-8", "replace"))
+    stored = text.encode()
+    owner, name = row["resource_owner"], row["resource_name"]
+    url = (put or blob_put)(f"ci-logs/{owner}/{name}/{key}.log", stored)
+    log = {"record_key": key, "resource_owner": owner, "resource_name": name, "url": url,
+           "stored_sha256": hashlib.sha256(stored).hexdigest(), "stored_bytes": len(stored), "raw_bytes": len(raw),
+           "redactions": redactions, "uploaded_at": now, "expires_at": now + CI_LOG_TTL_DAYS * 86400}
+    ledger.ci_log_insert(log)
+    return {"stored": True, "replayed": False, "record_key": key, **_ci_log_summary(log, now)}
+
+
+def _ci_log_summary(log, now):
+    return {"log_sha256_verified": True, "stored_sha256": log["stored_sha256"], "stored_bytes": log["stored_bytes"],
+            "redactions": log["redactions"], "uploaded_at": log["uploaded_at"], "expires_at": log["expires_at"],
+            "expired": now >= log["expires_at"],
+            "read": f"GET /internal/ci-logs?record_key={log['record_key']}"}
+
+
+def ci_log_view(query, caller, ledger, now, get=None):
+    """GET /internal/ci-logs?record_key=[&tail_bytes=]: a result's redacted log, its last MiB by default, with the
+    digests that tie it to the record."""
+    key = _ci_log_key(query.get("record_key"))
+    tail = query.get("tail_bytes") or str(CI_LOG_SHOWN_BYTES)
+    if not tail.isdigit() or not 1 <= int(tail) <= CI_LOG_SHOWN_BYTES:
+        raise TargetError(400, "INVALID_REQUEST", f"tail_bytes must be 1 to {CI_LOG_SHOWN_BYTES}.", field="tail_bytes",
+                          remedy="Leave it out for the last MiB, or ask for fewer bytes.")
+    if not caller or caller.get("kind") not in CI_REPORTERS:
+        raise TargetError(403, "CALLER_REQUIRED", "Logs are read with a lane, coordinator or owner credential.",
+                          remedy="Send your lane or coordinator credential (scripts/policy-admin.py caller).")
+    if ledger is None:
+        raise TargetError(503, "REPORT_STORE_UNAVAILABLE", "This ACP deployment has no shared store.",
+                          remedy="Ask the ACP endpoint that runs on PostgreSQL.")
+    row = ledger.ci_report_get(key)
+    if row is None or not caller_covers(caller, row["resource_owner"], row["resource_name"]):
+        raise TargetError(404, "RESULT_NOT_FOUND", "No CI result your credential covers has that record_key.",
+                          remedy="List results with GET /internal/ci-runs?owner=&name=.")
+    log = ledger.ci_log_get(key)
+    out = {"record_key": key, "repository": f"{row['resource_owner']}/{row['resource_name']}", "sha": row["sha"],
+           "gate": row.get("gate_name"), "exit_code": row["exit_code"], "log_sha256": row["log_sha256"]}
+    if log is None:
+        return {**out, "available": False, "why": "no log was uploaded for this result",
+                "remedy": "Runners upload it after reporting; a result reported by hand has none."}
+    out.update(_ci_log_summary(log, now))
+    if out["expired"]:
+        return {**out, "available": False, "why": f"logs are kept {CI_LOG_TTL_DAYS} days; this one was deleted"}
+    data = (get or blob_get)(log["url"], log["stored_bytes"])
+    if data is None:
+        return {**out, "available": False, "why": "the log store no longer has it"}
+    if hashlib.sha256(data).hexdigest() != log["stored_sha256"]:
+        raise UpstreamError(502, "LOG_STORE_DIVERGED", "The stored log does not match its recorded digest.",
+                            remedy="Report this to the owner; the log is not shown.")
+    shown = data[-int(tail):]
+    return {**out, "available": True, "shown_bytes": len(shown), "cut_from_start": len(shown) < len(data),
+            "text": shown.decode("utf-8", "replace")}
+
+
+def ci_runs_view(query, caller, ledger, now):
+    """GET /internal/ci-runs?owner=&name=[&sha=]: results newest first, each with its job, timing, who ran it and
+    its log, plus jobs still queued or running."""
+    owner, name, sha = query.get("owner") or "", query.get("name") or "", query.get("sha") or None
+    if not REPO_PATTERN_RE.match(f"{owner}/{name}"):
+        raise TargetError(400, "INVALID_REQUEST", "Pass ?owner= and ?name= naming a repository.", field="owner",
+                          remedy="e.g. ?owner=SnackStudio&name=peel.")
+    if sha is not None and not metering.FULL_SHA.match(sha):
+        raise TargetError(400, "INVALID_REQUEST", "sha must be a full commit id, or left out.", field="sha",
+                          remedy="Send git rev-parse HEAD, or leave sha out for every commit.")
+    if not caller or caller.get("kind") not in CI_REPORTERS or not caller_covers(caller, owner, name):
+        raise TargetError(403, "CALLER_OUT_OF_SCOPE", f"Read {owner}/{name}'s CI with a lane, coordinator or owner "
+                          "credential that covers it.", remedy="Send your lane or coordinator credential.")
+    if ledger is None:
+        raise TargetError(503, "REPORT_STORE_UNAVAILABLE", "This ACP deployment has no shared store.",
+                          remedy="Ask the ACP endpoint that runs on PostgreSQL.")
+    jobs = {j["job_id"]: j for j in ledger.ci_jobs_list(owner, name, limit=100)}
+    runs = []
+    for row in ledger.ci_reports_list(owner, name, sha):
+        job = jobs.pop(row["job_id"], None) if row.get("job_id") else None
+        log = ledger.ci_log_get(row["record_key"])
+        started = row["created_at"] - row["duration_seconds"]
+        runs.append({"record_key": row["record_key"], "gate": row.get("gate_name") or row["command"][:60],
+                     "sha": row["sha"], "ref": row["ref"], "source": row.get("source") or "reported",
+                     "conclusion": "success" if row["exit_code"] == 0 else "failure", "exit_code": row["exit_code"],
+                     "duration_seconds": row["duration_seconds"], "finished_at": row["created_at"],
+                     "queued_seconds": round(max(0.0, started - job["created_at"]), 1) if job else None,
+                     "reason": job["reason"] if job else None,
+                     "by": {"kind": row["caller_kind"], "id": row["caller_id"], "machine": row["machine_id"]},
+                     "check_run_id": row.get("check_run_id"),
+                     "log": None if log is None else {
+                         "expired": now >= log["expires_at"], "redactions": log["redactions"],
+                         "read": f"GET /internal/ci-logs?record_key={row['record_key']}"}})
+    pending = [{"job_id": j["job_id"], "gate": j["gate_name"], "sha": j["sha"], "state": j["state"],
+                "outcome": j["outcome"], "runner": j["runner"], "claimed_by": j["claimed_by"],
+                "queued_at": j["created_at"], "attempts": j["attempts"]}
+               for j in jobs.values() if (sha is None or j["sha"] == sha) and j["state"] in ("queued", "claimed", "failed")]
+    return {"repository": f"{owner.lower()}/{name.lower()}", "runs": runs, "pending": pending}
+
+
+def ci_health(ledger, now, days=CI_HEALTH_DAYS):
+    """Per repository over the last `days`: results, pass rate, median queue time and the slowest gates."""
+    if ledger is None:
+        return {}
+    since = now - days * 86400
+    jobs = {j["job_id"]: j for j in ledger.ci_jobs_since(since - 86400)}
+    by_repo = {}
+    for row in ledger.ci_reports_since(since):
+        repo = by_repo.setdefault(f"{row['resource_owner']}/{row['resource_name']}",
+                                  {"results": 0, "passed": 0, "queued": [], "gates": {}})
+        repo["results"] += 1
+        repo["passed"] += row["exit_code"] == 0
+        job = jobs.get(row.get("job_id") or "")
+        if job:
+            repo["queued"].append(max(0.0, row["created_at"] - row["duration_seconds"] - job["created_at"]))
+        gate = row.get("gate_name") or row["command"][:60]
+        repo["gates"][gate] = max(repo["gates"].get(gate, 0.0), row["duration_seconds"])
+    out = {}
+    for slug, repo in sorted(by_repo.items()):
+        queued = sorted(repo["queued"])
+        out[slug] = {"days": days, "results": repo["results"], "pass_rate": round(repo["passed"] / repo["results"], 3),
+                     "median_queue_seconds": round(queued[len(queued) // 2], 1) if queued else None,
+                     "slowest_gates": [{"gate": g, "seconds": round(s, 1)} for g, s in
+                                       sorted(repo["gates"].items(), key=lambda item: (-item[1], item[0]))[:3]]}
+    return out
+
+
 def _github_token_for(owner):
     return owner_token(owner)[0]
 
@@ -6167,6 +6422,11 @@ ENDPOINTS = {
     "POST /internal/ci-jobs/enqueue": "queue a branch head's gates from its ci.json; lane, coordinator or owner",
     "POST /internal/ci-jobs/claim": "a runner takes the oldest job its labels, tools and repositories allow",
     "GET /internal/ci-jobs?owner=&name=": "a repository's queued, running and finished CI jobs",
+    "POST /internal/ci-logs?record_key=": "the reporter of a CI result sends its log (text/plain, at most 4 MiB, the "
+                                          "exact bytes it digested); ACP redacts it and keeps it 30 days",
+    "GET /internal/ci-logs?record_key=&tail_bytes=": "a CI result's redacted log, its last MiB by default",
+    "GET /internal/ci-runs?owner=&name=&sha=": "a repository's CI results newest first, with timing, runner and log, "
+                                               "and its pending jobs",
     "POST /internal/integrity/snapshot": "report observed workspace state against the protected manifest",
     "GET /internal/security/integrity?owner=&name=": "expected vs observed artifact state (admin)",
     "GET /internal/security/status": "policy, authority, provider and containment health (admin)",
@@ -6462,6 +6722,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                   caller_for(self), store_ledger())
         if route == "/internal/ci-jobs":
             return ci_jobs_view({k: first(k) for k in ("owner", "name")}, caller_for(self), store_ledger())
+        if route == "/internal/ci-logs":
+            return ci_log_view({k: first(k) for k in ("record_key", "tail_bytes")}, caller_for(self), store_ledger(),
+                               time.time())
+        if route == "/internal/ci-runs":
+            return ci_runs_view({k: first(k) for k in ("owner", "name", "sha")}, caller_for(self), store_ledger(),
+                                time.time())
         if route == "/internal/coverage":
             caller = caller_for(self)
             if first("owner") or first("name"):
@@ -6597,6 +6863,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.reply(200, report_ci(self.json_body(), caller_for(self), time.time(), store_ledger(),
                                           branch_head, post_ci_check, commit_tree))
                 return
+            if route == "/internal/ci-logs":
+                self.reply(200, upload_ci_log(parse_qs(urlsplit(self.path).query).get("record_key", [""])[0],
+                                              self.log_body(), caller_for(self), store_ledger(), time.time()))
+                return
             if route == "/internal/ci-jobs/claim":
                 self.reply(200, claim_ci_job(self.json_body(), caller_for(self), time.time(), store_ledger()))
                 return
@@ -6705,11 +6975,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise TargetError(400, "INVALID_JSON", "The request body is not valid JSON.",
                               remedy="Send a JSON object; see the authorize contract in docs/AUTHORIZATION.md.")
 
+    def log_body(self):
+        """A CI log upload: the raw bytes, bounded by CI_LOG_MAX_BYTES."""
+        media = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if media not in CI_LOG_MEDIA:
+            self.discard_body()
+            raise TargetError(415, "UNSUPPORTED_MEDIA_TYPE", "A log is sent as text/plain or application/octet-stream.",
+                              remedy="Send the log file's bytes as the body, unchanged.")
+        declared = (self.headers.get("Content-Length") or "").strip()
+        if not (declared.isascii() and declared.isdigit()):
+            raise TargetError(411, "LENGTH_REQUIRED", "A log upload needs an integer Content-Length.",
+                              remedy="Send Content-Length; chunked bodies are not accepted.")
+        if int(declared) > CI_LOG_MAX_BYTES:
+            raise TargetError(413, "REQUEST_TOO_LARGE", f"The log is larger than ACP keeps ({declared} bytes).",
+                              remedy="The result stands without its log; keep the file on the runner.",
+                              max_bytes=CI_LOG_MAX_BYTES)
+        raw = self._raw_body if self._raw_body is not None else self.rfile.read(int(declared))
+        self._raw_body = None
+        if len(raw) != int(declared):
+            raise TargetError(400, "INCOMPLETE_BODY", "The body was shorter than its Content-Length.",
+                              remedy="Resend the whole log.")
+        return raw
+
     _raw_body = None
     _rollback = None
     _evidence = None
 
     BODY_CEILINGS = {"/internal/documents": lambda: DOCUMENT_MAX_BYTES,
+                     "/internal/ci-logs": lambda: CI_LOG_MAX_BYTES,
                      "/internal/report": event_body_limit,
                      "/internal/integrity/snapshot": snapshot_body_limit}
 

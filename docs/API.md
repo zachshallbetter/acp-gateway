@@ -48,6 +48,9 @@ The public routes are rate limited per client address; see
 | `POST /internal/ci-jobs/enqueue` | Queue a branch head's gates. Lane, coordinator or owner credential. |
 | `POST /internal/ci-jobs/claim` | A runner takes the oldest job its labels, tools and repositories allow. |
 | `GET /internal/ci-jobs?owner=&name=` | A repository's queued, running and finished CI jobs. |
+| `POST /internal/ci-logs?record_key=` | The reporter of a CI result sends its log (`text/plain`, at most 4 MiB). ACP redacts it and keeps it 30 days. See [CI.md](CI.md). |
+| `GET /internal/ci-logs?record_key=&tail_bytes=` | A CI result's redacted log, its last MiB by default. |
+| `GET /internal/ci-runs?owner=&name=&sha=` | A repository's CI results with timing, runner and log, and its pending jobs. |
 
 ### Boards
 
@@ -79,7 +82,7 @@ See [BOARDS.md](BOARDS.md).
 | `POST /internal/budget/grant` | Issue an owner grant past a budget or for production. |
 
 A runner credential reaches only `POST /internal/ci-jobs/claim`,
-`POST /internal/ci-report` and `GET /internal/ci-results`.
+`POST /internal/ci-report`, `GET /internal/ci-results` and `POST /internal/ci-logs`.
 
 ## Errors
 
@@ -113,12 +116,16 @@ not `-f`, which throws it away).
 | `ADMIN_REQUIRED` | 403 | Signed documents and budget grants need the administrative credential. |
 | `COORDINATOR_REQUIRED` | 403 | Refreshing provider evidence needs a coordinator or the owner. |
 | `CALLER_NOT_PERMITTED` | 403 | The caller's credential does not cover that repository, or the full coverage audit was asked for without a coordinator, owner or admin credential. |
-| `RUNNER_NOT_PERMITTED` | 403 | A runner credential reaches only the three runner routes. |
+| `RUNNER_NOT_PERMITTED` | 403 | A runner credential reaches only the four runner routes. |
 | `CALLER_REQUIRED`, `CALLER_OUT_OF_SCOPE`, `RUNNER_REQUIRED`, `LABEL_NOT_PERMITTED` | 403 | The CI routes need a registered credential of the right kind, covering the repository and, for a runner, the job's label. |
 | `REPOSITORY_NOT_GOVERNED` | 404 | No active policy governs the repository named in a CI request or a grant. |
 | `JOB_NOT_FOUND` / `JOB_NOT_CLAIMED` / `JOB_MISMATCH` | 404 / 409 | A CI job report names a job that does not exist, is not claimed by this runner, or does not match the report. |
 | `REVISION_MISMATCH` | 409 | The reported `sha` is not the head of `ref` on GitHub. |
-| `CI_REPORT_CONFLICT` | 409 | A different exit code was already recorded for the same tree, gate and toolchain. |
+| `CI_REPORT_CONFLICT` | 409 | A different exit code was already recorded for the same tree, gate and toolchain. `flaky: true` when it failed and now passes; the failure stands. |
+| `RESULT_NOT_FOUND` | 404 | No CI result the caller covers has that `record_key`. |
+| `NOT_THE_REPORTER` / `LOG_DIGEST_MISMATCH` | 403 / 409 | A log comes only from whoever reported the result, and only as the bytes its `log_sha256` names. |
+| `LOG_STORE_UNAVAILABLE` | 503 | This endpoint holds no Blob credential; send logs to the Vercel endpoint. |
+| `LOG_STORE_REFUSED` / `LOG_STORE_DIVERGED` | 502 | The Blob store refused, answered without a private URL, or holds a log that no longer matches its digest. |
 | `TREE_UNAVAILABLE` | 502 | ACP could not read the commit's tree from GitHub. |
 | `REPORT_STORE_UNAVAILABLE` | 503 | The CI result store is unavailable. |
 | `DOCUMENT_INVALID` | 422 | A signed document failed verification or did not load. |

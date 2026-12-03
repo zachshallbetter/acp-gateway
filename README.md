@@ -169,7 +169,8 @@ for t in test_gateway.py test_gateway_access.py test_gateway_owners.py test_gate
          test_gateway_lockout.py test_gateway_telemetry.py test_gateway_integrity.py \
          test_gateway_board_gate.py test_register_policy.py test_github_app.py \
          test_vercel_adapter.py test_gateway_metering.py test_providers.py \
-         test_release_scripts.py test_policy_admin.py test_gateway_ci_reports.py; do
+         test_release_scripts.py test_policy_admin.py test_gateway_ci_reports.py \
+         test_gateway_ci_logs.py; do
   .venv/bin/python "$t" || break
 done
 ```

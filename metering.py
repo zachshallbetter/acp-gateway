@@ -1282,6 +1282,7 @@ class MemoryLedger:
 
     def __init__(self):
         self.rows, self.grants, self.leases, self.ci_reports, self.ci_jobs = {}, {}, {}, {}, {}
+        self.ci_logs = {}
 
     def ledger_get(self, key):
         return self.rows.get(key)
@@ -1359,6 +1360,31 @@ class MemoryLedger:
                        if (j["resource_owner"], j["resource_name"]) == (owner.lower(), name.lower())),
                       key=lambda j: (-j["created_at"], j["job_id"]))
         return [dict(j) for j in rows[:limit]]
+
+    def ci_reports_list(self, owner, name, sha=None, limit=100):
+        rows = sorted((r for r in self.ci_reports.values()
+                       if (r["resource_owner"], r["resource_name"]) == (owner.lower(), name.lower())
+                       and (sha is None or r["sha"] == sha)),
+                      key=lambda r: (-r["created_at"], r["record_key"]))
+        return [dict(r) for r in rows[:limit]]
+
+    def ci_reports_since(self, since):
+        return [dict(r) for r in self.ci_reports.values() if r["created_at"] >= since]
+
+    def ci_jobs_since(self, since):
+        return [dict(j) for j in self.ci_jobs.values() if j["created_at"] >= since]
+
+    def ci_log_get(self, key):
+        row = self.ci_logs.get(key)
+        return dict(row) if row else None
+
+    def ci_log_insert(self, row):
+        if row["record_key"] not in self.ci_reports:
+            raise ValueError("a log belongs to a recorded result")
+        if row["record_key"] in self.ci_logs:
+            return False
+        self.ci_logs[row["record_key"]] = dict(row)
+        return True
 
     def ci_report_set_check(self, key, check_run_id):
         row = self.ci_reports.get(key)

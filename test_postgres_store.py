@@ -305,16 +305,16 @@ class PostgresStoreTests(unittest.TestCase):
     def test_runtime_accepts_only_additive_newer_migrations(self):
         with psycopg.connect(DSN) as connection:
             connection.execute("INSERT INTO schema_migrations (version, checksum, applied_at, additive) "
-                               "VALUES (13, %s, CURRENT_TIMESTAMP, true)", ("a" * 64,))
+                               "VALUES (15, %s, CURRENT_TIMESTAMP, true)", ("a" * 64,))
         try:
             postgres_store.validate_schema()             # a newer, additive migration: still runs
             with psycopg.connect(DSN) as connection:
-                connection.execute("UPDATE schema_migrations SET additive = false WHERE version = 13")
+                connection.execute("UPDATE schema_migrations SET additive = false WHERE version = 15")
             with self.assertRaises(postgres_store.StorageError):
                 postgres_store.validate_schema()         # not additive: refuses
         finally:
             with psycopg.connect(DSN) as connection:
-                connection.execute("DELETE FROM schema_migrations WHERE version = 13")
+                connection.execute("DELETE FROM schema_migrations WHERE version = 15")
         postgres_store.validate_schema()
 
     def test_applied_migration_records_whether_it_is_additive(self):
@@ -438,6 +438,49 @@ class PostgresStoreTests(unittest.TestCase):
                 connection.execute("DELETE FROM ci_reports")
                 connection.execute("ALTER TABLE ci_reports ENABLE TRIGGER ci_reports_append_only")
 
+    def test_ci_logs_keep_one_location_per_result_and_history_reads_results(self):
+        row = {"record_key": "f" * 64, "resource_owner": "example-org", "resource_name": "widget",
+               "ref": "refs/heads/feature", "sha": "a" * 40, "command": "make test", "exit_code": 1,
+               "duration_seconds": 12.5, "log_sha256": "c" * 64, "machine_id": "mac-1", "receipt_id": None,
+               "caller_kind": "runner", "caller_id": "mac-1", "check_run_id": None, "created_at": 1_800_000_000.0,
+               "tree_sha": "b" * 40, "gate_name": "fast", "toolchain_digest": None, "source": "run", "job_id": None}
+        log = {"record_key": "f" * 64, "resource_owner": "example-org", "resource_name": "widget",
+               "url": "https://abc123.private.blob.vercel-storage.com/ci-logs/example-org/widget/x.log",
+               "stored_sha256": "d" * 64, "stored_bytes": 10, "raw_bytes": 12, "redactions": 1,
+               "uploaded_at": 1_800_000_010.0, "expires_at": 1_800_000_010.0 + 30 * 86400}
+        try:
+            with postgres_store.transaction() as store:
+                store.ci_report_insert(row)
+                store.ci_report_insert({**row, "record_key": "e" * 64, "sha": "9" * 40, "created_at": 1_800_000_100.0})
+                self.assertTrue(store.ci_log_insert(log))
+                self.assertFalse(store.ci_log_insert({**log, "url": log["url"] + "2"}), "one location per result")
+            with postgres_store.transaction() as store:
+                self.assertEqual(store.ci_log_get("f" * 64), log)
+                self.assertIsNone(store.ci_log_get("e" * 64))
+                self.assertEqual([r["record_key"] for r in store.ci_reports_list("Example-Org", "Widget")],
+                                 ["e" * 64, "f" * 64])
+                self.assertEqual([r["record_key"] for r in store.ci_reports_list("example-org", "widget", "a" * 40)],
+                                 ["f" * 64])
+                self.assertEqual(len(store.ci_reports_since(1_800_000_050.0)), 1)
+                self.assertEqual(store.ci_jobs_since(1_800_000_000.0), [])
+            with self.assertRaises(psycopg.Error), psycopg.connect(DSN) as connection:
+                connection.execute("INSERT INTO ci_logs SELECT 'a' || substr(record_key, 2), resource_owner, "
+                                   "resource_name, url, stored_sha256, stored_bytes, raw_bytes, redactions, "
+                                   "uploaded_at, expires_at FROM ci_logs")       # no result for that key
+            for statement in ("UPDATE ci_logs SET redactions = 0", "DELETE FROM ci_logs", "TRUNCATE ci_logs",
+                              "UPDATE ci_logs SET url = 'https://evil.example/x'"):
+                with psycopg.connect(DSN) as connection, self.subTest(statement=statement):
+                    with self.assertRaises(psycopg.Error):
+                        connection.execute(statement)
+        finally:
+            with psycopg.connect(DSN) as connection:
+                connection.execute("ALTER TABLE ci_logs DISABLE TRIGGER ci_logs_append_only")
+                connection.execute("DELETE FROM ci_logs")
+                connection.execute("ALTER TABLE ci_logs ENABLE TRIGGER ci_logs_append_only")
+                connection.execute("ALTER TABLE ci_reports DISABLE TRIGGER ci_reports_append_only")
+                connection.execute("DELETE FROM ci_reports")
+                connection.execute("ALTER TABLE ci_reports ENABLE TRIGGER ci_reports_append_only")
+
     def test_ci_jobs_queue_claim_supersede_requeue_and_finish(self):
         base = {"resource_owner": "example-org", "resource_name": "widget", "ref": "refs/heads/feature",
                 "tree_sha": "b" * 40, "command": "make test", "runner": "linux", "requires": ["docker"],
@@ -501,7 +544,7 @@ class PostgresStoreTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
-        self.assertEqual([version for version, *_ in migration_files()], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+        self.assertEqual([version for version, *_ in migration_files()], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])
         postgres_store.validate_schema()
 
 

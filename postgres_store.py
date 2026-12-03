@@ -1024,6 +1024,53 @@ class PostgresStore:
             (owner.lower(), name.lower(), tree_sha, gate_name, toolchain_digest)).fetchone()
         return None if row is None else {**row, "created_at": _epoch(row["created_at"])}
 
+    def _ci_report_row(self, row):
+        return None if row is None else {**row, "created_at": _epoch(row["created_at"])}
+
+    def ci_reports_list(self, owner, name, sha=None, limit=100):
+        """A repository's results, newest first; one commit's when sha is given."""
+        clauses, parameters = ["resource_owner=%s", "resource_name=%s"], [owner.lower(), name.lower()]
+        if sha is not None:
+            clauses.append("sha=%s")
+            parameters.append(sha)
+        rows = self.connection.execute(
+            "SELECT " + ", ".join(self._CI_REPORT_COLUMNS) + " FROM ci_reports WHERE " + " AND ".join(clauses)
+            + " ORDER BY created_at DESC, record_key LIMIT %s", (*parameters, limit)).fetchall()
+        return [self._ci_report_row(r) for r in rows]
+
+    def ci_reports_since(self, since):
+        rows = self.connection.execute(
+            "SELECT " + ", ".join(self._CI_REPORT_COLUMNS) + " FROM ci_reports WHERE created_at >= %s",
+            (_timestamp(since),)).fetchall()
+        return [self._ci_report_row(r) for r in rows]
+
+    def ci_jobs_since(self, since):
+        rows = self.connection.execute(
+            "SELECT " + ", ".join(self._CI_JOB_COLUMNS) + " FROM ci_jobs WHERE created_at >= %s",
+            (_timestamp(since),)).fetchall()
+        return [self._ci_job_row(r) for r in rows]
+
+    _CI_LOG_COLUMNS = ("record_key", "resource_owner", "resource_name", "url", "stored_sha256", "stored_bytes",
+                       "raw_bytes", "redactions", "uploaded_at", "expires_at")
+
+    def ci_log_get(self, key):
+        row = self.connection.execute(
+            "SELECT " + ", ".join(self._CI_LOG_COLUMNS) + " FROM ci_logs WHERE record_key=%s", (key,)).fetchone()
+        if row is None:
+            return None
+        return {**row, "uploaded_at": _epoch(row["uploaded_at"]), "expires_at": _epoch(row["expires_at"])}
+
+    def ci_log_insert(self, row):
+        """Record where a result's log is kept, once; False when it already has one."""
+        values = [row[c] for c in self._CI_LOG_COLUMNS]
+        for column in ("uploaded_at", "expires_at"):
+            i = self._CI_LOG_COLUMNS.index(column)
+            values[i] = _timestamp(values[i])
+        cursor = self.connection.execute(
+            "INSERT INTO ci_logs (" + ", ".join(self._CI_LOG_COLUMNS) + ") VALUES ("
+            + ", ".join(["%s"] * len(values)) + ") ON CONFLICT (record_key) DO NOTHING", values)
+        return cursor.rowcount == 1
+
     def ci_report_set_check(self, key, check_run_id):
         """Record the check run posted for a report, once; a report that already has one keeps it."""
         self.connection.execute(
