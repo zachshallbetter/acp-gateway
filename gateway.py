@@ -5384,6 +5384,10 @@ def budget_view(now=None):
             if row["resource_owner"]:
                 slug = f"{row['resource_owner']}/{row['resource_name']}"
                 entry["by_repository"][slug] = entry["by_repository"].get(slug, 0) + 1
+            if row.get("reason_code") == "BUDGET_BORROWED":
+                project = f"{row['provider']}/{row.get('project')}"
+                borrowed = entry.setdefault("borrowed_by_project", {})
+                borrowed[project] = borrowed.get(project, 0) + 1
         view["used"] = per_action
     return view
 

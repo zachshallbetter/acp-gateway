@@ -1072,6 +1072,14 @@ class PostgresStore:
             (list(actions), provider, project, list(days), *values)).fetchall()
         return {row["budget_day"].isoformat(): row["count"] for row in rows}
 
+    def ledger_projects(self, actions, provider, days):
+        """The provider projects with counted builds on any of the given budget days, in a fixed order."""
+        rows = self.connection.execute(
+            "SELECT DISTINCT project FROM spend_ledger WHERE counted AND action = ANY(%s) AND provider = %s "
+            "AND project IS NOT NULL AND budget_day = ANY(%s::date[]) ORDER BY project LIMIT %s",
+            (list(actions), provider, list(days), MAX_STATE_ROWS)).fetchall()
+        return [row["project"] for row in rows]
+
     def ledger_sha_refs(self, actions, owner, name, sha):
         """The refs one commit was already counted under, for this repository."""
         rows = self.connection.execute(

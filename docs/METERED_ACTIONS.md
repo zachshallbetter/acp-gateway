@@ -117,6 +117,26 @@ never refuse another's. A policy's `metered` block may set `hosted_build.per_day
 for each of its projects, `projects: {<project id>: {per_day}}` for one, and its
 merge limit.
 
+## Borrowing unused allowance
+
+A Vercel or Railway project past its own daily budget borrows from what the
+service's other projects left unused today, so a busy project keeps building
+on a day the rest are quiet. Each project that built on the service in the last
+week or today lends its budget minus the larger of what it used today and its
+busiest day this week, so it keeps room for a typical day of its own; a
+lender's budget is the deployment budget policy's. The pool is that sum, less
+every build already borrowed from the service today. A borrowed build is
+allowed as `BUDGET_BORROWED`, counted against the borrowing project and
+recorded with that reason, and `budget.usage` shows the project's `borrowing`
+(`borrowed_today`, `limit`, `pool`). One project borrows at most
+`borrow_max_per_day` builds a day (default 40; `null` turns borrowing off).
+
+Borrowing never passes a service ceiling, a burst, a saturated service or a
+production requirement, and it is tried before priority, so a day with spare
+allowance spends no priority uses. GitHub Actions builds never borrow: a
+workflow path names a file many repositories share. `GET /internal/budget`
+lists `borrowed_by_project` for each action.
+
 ## Priority
 
 A lane or coordinator that cannot continue without a push sends

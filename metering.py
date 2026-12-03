@@ -56,14 +56,16 @@ WORKFLOW_PATH = re.compile(r"\A\.github/workflows/[A-Za-z0-9._-]+\.ya?ml\Z")
 # per_provider_per_day caps a whole service against the provider's own count of today's deployments
 # where it can be read live (ACP's ledger otherwise); per_provider_concurrent is builds in flight.
 # per_repo_per_day and per_day_total are reported, never enforced: one project's builds must not
-# refuse another's.
+# refuse another's. A Vercel or Railway project past its own budget may borrow, up to
+# borrow_max_per_day builds a day, from the unused allowance of that service's other projects (see
+# _lendable); the service ceiling still caps the total.
 DEFAULT_LIMITS = {
     "hosted_build": {"per_repo_per_day": 20, "per_day_total": 60,
                      "per_provider_per_day": {"vercel": 150, "railway": 30, "github_actions": 100},
                      "per_provider_concurrent": {"vercel": 4},
                      "per_project_per_day": None, "project_floor": 15, "project_ceiling": 40,
                      "min_spacing_seconds": 120, "burst_builds": 5, "burst_minutes": 30,
-                     "priority_per_project_per_day": 3},
+                     "priority_per_project_per_day": 3, "borrow_max_per_day": 40},
     "production_merge": {"per_repo_per_day": 5},
     "manual_ci": {"per_day_total": 10},
     "heavy_subagent": {"concurrent_per_session": 6},
@@ -91,6 +93,9 @@ CONTEXT_FIELDS = frozenset({"trigger", "provider", "workflow", "run_id", "tool_u
 PR_EVENTS = ("opened", "reopened", "ready_for_review")
 PRIORITY_BLOCKING = ("continue_work", "release", "fix")
 HOSTED = ("hosted_build", "production_merge")
+# Providers whose project id names one project everywhere, so unused allowance can be pooled across
+# repositories. A workflow path names a file many repositories share, so Actions builds never borrow.
+BORROWING_PROVIDERS = ("vercel", "railway")
 CONTEXT_LIMITS = {"context.trigger": 32, "context.provider": 32, "context.workflow": 256,
                   "context.run_id": 32, "context.tool_use_id": 128, "context.model": 64,
                   "context.reason": 512, "context.machine_id": 128, "context.base_ref": 256,
@@ -376,7 +381,8 @@ def validated_limits(raw):
         raise ValueError(f"limits name unknown action(s): {', '.join(sorted(unknown))}")
     allowed = {"per_repo_per_day", "per_day_total", "per_provider_per_day", "concurrent_per_session",
                "per_provider_concurrent", "per_project_per_day", "project_floor", "project_ceiling",
-               "min_spacing_seconds", "burst_builds", "burst_minutes", "priority_per_project_per_day"}
+               "min_spacing_seconds", "burst_builds", "burst_minutes", "priority_per_project_per_day",
+               "borrow_max_per_day"}
     merged = json.loads(json.dumps(DEFAULT_LIMITS))
     for action, block in raw.items():
         if not isinstance(block, dict) or set(block) - allowed:
@@ -736,7 +742,17 @@ def evaluate_repo(action, policy, claim, context, caller, limits, evidence, ledg
                 action == "hosted_build" else None
             return _budget_refusal(ledger, action, owner, name, context, exceeded, usage, day, now, common,
                                    priority_open=open_)
-    _record(ledger, keys, action, grant, claim, context, caller, now, request_id, True, evidence)
+    borrowed = set() if grant else {(b["provider"], project_id(b)) for b in building
+                                    if any(u.get("borrowing") and u["scope"] == f"project {b['provider']}/{b['project']}"
+                                           for u in usage)}
+    _record(ledger, keys, action, grant, claim, context, caller, now, request_id, True, evidence, borrowed=borrowed)
+    if borrowed:
+        names = ", ".join(f"{provider} project {pid}" for provider, pid in sorted(borrowed))
+        return Outcome("ALLOW", "BUDGET_BORROWED",
+                       f"Allowed past the daily budget of {names} on allowance its service's other projects left "
+                       "unused today. Counted against this project, and against the service ceiling as always.",
+                       budget={"day": day, "usage": _usage(ledger, action, limits, metered, owner, name, building,
+                                                           capacity, day, now)[0]}, **common)
     reason = "GRANT_APPLIED" if grant else "WITHIN_BUDGET"
     return Outcome("ALLOW", reason,
                    "Allowed under an owner grant." if grant else "Allowed within today's budget.",
@@ -869,12 +885,40 @@ def project_limit(ledger, limits, metered, build, now):
     hb = limits["hosted_build"]
     if hb.get("per_project_per_day") is not None:
         return hb["per_project_per_day"], "budget policy"
-    days = [budget_day(now - 86400 * back) for back in range(1, 8)]
-    peak = max(ledger.ledger_project_days(HOSTED, build["provider"], pid, days, **ledger_scope(build)).values(),
-               default=0)
+    peak = _project_peak(ledger, build, now)
     floor, ceiling = hb.get("project_floor") or 0, hb.get("project_ceiling")
     derived = max(floor, -(-peak * 3 // 2))
     return (derived if ceiling is None else min(ceiling, derived)), "history: 1.5x the busiest day this week"
+
+
+def _last_week(now):
+    return [budget_day(now - 86400 * back) for back in range(1, 8)]
+
+
+def _project_peak(ledger, build, now):
+    """One project's busiest day of the last week, in counted builds."""
+    return max(ledger.ledger_project_days(HOSTED, build["provider"], project_id(build), _last_week(now),
+                                          **ledger_scope(build)).values(), default=0)
+
+
+def _lendable(ledger, limits, provider, borrower, day, now):
+    """Builds of `provider` that projects other than `borrower` leave unused today, less what has been
+    borrowed from the service today.
+
+    Each project that built on this service in the last week or today lends its budget minus the larger
+    of what it used today and its busiest day this week, so a project keeps room for a typical day of its
+    own. A lender's budget is the deployment budget policy's (repository overrides belong to the
+    borrower's policy, not the lender's). Projects are read in a fixed order and nothing here reads the
+    clock beyond the budget day, so the same ledger always yields the same answer."""
+    total = 0
+    for pid in ledger.ledger_projects(HOSTED, provider, [day, *_last_week(now)]):
+        if pid == borrower:
+            continue
+        lender = {"provider": provider, "project": pid, "project_id": pid}
+        budget, _ = project_limit(ledger, limits, {}, lender, now)
+        used = ledger.ledger_count(day, list(HOSTED), provider=provider, project=pid)
+        total += max(0, budget - max(used, _project_peak(ledger, lender, now)))
+    return total - ledger.ledger_count(day, list(HOSTED), provider=provider, reason_code="BUDGET_BORROWED")
 
 
 def _usage(ledger, action, limits, metered, owner, name, building, capacity, day, now):
@@ -892,12 +936,22 @@ def _usage(ledger, action, limits, metered, owner, name, building, capacity, day
                                                    distinct_sha=True)})
     if action in HOSTED:
         hb = limits["hosted_build"]
+        taken = {}                                    # pool builds this request already borrows, per provider
         for b in building:
             limit, source = project_limit(ledger, limits, metered, b, now)
-            checks.append({"scope": f"project {b['provider']}/{b['project']}", "kind": "project", "build": b,
-                           "limit": limit, "limit_source": source, "adding": 1,
-                           "used": ledger.ledger_count(day, list(HOSTED), provider=b["provider"],
-                                                       project=project_id(b), **ledger_scope(b))})
+            check = {"scope": f"project {b['provider']}/{b['project']}", "kind": "project", "build": b,
+                     "limit": limit, "limit_source": source, "adding": 1,
+                     "used": ledger.ledger_count(day, list(HOSTED), provider=b["provider"],
+                                                 project=project_id(b), **ledger_scope(b))}
+            cap = hb.get("borrow_max_per_day")
+            if limit is not None and check["used"] + 1 > limit and cap and b["provider"] in BORROWING_PROVIDERS:
+                borrowed = ledger.ledger_count(day, list(HOSTED), provider=b["provider"], project=project_id(b),
+                                               reason_code="BUDGET_BORROWED")
+                pool = _lendable(ledger, limits, b["provider"], project_id(b), day, now) - taken.get(b["provider"], 0)
+                if borrowed < cap and pool >= 1:
+                    taken[b["provider"]] = taken.get(b["provider"], 0) + 1
+                    check["borrowing"] = {"borrowed_today": borrowed, "limit": cap, "pool": pool}
+            checks.append(check)
         for provider in sorted({b["provider"] for b in building}):
             live = capacity.get(provider) or {}
             from_provider = live.get("source") == "live" and "deployments_today" in live
@@ -927,8 +981,9 @@ def _usage(ledger, action, limits, metered, owner, name, building, capacity, day
         usage.append({"scope": check["scope"], "used": check["used"], "limit": check["limit"],
                       **({"limit_source": check["limit_source"]} if "limit_source" in check else {}),
                       **({"source": check["source"]} if "source" in check else {}),
+                      **({"borrowing": check["borrowing"]} if "borrowing" in check else {}),
                       **({} if enforced else {"enforced": False})})
-        over = check.get("over_limit") or (check["limit"] is not None and
+        over = check.get("over_limit") or (check["limit"] is not None and "borrowing" not in check and
                                           check["used"] + check["adding"] > check["limit"])
         if enforced and over and (exceeded is None or precedence[check["kind"]] > precedence[exceeded["kind"]]):
             exceeded = {"scope": check["scope"], "used": check["used"], "limit": check["limit"],
@@ -1145,7 +1200,7 @@ def advise(ledger, limits, metered, claim, context, action, building, capacity, 
 
 
 def _record(ledger, keys, action, grant, claim, context, caller, now, request_id, counted, evidence,
-            priority=False):
+            priority=False, borrowed=frozenset()):
     for index, ((provider, project), key) in enumerate(sorted(keys.items())):
         ledger.ledger_insert({
             "record_key": key, "request_id": request_id if index == 0 else f"{request_id}.{index}",
@@ -1155,7 +1210,8 @@ def _record(ledger, keys, action, grant, claim, context, caller, now, request_id
             "ref": context.get("ref"), "sha": context.get("new_sha"),
             "caller_kind": caller["kind"], "caller_id": caller["id"],
             "reason": context["reason"].strip(), "counted": counted,
-            "reason_code": ("PRIORITY_GRANTED" if priority else "GRANT_APPLIED" if grant else "WITHIN_BUDGET")
+            "reason_code": ("PRIORITY_GRANTED" if priority else "GRANT_APPLIED" if grant else
+                            "BUDGET_BORROWED" if (provider, project) in borrowed else "WITHIN_BUDGET")
             if counted else "NO_HOSTED_BUILD",
             "budget_day": budget_day(now), "grant_id": grant,
             "evidence_digest": evidence.get("digest"), "created_at": now})
@@ -1342,6 +1398,11 @@ class MemoryLedger:
                     r.get("project") == project and r["budget_day"] in days and self._in_repository(r, owner, name):
                 counts[r["budget_day"]] = counts.get(r["budget_day"], 0) + 1
         return counts
+
+    def ledger_projects(self, actions, provider, days):
+        return sorted({r["project"] for r in self.rows.values()
+                       if r["counted"] and r["action"] in actions and r["provider"] == provider
+                       and r.get("project") and r["budget_day"] in days})
 
     def ledger_sha_refs(self, actions, owner, name, sha):
         return sorted({r["ref"] for r in self.rows.values()

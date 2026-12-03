@@ -253,6 +253,97 @@ def test_a_projects_default_budget_follows_its_own_history():
         assert {u["scope"]: u for u in quiet["budget"]["usage"]}["project vercel/docs"]["limit"] == 15, "the floor"
 
 
+def lender_rows(ledger, project, count, at, first=0):
+    """`count` counted builds of a Vercel project on the day of `at`, made by another repository."""
+    for index in range(first, first + count):
+        ledger.ledger_insert({"record_key": f"lend-{project}-{index}", "request_id": f"lend-{project}-{index}",
+                              "action": "hosted_build", "provider": "vercel", "project": project,
+                              "resource_owner": "other-org", "resource_name": "other", "ref": "refs/heads/main",
+                              "sha": f"{index:040x}", "caller_kind": "lane", "caller_id": "l",
+                              "reason": "another repository's build", "counted": True,
+                              "reason_code": "WITHIN_BUDGET", "budget_day": metering.budget_day(at),
+                              "grant_id": None, "evidence_digest": None, "created_at": at})
+
+
+def test_a_project_past_its_budget_borrows_what_another_project_left_unused():
+    with env(limits={"hosted_build": {"per_project_per_day": 3}}):
+        fresh()
+        ledger = metering.MemoryLedger()
+        lender_rows(ledger, "prj_docs", 1, NOW - 86400)        # docs: budget 3, busiest day 1, so it lends 2
+        for sha in ("1" * 40, "2" * 40, "3" * 40):
+            assert decide(request(sha=sha), ledger, provide=evidence(builds=[SITE]))["reason"] == "WITHIN_BUDGET"
+        first = decide(request(sha="4" * 40), ledger, provide=evidence(builds=[SITE]))
+        assert first["decision"] == "ALLOW" and first["reason"] == "BUDGET_BORROWED", first
+        rows = [r for r in ledger.rows.values() if r["sha"] == "4" * 40]
+        assert [r["reason_code"] for r in rows] == ["BUDGET_BORROWED"], rows
+        assert decide(request(sha="5" * 40), ledger, provide=evidence(builds=[SITE]))["reason"] == "BUDGET_BORROWED"
+        spent = decide(request(sha="6" * 40), ledger, provide=evidence(builds=[SITE]))
+        assert spent["reason"] == "BUDGET_EXCEEDED", "the pool is spent once both unused builds are borrowed"
+        assert spent["budget"]["exceeded"]["scope"] == "project vercel/site", spent
+        assert "borrowing" not in {u["scope"]: u for u in spent["budget"]["usage"]}["project vercel/site"]
+
+
+def test_a_lender_keeps_room_for_its_own_busiest_day():
+    with env(limits={"hosted_build": {"per_project_per_day": 3}}):
+        fresh()
+        ledger = metering.MemoryLedger()
+        lender_rows(ledger, "prj_docs", 3, NOW - 86400)        # docs used its whole budget yesterday
+        lender_rows(ledger, "prj_blog", 1, NOW - 60)           # blog: one build today, none before
+        for sha in ("1" * 40, "2" * 40, "3" * 40):
+            decide(request(sha=sha), ledger, provide=evidence(builds=[SITE]))
+        assert decide(request(sha="4" * 40), ledger, provide=evidence(builds=[SITE]))["reason"] == "BUDGET_BORROWED"
+        assert decide(request(sha="5" * 40), ledger, provide=evidence(builds=[SITE]))["reason"] == "BUDGET_BORROWED"
+        over = decide(request(sha="6" * 40), ledger, provide=evidence(builds=[SITE]))
+        assert over["reason"] == "BUDGET_EXCEEDED", "docs lends nothing; blog lends 3 - 1 = 2"
+
+
+def test_borrowing_stops_at_the_daily_borrow_cap():
+    with env(limits={"hosted_build": {"per_project_per_day": 2, "borrow_max_per_day": 1}}):
+        fresh()
+        ledger = metering.MemoryLedger()
+        lender_rows(ledger, "prj_docs", 1, NOW - 2 * 86400)    # each lends 2 - 1 = 1: a pool of 2
+        lender_rows(ledger, "prj_blog", 1, NOW - 2 * 86400)
+        for sha in ("1" * 40, "2" * 40):
+            decide(request(sha=sha), ledger, provide=evidence(builds=[SITE]))
+        assert decide(request(sha="3" * 40), ledger, provide=evidence(builds=[SITE]))["reason"] == "BUDGET_BORROWED"
+        capped = decide(request(sha="4" * 40), ledger, provide=evidence(builds=[SITE]))
+        assert capped["reason"] == "BUDGET_EXCEEDED", "the pool has 1 left, but this project's borrow cap is 1"
+
+
+def test_borrowing_never_passes_a_service_ceiling():
+    with env(limits={"hosted_build": {"per_project_per_day": 2, "per_provider_per_day": {"vercel": 3}}}):
+        fresh()
+        ledger = metering.MemoryLedger()
+        lender_rows(ledger, "prj_docs", 1, NOW - 86400)        # docs lends 1
+        for sha in ("1" * 40, "2" * 40):
+            assert decide(request(sha=sha), ledger, provide=evidence(builds=[SITE]))["reason"] == "WITHIN_BUDGET"
+        full = [{"provider": "vercel", "source": "live", "deployments_today": 3, "in_flight": 0}]
+        out = decide(request(sha="3" * 40), ledger, provide=evidence(builds=[SITE], capacity=full))
+        assert out["reason"] == "SERVICE_LIMIT_REACHED", out
+
+
+def test_github_actions_builds_never_borrow():
+    with env(limits={"hosted_build": {"per_project_per_day": 1}}):
+        fresh()
+        ledger = metering.MemoryLedger()
+        ledger.ledger_insert(ci_row(900, "other-org", "other", NOW - 86400))
+        assert decide(request(sha="1" * 40), ledger, caller=LANE,
+                      provide=evidence(builds=[CI], workflows=CI_BOUNDED))["decision"] == "ALLOW"
+        over = decide(request(sha="2" * 40), ledger, caller=LANE, provide=evidence(builds=[CI], workflows=CI_BOUNDED))
+        assert over["reason"] == "BUDGET_EXCEEDED", over
+
+
+def test_budget_policy_validates_the_borrow_cap():
+    assert metering.validated_limits({"hosted_build": {"borrow_max_per_day": 5}})["hosted_build"]["borrow_max_per_day"] == 5
+    assert "borrow_max_per_day" not in metering.validated_limits({"hosted_build": {"borrow_max_per_day": None}})["hosted_build"]
+    try:
+        metering.validated_limits({"hosted_build": {"borrow_max_per_day": -1}})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a negative borrow cap must be refused")
+
+
 CI = {"provider": "github_actions", "project": ".github/workflows/ci.yml", "would_build": True,
       "why": "runs on pushes to main"}
 CI_BOUNDED = [{"path": ".github/workflows/ci.yml", "would_run": True, "jobs_without_timeout": [],
