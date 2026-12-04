@@ -193,6 +193,17 @@ def test_vercel_divergence_is_reported_not_guessed():
                 raise AssertionError(broken)
 
 
+def test_an_elastic_build_machine_is_read_not_refused():
+    # Vercel reports buildMachineType "elastic" (with elasticBuildMachine) for projects on elastic selection.
+    elastic = {**VERCEL_PROJECT, "resourceConfig": {"buildMachineSelection": "elastic", "buildMachineType": "elastic",
+                                                    "elasticBuildMachine": {"cores": 4, "memory": 8192,
+                                                                            "label": "standard"}}}
+    with creds():
+        fresh()
+        project = providers.vercel_project("prj_widget", NOW, Fake({"/v9/projects/": elastic}))
+    assert project["build_machine_type"] == "elastic" and project["build_machine_selection"] == "elastic"
+
+
 def test_vercel_would_build_rules():
     with creds():
         fresh()

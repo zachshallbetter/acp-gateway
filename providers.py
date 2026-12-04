@@ -136,7 +136,7 @@ def _day(epoch):
 
 # ---------------------------------------------------------------- Vercel
 
-MACHINE_TYPES = ("14cpu-28gb", "basic", "enhanced", "standard", "turbo")
+MACHINE_TYPES = ("14cpu-28gb", "basic", "elastic", "enhanced", "standard", "turbo")
 
 
 def _vercel_url(path, team_id=None, **query):
