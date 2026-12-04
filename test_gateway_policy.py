@@ -563,7 +563,7 @@ def test_a_supported_action_missing_from_the_policy_is_not_called_unknown():
     assert through["owner_command"] == (f"ACP_POLICY_SIGNING_KEY=latchkey://ACP_POLICY_SIGNING_KEY {prefix} "
                                         f"protect {OWNER}/{REPO} database.migrate --apply"), through
     # The same CLI under its other names needs the reference too, in the runner's own scheme.
-    for runner, scheme in (("lk run", "latchkey://"), ("pistachio run", "pistachio://")):
+    for runner, scheme in (("lk run", "latchkey://"), ("pistachio run", "pistachio://"), ("pst run", "pistachio://")):
         renamed = prefix.replace("latchkey run", runner, 1)
         with env(ACP_GRANT_COMMAND_PREFIX=renamed):
             fresh()

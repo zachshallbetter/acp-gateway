@@ -184,7 +184,7 @@ class BearerTests(unittest.TestCase):
 
     def test_an_unresolved_reference_names_the_fix(self):
         # Latchkey's scheme, and Pistachio's after the rename, are both references, never values.
-        for scheme in ("latchkey://", "pistachio://"):
+        for scheme in ("latchkey://", "pistachio://", "pist://"):
             with patch.dict(os.environ, {"ACP_GATEWAY_TOKEN": f"{scheme}acp-gateway/production/ACP_GATEWAY_TOKEN"}):
                 with self.assertRaisesRegex(Stop, "pistachio run --env-file"):
                     acp_ops.bearer("ACP_GATEWAY_TOKEN")

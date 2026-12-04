@@ -455,9 +455,10 @@ class OwnerCommandTests(unittest.TestCase):
         self.assertIn("ACP_POLICY_SIGNING_KEY=pistachio://ACP_POLICY_SIGNING_KEY pistachio run --env-file", message)
         self.assertIn(f"{admin.checkout_file('.env.local') or admin.HERE / '.env.local'}", message)
         self.assertTrue(message.endswith("protect o/site x.y"))
-        with patch.dict(os.environ, {"ACP_POLICY_SIGNING_KEY": "pistachio://ACP_POLICY_SIGNING_KEY"}):
-            with self.assertRaises(SystemExit):
-                admin.keychain("ACP_POLICY_SIGNING_KEY")      # Pistachio's scheme is a reference too
+        for scheme in ("pistachio://", "pist://"):           # Pistachio's schemes are references too
+            with patch.dict(os.environ, {"ACP_POLICY_SIGNING_KEY": f"{scheme}ACP_POLICY_SIGNING_KEY"}):
+                with self.assertRaises(SystemExit):
+                    admin.keychain("ACP_POLICY_SIGNING_KEY")
 
     def test_a_missing_credential_prints_that_command_too(self):
         missing = subprocess.CompletedProcess([], 44, "", "")

@@ -93,8 +93,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-# Unresolved secret references: Pistachio's scheme, and Latchkey's from before the rename (zachshallbetter/latchkey#122).
-SECRET_SCHEMES = ("latchkey://", "pistachio://")
+# Unresolved secret references: Pistachio's schemes, and Latchkey's from before the rename (zachshallbetter/latchkey#122).
+SECRET_SCHEMES = ("latchkey://", "pistachio://", "pist://")
 
 HERE = Path(__file__).resolve().parent.parent
 # The bearer and admin tokens go only to ACP's own hosts over TLS (a loopback host over http for local

@@ -5403,9 +5403,10 @@ def _admin_command(arguments):
     return f"{prefix} {arguments}"
 
 
-# The secret manager's CLI, by every name it answers to: Pistachio, and its old name Latchkey, kept with `lk`
-# as aliases (zachshallbetter/latchkey#123).
-SECRET_RUNNERS = ("latchkey run", "lk run", "pistachio run")
+# The secret manager's CLI, by every name it answers to: Pistachio (`pistachio`, `pst`), and its old name Latchkey,
+# kept with `lk` as aliases (zachshallbetter/latchkey#123, SnackStudio/pistachio#127).
+SECRET_RUNNERS = ("latchkey run", "lk run", "pistachio run", "pst run")
+PISTACHIO_RUNNERS = ("pistachio run", "pst run")
 
 
 def _policy_command(arguments):
@@ -5415,7 +5416,7 @@ def _policy_command(arguments):
     scheme, so the printed command works as printed."""
     command = _admin_command(arguments)
     if command.startswith(SECRET_RUNNERS) and "ACP_POLICY_SIGNING_KEY=" not in command:
-        scheme = "pistachio://" if command.startswith("pistachio run") else "latchkey://"
+        scheme = "pistachio://" if command.startswith(PISTACHIO_RUNNERS) else "latchkey://"
         return f"ACP_POLICY_SIGNING_KEY={scheme}ACP_POLICY_SIGNING_KEY " + command
     return command
 

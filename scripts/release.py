@@ -43,8 +43,8 @@ from acp_ops import ROOT, Stop, git
 sys.path.insert(0, str(ROOT))
 from db_migrations import is_additive, migration_files
 
-# Unresolved secret references: Pistachio's scheme, and Latchkey's from before the rename (zachshallbetter/latchkey#122).
-SECRET_SCHEMES = ("latchkey://", "pistachio://")
+# Unresolved secret references: Pistachio's schemes, and Latchkey's from before the rename (zachshallbetter/latchkey#122).
+SECRET_SCHEMES = ("latchkey://", "pistachio://", "pist://")
 
 _spec = importlib.util.spec_from_file_location("ff_merge", Path(__file__).resolve().parent / "ff-merge.py")
 ff_merge = importlib.util.module_from_spec(_spec)
