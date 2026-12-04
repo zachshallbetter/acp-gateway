@@ -157,7 +157,8 @@ def test_vercel_project_is_normalised():
     with creds():
         fresh()
         project = providers.vercel_project("prj_widget", NOW, Fake({"/v9/projects/prj_widget": VERCEL_PROJECT}))
-        assert project["repository"] == {"owner": "Example-Org", "name": "Widget", "production_branch": "main"}
+        assert project["repository"] == {"owner": "Example-Org", "name": "Widget", "production_branch": "main",
+                                         "repo_id": "123"}
         assert project["build_machine_selection"] == "elastic" and project["elastic_concurrency"] is True
 
 
