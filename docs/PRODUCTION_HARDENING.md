@@ -23,5 +23,5 @@ Both hosts run the same start-up configuration check (`gateway.boot_check`): the
 
 ## Builds and releases
 
-- Vercel builds only `main` from git (`vercel.json` `git.deploymentEnabled`); other branches start no preview build. `main` moves only by a release (`scripts/release.py`), so production builds happen on release. Railway has no GitHub source: it deploys only when `release.py` runs `railway up`.
+- Vercel builds nothing from git (`vercel.json` `git.deploymentEnabled` false). `scripts/release.py` asks ACP for the production build after it fast-forwards `main` (`POST /internal/deploy`), so production builds happen only on release. Railway has no GitHub source: it deploys only when `release.py` runs `railway up`.
 - A release that stops after the merge prints the commands that return both hosts to the deployments they ran before it (`vercel rollback <previous deployment> --scope <team>`, and the Railway deployment to redeploy), next to the fix-forward route. Migrations are additive, so the previous release runs on the migrated schema.

@@ -200,11 +200,11 @@ command to rerun with `ACP_DATABASE_MIGRATION_URL` added.
    `database.migrate`, applies them and checks again. It applies only
    migrations marked additive; anything else stops the release with the fix.
 5. **Merge.** It fast-forwards `main` under an exact `git.protected_ref.update`
-   decided by ACP. Vercel builds `main` and moves the production alias on its
-   own; it builds no other branch from git (`vercel.json`
-   `git.deploymentEnabled`), so production builds happen on release.
-6. **Vercel.** It waits for Vercel's build of that SHA to be READY and the alias
-   to point at it.
+   decided by ACP. Vercel builds nothing from git (`vercel.json`
+   `git.deploymentEnabled` false), so the merge starts no build.
+6. **Vercel.** It asks ACP for the production build of that SHA
+   (`POST /internal/deploy`, with the coordinator credential, `--deploy-account`),
+   then waits for it to be READY and the alias to point at it.
 7. **Railway.** It deploys `git archive` of the same SHA to Railway, so nothing
    outside the commit is uploaded, and waits for SUCCESS.
 8. **Verify.** It checks `/health` and `/ready` on both hosts, and that both
