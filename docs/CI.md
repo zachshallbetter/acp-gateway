@@ -44,11 +44,13 @@ ACP queues a project's gates (`.agents/project/ci.json`) as jobs for internal ru
   the credential's labels, whose `requires` the runner's tools cover, in a repository the credential covers. The
   lease is the gate's timeout plus five minutes; an expired lease returns the job to the queue, and a third loss
   fails it (`RUNNER_LOST`).
+- **Checked** by that runner while it runs (`POST /internal/ci-jobs/state {job_id}`): `run: false` means the job
+  was cancelled or its lease ran out, and the runner stops the gate and reports nothing.
 - **Reported** by that runner through `POST /internal/ci-report` with `gate.job_id`. The commit, tree and gate are
   the job's, the result is recorded as `source: run`, the check says it was run by ACP's runner, and the job is done.
 - **Runner credentials** are issued by the owner: `scripts/policy-admin.py caller NAME --kind runner --label linux
-  [--label gpu] --repo OWNER/* --apply`. A runner credential reaches only claim, report, the results lookup and the
-  log upload.
+  [--label gpu] --repo OWNER/* --apply`. A runner credential reaches only claim, the job check, report, the
+  results lookup and the log upload.
 - **Superseded** when a lane, coordinator or the owner reports a result for a branch head: that branch's queued
   jobs for older commits are cancelled (`cancelled_older` in the answer).
 - **Cancelled** by a lane, coordinator or the owner: `POST /internal/ci-jobs/cancel {repository, job_ids}` drops up

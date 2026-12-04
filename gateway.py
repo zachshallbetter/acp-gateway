@@ -243,15 +243,16 @@ def callers_registry():
 
 CI_RUNNER_LABELS = ("linux", "macos", "gpu")
 # A runner claims CI jobs and reports their results; it can do nothing else through ACP.
-RUNNER_ROUTES = frozenset({"/internal/ci-jobs/claim", "/internal/ci-report", "/internal/ci-results",
-                           "/internal/ci-logs"})
+RUNNER_ROUTES = frozenset({"/internal/ci-jobs/claim", "/internal/ci-jobs/state", "/internal/ci-report",
+                           "/internal/ci-results", "/internal/ci-logs"})
 
 
 def refuse_runner(caller, route):
     """A runner credential reaches only the routes a runner needs (claim a job, report it, read results)."""
     if caller and caller.get("kind") == "runner" and route not in RUNNER_ROUTES:
         raise TargetError(403, "RUNNER_NOT_PERMITTED", f"A runner credential cannot use {route}.",
-                          remedy="Runners claim jobs (POST /internal/ci-jobs/claim), report them "
+                          remedy="Runners claim jobs (POST /internal/ci-jobs/claim), check them while they run "
+                                 "(POST /internal/ci-jobs/state), report them "
                                  "(POST /internal/ci-report) and send their logs (POST /internal/ci-logs); "
                                  "nothing else.")
 
@@ -6046,6 +6047,24 @@ def claim_ci_job(body, caller, now, ledger):
     return {"job": None}
 
 
+def ci_job_state(body, caller, ledger):
+    """POST /internal/ci-jobs/state: a runner running a job asks whether it still holds it. `run: false` means stop:
+    the job was cancelled, or its lease ran out and it went back to the queue."""
+    if not caller or caller.get("kind") != "runner":
+        raise TargetError(403, "RUNNER_REQUIRED", "Only a runner asks about a job it runs.",
+                          remedy="Lanes and coordinators list jobs with GET /internal/ci-jobs?owner=&name=.")
+    if not isinstance(body, dict) or set(body) != {"job_id"} or not isinstance(body["job_id"], str):
+        raise TargetError(400, "INVALID_REQUEST", "Send {job_id}.", field="job_id")
+    if ledger is None:
+        raise TargetError(503, "REPORT_STORE_UNAVAILABLE", "This ACP deployment has no shared store.")
+    job = ledger.ci_job_get(body["job_id"])
+    if job is None or not caller_covers(caller, job["resource_owner"], job["resource_name"]):
+        raise TargetError(404, "JOB_NOT_FOUND", "No such job for this runner.", field="job_id",
+                          remedy="Ask about the job_id your claim returned.")
+    holds = job["state"] == "claimed" and job["claimed_by"] == caller["id"]
+    return {"job_id": job["job_id"], "state": job["state"], "outcome": job["outcome"], "run": holds}
+
+
 def ci_jobs_view(query, caller, ledger):
     owner, name = query.get("owner") or "", query.get("name") or ""
     if not REPO_PATTERN_RE.match(f"{owner}/{name}"):
@@ -6454,6 +6473,7 @@ ENDPOINTS = {
     "GET /internal/ci-results?owner=&name=&tree=&gate=&toolchain=": "whether a pass exists for that tree, gate and "
                                                                     "toolchain",
     "POST /internal/ci-jobs/enqueue": "queue a branch head's gates from its ci.json; lane, coordinator or owner",
+    "POST /internal/ci-jobs/state": "a runner asks whether it still holds the job it runs (run: false means stop)",
     "POST /internal/ci-jobs/cancel": "cancel a repository's queued or claimed jobs by id; lane, coordinator or owner",
     "POST /internal/ci-jobs/claim": "a runner takes the oldest job its labels, tools and repositories allow",
     "GET /internal/ci-jobs?owner=&name=": "a repository's queued, running and finished CI jobs",
@@ -6836,6 +6856,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if route in ("/internal/authorize", "/internal/recover", "/internal/recovery/complete",
                      "/internal/verify-capability", "/internal/report", "/internal/ci-report",
                      "/internal/ci-jobs/claim", "/internal/ci-jobs/enqueue", "/internal/ci-jobs/cancel",
+                     "/internal/ci-jobs/state",
                      "/internal/integrity/snapshot", "/internal/subagent/release", "/internal/budget/grant",
                      "/internal/posture/refresh", "/internal/documents"):
             raise TargetError(405, "METHOD_NOT_ALLOWED", f"{route} is a POST.",
@@ -6908,6 +6929,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if route == "/internal/ci-jobs/enqueue":
                 self.reply(200, enqueue_ci_request(self.json_body(), caller_for(self), time.time(), store_ledger(),
                                                    read_ci_doc, commit_tree, branch_head))
+                return
+            if route == "/internal/ci-jobs/state":
+                self.reply(200, ci_job_state(self.json_body(), caller_for(self), store_ledger()))
                 return
             if route == "/internal/ci-jobs/cancel":
                 self.reply(200, cancel_ci_jobs(self.json_body(), caller_for(self), time.time(), store_ledger()))

@@ -397,6 +397,8 @@ def test_a_coordinator_cancels_stale_jobs_and_their_runner_is_refused_at_report(
             assert exc.code == "JOB_NOT_CLAIMED", exc.code
         else:
             raise AssertionError("a cancelled job's report is refused")
+    assert gateway.ci_job_state({"job_id": fast}, RUNNER, ledger) == \
+        {"job_id": fast, "state": "cancelled", "outcome": "CANCELLED", "run": False}
     outsider = dict(LANE, repos=["Someone-Else/*"])
     for caller, payload, code in ((outsider, {"repository": {"owner": OWNER, "name": REPO}, "job_ids": [fast]},
                                    "CALLER_OUT_OF_SCOPE"),
@@ -412,9 +414,30 @@ def test_a_coordinator_cancels_stale_jobs_and_their_runner_is_refused_at_report(
             raise AssertionError(code)
 
 
+def test_a_runner_keeps_running_only_a_job_it_still_holds():
+    ledger = metering.MemoryLedger()
+    enqueue(ledger, doc={"formatVersion": 1, "gates": [CI_DOC["gates"][0]]})
+    job = gateway.claim_ci_job({}, RUNNER, NOW, ledger)["job"]
+    assert gateway.ci_job_state({"job_id": job["job_id"]}, RUNNER, ledger)["run"] is True
+    assert gateway.ci_job_state({"job_id": job["job_id"]}, dict(RUNNER, id="titan-2"), ledger)["run"] is False
+    ledger.ci_job_requeue_expired(NOW + 20 * 60 + 301)
+    assert gateway.ci_job_state({"job_id": job["job_id"]}, RUNNER, ledger)["run"] is False, "the lease ran out"
+    for caller, payload, code in ((LANE, {"job_id": job["job_id"]}, "RUNNER_REQUIRED"),
+                                  (RUNNER, {"job_id": "0" * 64}, "JOB_NOT_FOUND"),
+                                  (dict(RUNNER, repos=["Someone-Else/*"]), {"job_id": job["job_id"]}, "JOB_NOT_FOUND"),
+                                  (RUNNER, {}, "INVALID_REQUEST")):
+        try:
+            gateway.ci_job_state(payload, caller, ledger)
+        except gateway.TargetError as exc:
+            assert exc.code == code, (code, exc.code)
+        else:
+            raise AssertionError(code)
+
+
 def test_a_runner_credential_reaches_only_its_routes():
     gateway.refuse_runner(RUNNER, "/internal/ci-jobs/claim")
     gateway.refuse_runner(RUNNER, "/internal/ci-report")
+    gateway.refuse_runner(RUNNER, "/internal/ci-jobs/state")
     gateway.refuse_runner(LANE, "/internal/authorize")
     for route in ("/internal/authorize", "/internal/report", "/internal/ci-jobs/enqueue", "/internal/ci-jobs/cancel",
                   "/internal/budget"):
