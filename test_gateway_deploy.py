@@ -84,6 +84,18 @@ def test_a_live_deployment_of_the_commit_is_returned_not_built_again():
     assert vercel.created == [] and ledger.ledger_count(metering.budget_day(NOW), ["hosted_build"]) == 0
 
 
+def test_rebuild_builds_a_deployed_commit_again_and_counts_it():
+    live = {"deployment_id": "dpl_old", "url": "https://widget-old.vercel.app", "state": "READY", "inspector_url": None}
+    with env():
+        fresh()
+        vercel = Vercel(live=live)
+        out, ledger = deploy(body(rebuild=True), LANE, vercel)
+        refused(lambda: deploy(body(rebuild="yes"), LANE, Vercel()), 400, "INVALID_REQUEST")
+    assert out["decision"] == "ALLOW" and len(vercel.created) == 1, out
+    assert out["deployments"][0]["existing"] is False
+    assert ledger.ledger_count(metering.budget_day(NOW), ["hosted_build"]) == 1
+
+
 def test_production_needs_a_coordinator():
     with env():
         fresh()

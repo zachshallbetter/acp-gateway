@@ -6024,7 +6024,8 @@ def cancel_ci_jobs(body, caller, now, ledger):
     return {"cancelled": cancelled, "unchanged": unchanged}
 
 
-DEPLOY_FIELDS = frozenset({"repository", "sha", "target", "ref", "reason", "actor_id", "agent_id", "session_id"})
+DEPLOY_FIELDS = frozenset({"repository", "sha", "target", "ref", "reason", "rebuild", "actor_id", "agent_id",
+                           "session_id"})
 DEPLOY_TARGETS = ("preview", "production")
 
 
@@ -6055,10 +6056,13 @@ def _deploy_fields(body):
     if target == "preview" and ref is None:
         raise TargetError(400, "INVALID_REQUEST", "A preview needs ref, the branch the commit is on.", field="ref",
                           remedy="Send ref: refs/heads/<branch>.")
+    rebuild = body.get("rebuild", False)
+    if not isinstance(rebuild, bool):
+        raise TargetError(400, "INVALID_REQUEST", "rebuild is true or false.", field="rebuild")
     for field in ("actor_id", "agent_id", "session_id"):
         if body.get(field) is not None and not (isinstance(body[field], str) and 0 < len(body[field]) <= 200):
             raise TargetError(400, "INVALID_REQUEST", f"{field} is a short string.", field=field)
-    return owner, name, sha, target, ref, reason.strip()
+    return owner, name, sha, target, ref, reason.strip(), rebuild
 
 
 def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDGER):
@@ -6071,7 +6075,7 @@ def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
     Provider calls run with no database transaction open; `transaction` opens the short ones it needs."""
     now = time.time() if now is None else now
     transaction = transaction or contextlib.nullcontext
-    owner, name, sha, target, ref, reason = _deploy_fields(body)
+    owner, name, sha, target, ref, reason, rebuild = _deploy_fields(body)
     if not caller or caller.get("kind") not in CI_REPORTERS or not caller_covers(caller, owner, name):
         raise TargetError(403, "CALLER_OUT_OF_SCOPE", f"Deploy {owner}/{name} with a lane, coordinator or owner "
                           "credential that covers it.", remedy="Send your lane or coordinator credential.")
@@ -6098,7 +6102,10 @@ def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
     team = vercel.get("team_id")
     try:
         projects = [providers.vercel_project(pid, now, team_id=team, fresh=True) for pid in vercel["project_ids"]]
-        live = {p["id"]: providers.vercel_find_deployment(p["id"], sha, target, team) for p in projects}
+        # rebuild: build the commit again although it is deployed (an environment variable changed), still
+        # decided and counted like any build.
+        live = {p["id"]: None if rebuild else providers.vercel_find_deployment(p["id"], sha, target, team)
+                for p in projects}
     except providers.ProviderError as exc:
         raise UpstreamError(502, "PROVIDER_EVIDENCE_UNAVAILABLE", f"ACP could not read Vercel ({exc.kind}).",
                             remedy="Retry in a minute. If it persists, the owner checks ACP_VERCEL_TOKEN.")
@@ -6606,7 +6613,8 @@ ENDPOINTS = {
     "POST /internal/ci-jobs/state": "a runner asks whether it still holds the job it runs (run: false means stop)",
     "POST /internal/ci-jobs/cancel": "cancel a repository's queued or claimed jobs by id; lane, coordinator or owner",
     "POST /internal/deploy": "ACP creates a Vercel deployment of one commit (preview or production) as a metered "
-                             "hosted build; lane, coordinator or owner",
+                             "hosted build; rebuild: true builds an already deployed commit again; lane, coordinator "
+                             "or owner",
     "POST /internal/ci-jobs/claim": "a runner takes the oldest job its labels, tools and repositories allow",
     "GET /internal/ci-jobs?owner=&name=": "a repository's queued, running and finished CI jobs",
     "POST /internal/ci-logs?record_key=": "the reporter of a CI result sends its log (text/plain, at most 4 MiB, the "
