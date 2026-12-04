@@ -160,8 +160,10 @@ def vercel_project(project_id, now=None, fetch=_fetch, team_id=None):
         repo = None
         if link is not None:
             if _need("vercel", link, "type", str, "project.link") == "github":
+                repo_id = _need("vercel", link, "repoId", (int, str), "project.link", optional=True)
                 repo = {"owner": _need("vercel", link, "org", str, "project.link"),
                         "name": _need("vercel", link, "repo", str, "project.link"),
+                        "repo_id": str(repo_id) if repo_id is not None else None,
                         "production_branch": _need("vercel", link, "productionBranch", str, "project.link",
                                                    optional=True) or "main"}
             else:
@@ -217,6 +219,54 @@ def vercel_production_sha(project_id, team_id=None, fetch=_fetch):
                                       state="READY", limit=1), os.getenv("ACP_VERCEL_TOKEN", "").strip())
     rows = _need("vercel", raw, "deployments", list, "deployments")
     return _deployment_sha(rows[0], "deployments[]") if rows else None
+
+
+# A deployment in one of these states is not one ACP reuses: it failed or was stopped, so asking again builds anew.
+DEAD_DEPLOYMENT_STATES = frozenset({"ERROR", "CANCELED", "DELETED"})
+DEPLOYMENT_STATES = frozenset({"BUILDING", "ERROR", "INITIALIZING", "QUEUED", "READY", "CANCELED", "DELETED"})
+
+
+def _deployment_view(raw, where):
+    state = _need("vercel", raw, "readyState", str, where, optional=True) or \
+        _need("vercel", raw, "state", str, where, optional=True)
+    if state not in DEPLOYMENT_STATES:
+        raise ProviderError("vercel", "DIVERGED", f"{where} has an unknown state")
+    url = _need("vercel", raw, "url", str, where)
+    return {"deployment_id": _need("vercel", raw, "id", str, where, optional=True) or
+            _need("vercel", raw, "uid", str, where),
+            "url": url if url.startswith("https://") else "https://" + url,
+            "state": state, "inspector_url": _need("vercel", raw, "inspectorUrl", str, where, optional=True)}
+
+
+def vercel_find_deployment(project_id, sha, target, team_id=None, fetch=_fetch):
+    """The newest live deployment of `project_id` built from `sha` for `target` (production|preview), or None.
+
+    It is how ACP stays idempotent per (project, commit, target) without a store of its own: Vercel is the
+    record of what was deployed. Never cached."""
+    raw = fetch("vercel", _vercel_url("/v6/deployments", team_id, projectId=project_id, target=target, sha=sha,
+                                      limit=20), os.getenv("ACP_VERCEL_TOKEN", "").strip())
+    for row in _need("vercel", raw, "deployments", list, "deployments"):
+        if _deployment_sha(row, "deployments[]") != sha:
+            continue            # the filter is Vercel's; the commit is checked here as well
+        found = _deployment_view(row, "deployments[]")
+        if found["state"] not in DEAD_DEPLOYMENT_STATES:
+            return found
+    return None
+
+
+def vercel_create_deployment(project, sha, branch, target, team_id=None, fetch=_fetch):
+    """Create a deployment of `project` from its connected GitHub repository at `sha` on `branch`
+    (POST /v13/deployments). `target` is production or preview. Returns the deployment ACP reports."""
+    repo = project.get("repository") or {}
+    if not repo.get("repo_id"):
+        raise ProviderError("vercel", "DIVERGED", "project.link.repoId is missing, so ACP cannot name the source")
+    body = {"name": project["name"], "project": project["id"],
+            "gitSource": {"type": "github", "repoId": repo["repo_id"], "ref": branch, "sha": sha}}
+    if target == "production":
+        body["target"] = "production"
+    raw = fetch("vercel", _vercel_url("/v13/deployments", team_id, skipAutoDetectionConfirmation="1"),
+                os.getenv("ACP_VERCEL_TOKEN", "").strip(), body=body)
+    return _deployment_view(raw, "deployment")
 
 
 def vercel_deployments_per_day(project_id, days=7, now=None, fetch=_fetch, team_id=None):
@@ -419,6 +469,9 @@ def vercel_would_build(project, config, claim, branch, trigger):
     if (repo.get("owner") or "").lower() != (claim.get("owner") or "").lower() or \
             (repo.get("name") or "").lower() != (claim.get("name") or "").lower():
         return False, "the Vercel project is not connected to this repository"
+    if trigger == "acp_deploy":
+        # Git-triggered builds may be off (git.deploymentEnabled); a deployment ACP creates builds regardless.
+        return True, "ACP creates this deployment from the connected repository, so it always builds"
     if not vercel_branch_enabled(config, branch):
         return False, "vercel.json git.deploymentEnabled turns this branch off"
     if project.get("ignore_command") or (config or {}).get("ignoreCommand"):
@@ -1122,7 +1175,7 @@ def build_evidence(action, policy, claim, context, token_for, now=None, fetch=_f
     providers = metered.get("providers") or {}
     builds, workflows = [], []
     try:
-        if trigger in ("push", "merge", "promote", "cli_deploy") and providers.get("vercel"):
+        if trigger in ("push", "merge", "promote", "cli_deploy", "acp_deploy") and providers.get("vercel"):
             vercel = providers["vercel"]
             config_path = "vercel.json"
             for project_id in vercel.get("project_ids", []):
@@ -1167,7 +1220,7 @@ def build_evidence(action, policy, claim, context, token_for, now=None, fetch=_f
                                "project_id": analysis["path"], "would_build": runs, "why": why})
         release = None
         production = metered.get("production_branches") or ["main"]
-        if trigger == "railway_up" or (trigger == "cli_deploy" and branch in production):
+        if trigger == "railway_up" or (trigger in ("cli_deploy", "acp_deploy") and branch in production):
             # A CLI deploy to production ships whatever commit it names, so ACP checks that commit:
             # merged into the production branch, and its CI finished green. A redeploy or promote of an
             # existing deployment ships that deployment's commit, whatever the caller's checkout holds.
@@ -1177,7 +1230,7 @@ def build_evidence(action, policy, claim, context, token_for, now=None, fetch=_f
                 shipped = vercel_deployment_sha(context["deployment"], vercel.get("team_id"), fetch)
             release = github_release_readiness(owner, name, shipped, production[0], token_for, fetch) \
                 if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", shipped or "") else {"sha": None, "branch": production[0]}
-            if trigger == "cli_deploy" and release.get("sha"):
+            if trigger in ("cli_deploy", "acp_deploy") and release.get("sha"):
                 # Never behind what production runs: a redeploy of an older deployment is a rollback.
                 release["production"] = []
                 for project_id in vercel.get("project_ids", []):

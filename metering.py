@@ -28,16 +28,18 @@ LOCAL_ACTIONS = frozenset({"local_heavy_build", "heavy_subagent", "build_admissi
 HOSTED_PROVIDERS = ("vercel", "railway", "github_actions")
 # pull_request: opening, reopening or readying a pull request (context.pr_event) into context.base_ref
 # starts the head's pull_request workflows, with no push at that moment.
-TRIGGERS = {"hosted_build": frozenset({"push", "cli_deploy", "railway_up", "pull_request"}),
+# acp_deploy: a Vercel deployment ACP itself creates (POST /internal/deploy) for one commit and one target; it
+# names its branch truthfully, because ACP sets it, so it is production only for a production branch.
+TRIGGERS = {"hosted_build": frozenset({"push", "cli_deploy", "acp_deploy", "railway_up", "pull_request"}),
             "production_merge": frozenset({"merge", "promote"}),
             "manual_ci": frozenset({"workflow_dispatch", "rerun"})}
 # A CLI deploy targets whatever the linked project deploys, not a branch, so the
 # claimed ref says nothing about whether it reaches production.
 BRANCH_INDEPENDENT_TRIGGERS = frozenset({"cli_deploy", "railway_up"})
 # The provider these triggers start; every other trigger builds every connected provider.
-TRIGGER_PROVIDER = {"cli_deploy": "vercel", "railway_up": "railway"}
+TRIGGER_PROVIDER = {"cli_deploy": "vercel", "acp_deploy": "vercel", "railway_up": "railway"}
 # Each request with these triggers starts a new paid run of the same commit.
-INVOCATION_TRIGGERS = frozenset({"cli_deploy", "railway_up", "workflow_dispatch", "rerun"})
+INVOCATION_TRIGGERS = frozenset({"cli_deploy", "acp_deploy", "railway_up", "workflow_dispatch", "rerun"})
 # How long the caller that made an invocation's record may retry it and be answered from the record.
 INVOCATION_REPLAY_SECONDS = 600
 # Daily counts that record and report for the coordinator and the owner instead of refusing.

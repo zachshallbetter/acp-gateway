@@ -17,7 +17,7 @@ Three design rules shape the whole file:
      is allowed -- it never disables enforcement. See authorize().
 """
 from __future__ import annotations
-import base64, copy, hashlib, hmac, http.server, json, logging, os, re, shlex, stat, subprocess, sys, tempfile, threading, time
+import base64, contextlib, copy, hashlib, hmac, http.server, json, logging, os, re, shlex, stat, subprocess, sys, tempfile, threading, time
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
@@ -2938,7 +2938,7 @@ def _from_memo(memo, kind, live):
 
 
 def authorize(request, verifier=None, admin=False, now=None, caller=None, provider_evidence=None,
-              ledger=DEFAULT_LEDGER):
+              ledger=DEFAULT_LEDGER, internal_deploy=False):
     """Evaluate one authorization request and return the decision.
 
     The caller receives a decision, not the policy: the rules stay here, so an
@@ -2948,6 +2948,11 @@ def authorize(request, verifier=None, admin=False, now=None, caller=None, provid
     now = time.time() if now is None else now
     parsed = parse_authorization_request(request)
     action, claim, context = parsed["action"], parsed["repository_claim"], parsed["context"]
+    if context.get("trigger") == "acp_deploy" and not internal_deploy:
+        # Counting a deployment that nothing creates would spend budget for nothing.
+        raise TargetError(400, "INVALID_REQUEST", "trigger acp_deploy is used only by ACP's own deploy endpoint.",
+                          remedy="POST /internal/deploy {repository, sha, target, reason} instead.",
+                          field="context.trigger")
     trace = {"request_id": os.urandom(8).hex(), "trust": "UNVERIFIED", "class": "unknown",
              "verification": {"provider": "github", "attempted": False},
              "state": "NORMAL", "entry_state": "NORMAL", "incident_id": None, "security_version": 0,
@@ -6019,6 +6024,121 @@ def cancel_ci_jobs(body, caller, now, ledger):
     return {"cancelled": cancelled, "unchanged": unchanged}
 
 
+DEPLOY_FIELDS = frozenset({"repository", "sha", "target", "ref", "reason", "actor_id", "agent_id", "session_id"})
+DEPLOY_TARGETS = ("preview", "production")
+
+
+def _deploy_fields(body):
+    """The validated fields of POST /internal/deploy. Values never appear in an error."""
+    if not isinstance(body, dict) or set(body) - DEPLOY_FIELDS:
+        raise TargetError(400, "INVALID_REQUEST", "Send {repository: {owner, name}, sha, target, reason[, ref]}.",
+                          remedy=f"Send only {', '.join(sorted(DEPLOY_FIELDS))}.")
+    repo = body.get("repository") if isinstance(body.get("repository"), dict) else {}
+    owner, name = repo.get("owner") or "", repo.get("name") or ""
+    if not isinstance(owner, str) or not isinstance(name, str) or name == "*" or \
+            not REPO_PATTERN_RE.match(f"{owner}/{name}"):
+        raise TargetError(400, "INVALID_REQUEST", "repository needs an owner and a name.", field="repository")
+    sha = body.get("sha")
+    if not isinstance(sha, str) or not metering.FULL_SHA.match(sha):
+        raise TargetError(400, "INVALID_REQUEST", "sha must be the full commit id to deploy.", field="sha",
+                          remedy="Send git rev-parse HEAD of a commit that is on GitHub.")
+    target = body.get("target")
+    if target not in DEPLOY_TARGETS:
+        raise TargetError(400, "INVALID_REQUEST", "target must be preview or production.", field="target")
+    reason = body.get("reason")
+    if not isinstance(reason, str) or not 8 <= len(reason.strip()) <= 512:
+        raise TargetError(400, "INVALID_REQUEST", "reason is one sentence, 8 to 512 characters, on why this "
+                          "deployment is needed.", field="reason")
+    ref = body.get("ref")
+    if ref is not None and (not isinstance(ref, str) or not metering._valid_ref(ref)):
+        raise TargetError(400, "INVALID_REQUEST", "ref is a full refs/heads/... branch name.", field="ref")
+    if target == "preview" and ref is None:
+        raise TargetError(400, "INVALID_REQUEST", "A preview needs ref, the branch the commit is on.", field="ref",
+                          remedy="Send ref: refs/heads/<branch>.")
+    for field in ("actor_id", "agent_id", "session_id"):
+        if body.get(field) is not None and not (isinstance(body[field], str) and 0 < len(body[field]) <= 200):
+            raise TargetError(400, "INVALID_REQUEST", f"{field} is a short string.", field=field)
+    return owner, name, sha, target, ref, reason.strip()
+
+
+def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDGER):
+    """POST /internal/deploy: ACP creates a Vercel deployment of one commit, as a metered hosted build.
+
+    Projects keep Git-triggered builds off (vercel.json git.deploymentEnabled false); this is how they build.
+    The request is decided as hosted_build with trigger acp_deploy, so scope, budgets, pacing, a production
+    commit's readiness and the no-rollback rule are the ones every build meets. Vercel is the record of what
+    was deployed: a live deployment of the same commit and target is returned instead of building again.
+    Provider calls run with no database transaction open; `transaction` opens the short ones it needs."""
+    now = time.time() if now is None else now
+    transaction = transaction or contextlib.nullcontext
+    owner, name, sha, target, ref, reason = _deploy_fields(body)
+    if not caller or caller.get("kind") not in CI_REPORTERS or not caller_covers(caller, owner, name):
+        raise TargetError(403, "CALLER_OUT_OF_SCOPE", f"Deploy {owner}/{name} with a lane, coordinator or owner "
+                          "credential that covers it.", remedy="Send your lane or coordinator credential.")
+    with transaction():
+        registry = policy_registry()
+        record = match_policy(registry, {"owner": owner, "name": name}) if registry["error"] is None else None
+    policy = (record or {}).get("policy") or {}
+    if not policy:
+        raise TargetError(404, "REPOSITORY_NOT_GOVERNED", f"No ACP policy governs {owner}/{name}.",
+                          remedy=f"The owner enrolls it: scripts/policy-admin.py enroll {owner}/{name} --apply.")
+    metered = policy.get("metered") or {}
+    vercel = (metered.get("providers") or {}).get("vercel") or {}
+    if not vercel.get("project_ids"):
+        raise TargetError(409, "PROVIDER_NOT_METERED", f"The policy meters no Vercel project for {owner}/{name}, "
+                          "so there is nothing for ACP to deploy.",
+                          remedy=f"The owner meters it: scripts/policy-admin.py meter {owner}/{name} --vercel PRJ --apply.")
+    production_ref = "refs/heads/" + (metered.get("production_branches") or ["main"])[0]
+    if target == "production":
+        if ref is not None and ref != production_ref:
+            raise TargetError(400, "INVALID_REQUEST", f"A production deployment ships {production_ref}; leave ref "
+                              "out or send that.", field="ref")
+        ref = production_ref
+    branch = ref[len("refs/heads/"):]
+    team = vercel.get("team_id")
+    try:
+        projects = [providers.vercel_project(pid, now, team_id=team) for pid in vercel["project_ids"]]
+        live = {p["id"]: providers.vercel_find_deployment(p["id"], sha, target, team) for p in projects}
+    except providers.ProviderError as exc:
+        raise UpstreamError(502, "PROVIDER_EVIDENCE_UNAVAILABLE", f"ACP could not read Vercel ({exc.kind}).",
+                            remedy="Retry in a minute. If it persists, the owner checks ACP_VERCEL_TOKEN.")
+    found = [{"project": p["name"], "project_id": p["id"], "existing": True, **live[p["id"]]}
+             for p in projects if live[p["id"]]]
+    if len(found) == len(projects):
+        return {"decision": "ALLOW", "reason": "ALREADY_DEPLOYED", "target": target, "sha": sha,
+                "deployments": found}
+    request = {"agent_id": body.get("agent_id") or caller["id"],
+               "actor_id": body.get("actor_id") or "acp-caller:" + caller["id"],
+               "session_id": body.get("session_id") or "deploy-" + sha[:12],
+               "action": "hosted_build",
+               "repository_claim": {"owner": owner, "name": name,
+                                    "remote_url": f"https://github.com/{owner}/{name}.git", "head_sha": sha},
+               "context": {"trigger": "acp_deploy", "ref": ref, "new_sha": sha, "reason": reason,
+                           "provider": "vercel"}}
+    memo = prefetch_authorize_evidence(json.dumps(request).encode()) if postgres_store.enabled() else {}
+    with transaction():
+        decision = authorize(request, verifier=_from_memo(memo, "verify", github_evidence), now=now,
+                             caller=caller, provider_evidence=_from_memo(memo, "provider", provider_evidence),
+                             ledger=ledger, internal_deploy=True)
+    if decision.get("decision") != "ALLOW":
+        return {**decision, "target": target, "sha": sha, "deployments": found}
+    deployments = list(found)
+    for project in projects:
+        if live[project["id"]]:
+            continue
+        try:
+            made = providers.vercel_create_deployment(project, sha, branch, target, team)
+        except providers.ProviderError as exc:
+            raise UpstreamError(502, "DEPLOY_NOT_CREATED",
+                                f"ACP counted this build but Vercel did not create the deployment for "
+                                f"{project['name']} ({exc.kind}: {exc.detail}).",
+                                remedy="Check the project in Vercel. Asking again reuses a deployment that did start "
+                                       "and creates only what is missing.",
+                                deployments=deployments)
+        deployments.append({"project": project["name"], "project_id": project["id"], "existing": False, **made})
+    return {**decision, "target": target, "sha": sha, "deployments": deployments}
+
+
 def claim_ci_job(body, caller, now, ledger):
     """POST /internal/ci-jobs/claim: a runner takes the oldest job it can run (its labels, its tools, its
     repositories), with a lease of the gate's timeout plus a grace period."""
@@ -6476,6 +6596,8 @@ ENDPOINTS = {
     "POST /internal/ci-jobs/enqueue": "queue a branch head's gates from its ci.json; lane, coordinator or owner",
     "POST /internal/ci-jobs/state": "a runner asks whether it still holds the job it runs (run: false means stop)",
     "POST /internal/ci-jobs/cancel": "cancel a repository's queued or claimed jobs by id; lane, coordinator or owner",
+    "POST /internal/deploy": "ACP creates a Vercel deployment of one commit (preview or production) as a metered "
+                             "hosted build; lane, coordinator or owner",
     "POST /internal/ci-jobs/claim": "a runner takes the oldest job its labels, tools and repositories allow",
     "GET /internal/ci-jobs?owner=&name=": "a repository's queued, running and finished CI jobs",
     "POST /internal/ci-logs?record_key=": "the reporter of a CI result sends its log (text/plain, at most 4 MiB, the "
@@ -6857,7 +6979,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if route in ("/internal/authorize", "/internal/recover", "/internal/recovery/complete",
                      "/internal/verify-capability", "/internal/report", "/internal/ci-report",
                      "/internal/ci-jobs/claim", "/internal/ci-jobs/enqueue", "/internal/ci-jobs/cancel",
-                     "/internal/ci-jobs/state",
+                     "/internal/ci-jobs/state", "/internal/deploy",
                      "/internal/integrity/snapshot", "/internal/subagent/release", "/internal/budget/grant",
                      "/internal/posture/refresh", "/internal/documents"):
             raise TargetError(405, "METHOD_NOT_ALLOWED", f"{route} is a POST.",
@@ -6879,6 +7001,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if route == "/internal/posture/refresh" and postgres_store.enabled() and \
                 not getattr(self, "_db_transaction_active", False):
             return self.refresh_posture_request()
+        if route == "/internal/deploy":
+            return self.deploy_request()
         if postgres_store.enabled() and not getattr(self, "_db_transaction_active", False):
             # Read the body first: a stalled client must never hold a pool slot.
             self.buffer_body(route)
@@ -6989,6 +7113,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                    "remedy": "Retry only after ACP reports ready."})
         except Exception as exc:
             self.upstream_failure(exc, "Retry the refresh.")
+
+    def deploy_request(self):
+        """POST /internal/deploy, which opens its own short transactions around its provider calls."""
+        storage = postgres_store.transaction if postgres_store.enabled() else contextlib.nullcontext
+        try:
+            body = self.json_body()
+            with storage():
+                caller = caller_for(self)
+                refuse_runner(caller, "/internal/deploy")
+            self._send_reply(200, request_deploy(body, caller, transaction=storage))
+        except GatewayError as exc:
+            self._send_reply(exc.status, exc.payload())
+        except postgres_store.StorageError:
+            self._send_reply(503, {"error": "STATE_STORE_UNAVAILABLE",
+                                   "detail": "The shared state transaction could not be completed.",
+                                   "remedy": "Retry only after ACP reports ready."})
+        except Exception as exc:
+            logging.getLogger("acp_gateway").warning("deploy failed: %s: %s", type(exc).__name__, scrub(str(exc)))
+            self._send_reply(502, {"error": "UPSTREAM_FAILURE", "detail": type(exc).__name__,
+                                   "remedy": "Ask again: a deployment that started is reused, not built twice."})
 
     def upstream_failure(self, exc, remedy):
         """Reply 502 for an unexpected failure. Its text can carry upstream detail, so only its type is

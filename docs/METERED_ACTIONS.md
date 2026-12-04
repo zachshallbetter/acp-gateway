@@ -258,7 +258,7 @@ redirects. Railway queries are fixed and never read variables.
 
 | Action | Required `context` | Optional |
 |---|---|---|
-| `hosted_build` | `trigger` (`push`, `cli_deploy`, `railway_up`, `pull_request`), `ref`, `new_sha`, `reason`; for `pull_request`, `base_ref` (the pull request's base, `refs/heads/...`) and `pr_event` (`opened` for `gh pr create`, `reopened`, `ready_for_review` for `gh pr ready`), with `ref` and `new_sha` naming the head | `ref` may be left out for `cli_deploy` and `railway_up`, which deploy the linked project from any checkout, detached included; `deployment` (a Vercel deployment id or URL) for a `cli_deploy` that redeploys or promotes an existing deployment, whose commit ACP checks instead of `new_sha`; a production `cli_deploy` older than or diverged from the project's current production deployment is refused (`DEPLOY_OLDER_THAN_PRODUCTION`) unless the owner asks; `railway_up`, and `cli_deploy` to a production branch, must name in `new_sha` a commit merged into the production branch whose check runs passed (`acp deploy` does this); `priority` `{blocking: continue_work\|release\|fix, reason}` when the agent cannot continue without this push |
+| `hosted_build` | `trigger` (`push`, `cli_deploy`, `railway_up`, `pull_request`; `acp_deploy` only from `POST /internal/deploy`), `ref`, `new_sha`, `reason`; for `pull_request`, `base_ref` (the pull request's base, `refs/heads/...`) and `pr_event` (`opened` for `gh pr create`, `reopened`, `ready_for_review` for `gh pr ready`), with `ref` and `new_sha` naming the head | `ref` may be left out for `cli_deploy` and `railway_up`, which deploy the linked project from any checkout, detached included; `deployment` (a Vercel deployment id or URL) for a `cli_deploy` that redeploys or promotes an existing deployment, whose commit ACP checks instead of `new_sha`; a production `cli_deploy` older than or diverged from the project's current production deployment is refused (`DEPLOY_OLDER_THAN_PRODUCTION`) unless the owner asks; `railway_up`, and `cli_deploy` to a production branch, must name in `new_sha` a commit merged into the production branch whose check runs passed (`acp deploy` does this); `priority` `{blocking: continue_work\|release\|fix, reason}` when the agent cannot continue without this push |
 | `production_merge` | `trigger` (`merge`, `promote`), `ref` (the production branch), `new_sha` (the merge result), `reason` | |
 | `manual_ci` | `trigger` (`workflow_dispatch`, `rerun`), `workflow` (`.github/workflows/<file>.yml`), `ref`, `new_sha`, `reason`; `run_id` for a rerun | |
 | `local_heavy_build` | `tool_use_id`, `machine_id`, `reason` | `repository_claim` |
@@ -330,7 +330,7 @@ On every answer the hook prints each `advice.recommendations[].text`; with `retr
 to ask again, and with `priority_request` how to ask for priority (`ACP_PRIORITY="<blocking>: <reason>"`
 in the bootstrap client).
 
-A CLI deploy (`cli_deploy`, `railway_up`), `workflow_dispatch` or `rerun` starts a new run each time, so each invocation is counted. `context.tool_use_id` names one tool call: the same caller may repeat it within ten minutes and it is counted once; another caller, or the same one later, gets `DENY INVOCATION_REUSED`: send the id of the actual tool call, or none. For `heavy_subagent` the same refusal answers an id whose lease was already released.
+A CLI deploy (`cli_deploy`, `railway_up`), a deployment ACP creates (`acp_deploy`), `workflow_dispatch` or `rerun` starts a new run each time, so each invocation is counted. `context.tool_use_id` names one tool call: the same caller may repeat it within ten minutes and it is counted once; another caller, or the same one later, gets `DENY INVOCATION_REUSED`: send the id of the actual tool call, or none. For `heavy_subagent` the same refusal answers an id whose lease was already released.
 
 The hook never retries a refusal unchanged. A retry with the same commit after a grant, a budget
 reset or a fixed workflow is the normal path, and is safe: allowed actions are recorded once.
@@ -367,3 +367,14 @@ A client's local hold switch and secrets guard stay local and owner-only. ACP do
    bearer counts as a lane.
 6. **Read the posture report.** `scripts/posture-report.py --refresh`, then fix
    the high findings.
+
+## Builds on request
+
+Projects keep Vercel's Git-triggered builds off (`vercel.json` `{"git": {"deploymentEnabled": false}}`), so a
+push starts no build and ACP counts none. A build starts when ACP creates it: `POST /internal/deploy` (see
+API.md) is decided as `hosted_build` with trigger `acp_deploy` and then creates the deployment through
+Vercel's API with ACP's own token. Unlike `cli_deploy`, which ACP treats as production whatever ref it
+claims, `acp_deploy` names the branch ACP itself deploys, so it is production only for a production branch:
+a lane can ask for a preview, and production needs a coordinator and a merged commit with green CI.
+`/internal/authorize` refuses `acp_deploy` (counting a deployment nothing creates would spend budget).
+
