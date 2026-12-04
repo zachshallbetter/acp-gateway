@@ -923,6 +923,44 @@ def test_an_unrecognised_compare_status_diverges():
         assert seen["available"] is False and seen["kind"] == "DIVERGED"
 
 
+def test_an_account_with_its_own_credential_reads_only_with_it():
+    seen = []
+
+    def fetch(provider, url, token, body=None):
+        seen.append(token)
+        return {"id": "prj_c", "name": "c", "link": None}
+
+    providers.set_account_credentials({"vercel:team_Client1": "ACP_VERCEL_TOKEN_CLIENT"})
+    try:
+        with patch.dict(os.environ, {"ACP_VERCEL_TOKEN": "owner-token-0000", "ACP_VERCEL_TOKEN_CLIENT": ""}):
+            providers._CACHE.clear()
+            try:
+                providers.vercel_project("prj_c", 0, fetch, "team_Client1")
+            except providers.ProviderError as exc:
+                assert exc.missing_setting == "ACP_VERCEL_TOKEN_CLIENT", exc
+            else:
+                raise AssertionError("an unset account credential never falls back to the owner's")
+            assert seen == []
+            os.environ["ACP_VERCEL_TOKEN_CLIENT"] = "client-token-0000"
+            providers._CACHE.clear()
+            providers.vercel_project("prj_c", 0, fetch, "team_Client1")
+            providers.vercel_project("prj_o", 0, fetch, "team_Owner1")
+            assert seen == ["client-token-0000", "owner-token-0000"], seen
+    finally:
+        providers.set_account_credentials({})
+        providers._CACHE.clear()
+
+
+def test_account_keys_are_plain_identifiers():
+    assert providers.vercel_account("team_Client1") == "vercel:team_Client1"
+    try:
+        providers.vercel_account("team/../x")
+    except providers.ProviderError as exc:
+        assert exc.kind == "DIVERGED"
+    else:
+        raise AssertionError("an id ACP cannot key a ledger row by is refused")
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:

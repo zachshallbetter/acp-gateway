@@ -896,7 +896,7 @@ class PostgresStore:
 
     _LEDGER_COLUMNS = ("record_key", "request_id", "action", "provider", "resource_owner", "resource_name",
                        "ref", "sha", "caller_kind", "caller_id", "reason", "reason_code", "counted",
-                       "budget_day", "grant_id", "evidence_digest", "created_at", "project")
+                       "budget_day", "grant_id", "evidence_digest", "created_at", "project", "account")
 
     def ledger_get(self, key):
         row = self.connection.execute(
@@ -907,7 +907,7 @@ class PostgresStore:
         return {**row, "budget_day": row["budget_day"].isoformat(), "created_at": _epoch(row["created_at"])}
 
     def ledger_insert(self, row):
-        values = [row[column] for column in self._LEDGER_COLUMNS]
+        values = [row.get(column) if column == "account" else row[column] for column in self._LEDGER_COLUMNS]
         values[self._LEDGER_COLUMNS.index("created_at")] = _timestamp(row["created_at"])
         cursor = self.connection.execute(
             "INSERT INTO spend_ledger (" + ", ".join(self._LEDGER_COLUMNS) + ") VALUES ("
@@ -1084,10 +1084,10 @@ class PostgresStore:
             (check_run_id, key))
 
     def ledger_count(self, day, actions, owner=None, name=None, provider=None, distinct_sha=False,
-                     project=None, reason_code=None):
+                     project=None, reason_code=None, account=None):
         clauses, parameters = ["counted", "budget_day = %s", "action = ANY(%s)"], [day, list(actions)]
         for column, value in (("resource_owner", owner), ("resource_name", name), ("provider", provider),
-                              ("project", project), ("reason_code", reason_code)):
+                              ("project", project), ("reason_code", reason_code), ("account", account)):
             if value is not None:
                 clauses.append(f"{column} = %s")
                 parameters.append(value.lower() if column in ("resource_owner", "resource_name") else value)
@@ -1125,12 +1125,14 @@ class PostgresStore:
             (list(actions), provider, project, list(days), *values)).fetchall()
         return {row["budget_day"].isoformat(): row["count"] for row in rows}
 
-    def ledger_projects(self, actions, provider, days):
-        """The provider projects with counted builds on any of the given budget days, in a fixed order."""
+    def ledger_projects(self, actions, provider, days, account=None):
+        """The provider projects with counted builds on any of the given budget days, on one billing account
+        (None: rows that record no account), in a fixed order."""
         rows = self.connection.execute(
             "SELECT DISTINCT project FROM spend_ledger WHERE counted AND action = ANY(%s) AND provider = %s "
-            "AND project IS NOT NULL AND budget_day = ANY(%s::date[]) ORDER BY project LIMIT %s",
-            (list(actions), provider, list(days), MAX_STATE_ROWS)).fetchall()
+            "AND project IS NOT NULL AND budget_day = ANY(%s::date[]) AND account IS NOT DISTINCT FROM %s "
+            "ORDER BY project LIMIT %s",
+            (list(actions), provider, list(days), account, MAX_STATE_ROWS)).fetchall()
         return [row["project"] for row in rows]
 
     def ledger_sha_refs(self, actions, owner, name, sha):

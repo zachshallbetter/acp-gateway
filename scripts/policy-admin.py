@@ -845,13 +845,23 @@ def cmd_enroll(args) -> int:
 def cmd_budget_policy(args) -> int:
     rp = load_register_policy()
     key = keychain("ACP_POLICY_SIGNING_KEY")
-    limits = json.loads(Path(args.limits).read_text(encoding="utf-8")) if args.limits else {}
     stored_version, current = read_document("budget")
+    # What a flag leaves out stays as stored: changing the accounts must not reset the limits, or the reverse.
+    limits = json.loads(Path(args.limits).read_text(encoding="utf-8")) if args.limits \
+        else (current or {}).get("limits") or {}
+    accounts = json.loads(Path(args.accounts).read_text(encoding="utf-8")) if args.accounts \
+        else (current or {}).get("accounts")
     version = int((current or {}).get("version", 0)) + 1
-    document = {"budget_policy_id": "acp-budgets", "version": version, "limits": limits}
+    document = {"budget_policy_id": "acp-budgets", "version": version, "limits": limits,
+                **({"accounts": accounts} if accounts else {})}
+    if (current or {}).get("build_admission") is not None:
+        document["build_admission"] = current["build_admission"]
     signed = signed_document(document, key, "budget", rp)
     effective = rp.gateway.metering.validated_limits(limits)
     print(f"budget policy acp-budgets v{version}: {json.dumps(effective, sort_keys=True)}")
+    for account, block in rp.gateway.metering.validated_accounts(accounts).items():
+        print(f"  account {account} ({block['label']}, {block['payer']}): {json.dumps(block['hosted_build'], sort_keys=True)}"
+              + (f"; reads with {block['credential']}" if block.get("credential") else ""))
     if not args.apply:
         print("dry run: pass --apply to store it in ACP")
         return 0
@@ -1025,7 +1035,8 @@ def main() -> int:
     recover.add_argument("--hours", type=int, default=24, help="how long it lasts, 1 to 72; default 24")
     recover.add_argument("--apply", action="store_true")
     budget = sub.add_parser("budget-policy", help="sign the deployment-wide limits")
-    budget.add_argument("--limits", help="JSON file of limits overriding the defaults")
+    budget.add_argument("--limits", help="JSON file of limits overriding the defaults (default: as stored)")
+    budget.add_argument("--accounts", help="JSON file of billing accounts and their limits (default: as stored)")
     budget.add_argument("--apply", action="store_true")
     bgrant = sub.add_parser("budget-grant", help="let an action through past a budget or for production")
     bgrant.add_argument("--action", required=True, choices=["hosted_build", "production_merge", "manual_ci",

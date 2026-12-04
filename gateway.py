@@ -1240,22 +1240,25 @@ def budget_policy():
     if _BUDGETS["key"] == key:
         return _BUDGETS["value"]
     value = load_budget(raw)
+    providers.set_account_credentials(metering.account_credentials((value.get("limits") or {}).get("accounts")))
     _BUDGETS.update(key=key, value=value)
     return value
 
 
 def load_budget(raw):
-    """Verify one budget document's text: {"limits", "error", "budget_policy_id", "version", "digest"}."""
+    """Verify one budget document's text: {"limits", "error", "budget_policy_id", "version", "digest",
+    "missing_credentials"}. Billing accounts (`accounts`) ride in limits["accounts"]."""
     value = {"limits": None, "error": "ACP_BUDGET_POLICY is not set", "budget_policy_id": None,
-             "version": None, "digest": None, "admission": dict(metering.ADMISSION_CONTRACT)}
+             "version": None, "digest": None, "admission": dict(metering.ADMISSION_CONTRACT),
+             "missing_credentials": []}
     if raw:
         try:
             doc = json.loads(raw)
             if not isinstance(doc, dict) or \
-                    set(doc) - {"budget_policy_id", "version", "limits", "build_admission", "signature",
+                    set(doc) - {"budget_policy_id", "version", "limits", "build_admission", "accounts", "signature",
                                 "signing_key_id"}:
                 raise ValueError("ACP_BUDGET_POLICY must be {budget_policy_id, version, limits, build_admission?, "
-                                 "signature}")
+                                 "accounts?, signature}")
             if not POLICY_ID_RE.match(str(doc.get("budget_policy_id") or "")):
                 raise ValueError("budget_policy_id must be a plain identifier")
             version = doc.get("version")
@@ -1265,7 +1268,12 @@ def load_budget(raw):
             expected = policy_signature(digest)
             if not expected or not hmac.compare_digest(expected, str(doc.get("signature") or "")):
                 raise ValueError("ACP_BUDGET_POLICY signature does not verify")
-            value = {"limits": metering.validated_limits(doc.get("limits") or {}), "error": None,
+            limits = metering.validated_limits(doc.get("limits") or {})
+            limits["accounts"] = metering.validated_accounts(doc.get("accounts"))
+            # Named at load, by setting name only: a build on that account then fails closed naming it.
+            missing = sorted(setting for setting in metering.account_credentials(limits["accounts"]).values()
+                             if not os.getenv(setting, "").strip())
+            value = {"limits": limits, "error": None, "missing_credentials": missing,
                      "budget_policy_id": doc["budget_policy_id"], "version": version, "digest": digest,
                      "admission": metering.validated_admission_contract(doc.get("build_admission"))}
         except (ValueError, TypeError) as exc:
@@ -1360,7 +1368,8 @@ SECRET_ENV = ("ACP_GATEWAY_TOKEN", "ACP_GITHUB_PRIVATE_KEY", "ACP_POLICY_SIGNING
 def secret_values():
     """Values that must never appear in a response or an audit line."""
     values = [os.environ.get(name, "") for name in SECRET_ENV]
-    values += [value for name, value in os.environ.items() if name.startswith("ACP_GITHUB_TOKEN_")]
+    values += [value for name, value in os.environ.items()
+               if name.startswith(("ACP_GITHUB_TOKEN_", "ACP_VERCEL_TOKEN_"))]
     return [value for value in values if value and len(value) >= 12]
 
 
@@ -5381,7 +5390,8 @@ def budget_view(now=None):
     ledger, budget = store_ledger(), budget_policy()
     day = metering.budget_day(now)
     view = {"day": day, "budget_policy_id": budget["budget_policy_id"], "version": budget["version"],
-            "error": budget["error"], "limits": budget["limits"], "ledger": ledger is not None}
+            "error": budget["error"], "limits": budget["limits"], "ledger": ledger is not None,
+            "missing_credentials": budget.get("missing_credentials") or []}
     if ledger is not None:
         rows = [r for r in ledger.ledger_day(day) if r["counted"]]
         per_action = {}

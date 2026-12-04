@@ -38,14 +38,15 @@ def policy(**overrides):
     return body
 
 
-def budget(limits=None):
-    return signed({"budget_policy_id": "acp-budgets", "version": 1, "limits": limits or {}})
+def budget(limits=None, accounts=None):
+    return signed({"budget_policy_id": "acp-budgets", "version": 1, "limits": limits or {},
+                   **({"accounts": accounts} if accounts else {})})
 
 
-def env(policy_body=None, limits=None, budget_doc=True, **extra):
+def env(policy_body=None, limits=None, budget_doc=True, accounts=None, **extra):
     base = {"ACP_GATEWAY_TOKEN": TOKEN, "ACP_POLICY": json.dumps(signed(policy_body or policy())),
             "ACP_POLICY_SIGNING_KEY": KEY, "ACP_POLICY_SCOPE": OWNER,
-            "ACP_BUDGET_POLICY": json.dumps(budget(limits)) if budget_doc else ""}
+            "ACP_BUDGET_POLICY": json.dumps(budget(limits, accounts)) if budget_doc else ""}
     base.update(extra)
     return patch.dict(os.environ, base, clear=False)
 
@@ -253,10 +254,11 @@ def test_a_projects_default_budget_follows_its_own_history():
         assert {u["scope"]: u for u in quiet["budget"]["usage"]}["project vercel/docs"]["limit"] == 15, "the floor"
 
 
-def lender_rows(ledger, project, count, at, first=0):
+def lender_rows(ledger, project, count, at, first=0, account=None):
     """`count` counted builds of a Vercel project on the day of `at`, made by another repository."""
     for index in range(first, first + count):
         ledger.ledger_insert({"record_key": f"lend-{project}-{index}", "request_id": f"lend-{project}-{index}",
+                              "account": account,
                               "action": "hosted_build", "provider": "vercel", "project": project,
                               "resource_owner": "other-org", "resource_name": "other", "ref": "refs/heads/main",
                               "sha": f"{index:040x}", "caller_kind": "lane", "caller_id": "l",
@@ -1829,6 +1831,87 @@ def test_the_merge_gates_ci_wait_names_the_owner_requirement_behind_a_lanes_merg
         assert_wait_is_honest(pending, None)
         coordinator = decide(merge, ledger, caller=COORDINATOR, now=NOW + 1)
         assert coordinator["reason"] == "CI_PENDING" and "after_wait" not in coordinator, coordinator
+
+
+
+
+# ---- billing accounts -------------------------------------------------------------
+CLIENT = "vercel:team_Client1"
+OWNED = "vercel:team_Owner1"
+CLIENT_SITE = {**SITE, "account": CLIENT}
+OWNED_SITE = {**SITE, "project": "owned", "project_id": "prj_owned", "account": OWNED}
+CLIENT_ACCOUNTS = {CLIENT: {"label": "Client", "payer": "client", "hosted_build": {"per_project_per_day": 4}}}
+
+
+def test_an_account_has_its_own_project_budget_and_others_keep_the_deployments():
+    with env(limits={"hosted_build": {"per_project_per_day": 2}}, accounts=CLIENT_ACCOUNTS):
+        fresh()
+        ledger = metering.MemoryLedger()
+        for sha in ("1" * 40, "2" * 40, "3" * 40, "4" * 40):
+            out = decide(request(sha=sha), ledger, provide=evidence(builds=[CLIENT_SITE]))
+            assert out["reason"] == "WITHIN_BUDGET", out
+        assert decide(request(sha="5" * 40), ledger, provide=evidence(builds=[CLIENT_SITE]))["reason"] == \
+            "BUDGET_EXCEEDED"
+        for sha in ("6" * 40, "7" * 40):
+            assert decide(request(sha=sha), ledger, provide=evidence(builds=[OWNED_SITE]))["reason"] == "WITHIN_BUDGET"
+        owned = decide(request(sha="8" * 40), ledger, provide=evidence(builds=[OWNED_SITE]))
+        assert owned["reason"] == "BUDGET_EXCEEDED", "an account the map leaves out keeps the deployment's budget"
+        assert {r["account"] for r in ledger.rows.values()} == {CLIENT, OWNED}, "each row records its account"
+
+
+def test_a_project_borrows_only_from_projects_on_its_own_account():
+    with env(limits={"hosted_build": {"per_project_per_day": 2}}):
+        fresh()
+        ledger = metering.MemoryLedger()
+        lender_rows(ledger, "prj_docs", 1, NOW - 86400, account=OWNED)     # lends 1, but on another account
+        lender_rows(ledger, "prj_old", 1, NOW - 86400)                     # a row from before accounts
+        for sha in ("1" * 40, "2" * 40):
+            decide(request(sha=sha), ledger, provide=evidence(builds=[CLIENT_SITE]))
+        over = decide(request(sha="3" * 40), ledger, provide=evidence(builds=[CLIENT_SITE]))
+        assert over["reason"] == "BUDGET_EXCEEDED", "another payer's unused builds never fund this one"
+        lender_rows(ledger, "prj_client_docs", 1, NOW - 86400, account=CLIENT)
+        lent = decide(request(sha="4" * 40), ledger, provide=evidence(builds=[CLIENT_SITE]))
+        assert lent["reason"] == "BUDGET_BORROWED", lent
+
+
+def test_an_accounts_service_ceiling_counts_only_that_account():
+    accounts = {CLIENT: {"label": "Client", "payer": "client", "hosted_build": {"per_provider_per_day": 1}}}
+    with env(accounts=accounts):
+        fresh()
+        ledger = metering.MemoryLedger()
+        lender_rows(ledger, "prj_docs", 5, NOW - 60, account=OWNED)         # the owner's builds today
+        assert decide(request(sha="1" * 40), ledger, provide=evidence(builds=[CLIENT_SITE]))["decision"] == "ALLOW"
+        over = decide(request(sha="2" * 40), ledger, provide=evidence(builds=[CLIENT_SITE]))
+        assert over["reason"] == "SERVICE_LIMIT_REACHED", over
+        assert over["budget"]["exceeded"]["scope"] == f"service vercel account {CLIENT}"
+        assert {u["scope"]: u for u in over["budget"]["usage"]}[f"service vercel account {CLIENT}"]["used"] == 1
+
+
+def test_accounts_are_validated_field_by_field():
+    ok = {"label": "C", "payer": "client"}
+    for raw, message in (({"github:x": ok}, "vercel:<team id>"),
+                         ({CLIENT: {**ok, "payer": "someone"}}, "payer"),
+                         ({CLIENT: {**ok, "credential": "ACP_VERCEL_TOKEN"}}, "ACP_VERCEL_TOKEN_<LABEL>"),
+                         ({CLIENT: {**ok, "hosted_build": {"burst_builds": 1}}}, "may carry only"),
+                         ({CLIENT: {**ok, "hosted_build": {"project_floor": 9, "project_ceiling": 3}}}, "floor")):
+        try:
+            metering.validated_accounts(raw)
+        except ValueError as exc:
+            assert message in str(exc), (message, exc)
+        else:
+            raise AssertionError(f"accepted {raw}")
+    assert metering.validated_accounts(None) == {}
+
+
+def test_a_budget_policy_with_accounts_names_credentials_it_cannot_find():
+    accounts = {CLIENT: {"label": "Client", "payer": "client", "credential": "ACP_VERCEL_TOKEN_CLIENT"}}
+    with env(accounts=accounts):
+        os.environ.pop("ACP_VERCEL_TOKEN_CLIENT", None)
+        fresh()
+        loaded = gateway.budget_policy()
+        assert loaded["error"] is None and loaded["missing_credentials"] == ["ACP_VERCEL_TOKEN_CLIENT"], loaded
+        assert gateway.providers.ACCOUNT_CREDENTIALS == {CLIENT: "ACP_VERCEL_TOKEN_CLIENT"}
+    gateway.providers.set_account_credentials({})
 
 
 if __name__ == "__main__":

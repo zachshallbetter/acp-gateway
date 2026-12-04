@@ -139,6 +139,46 @@ def _day(epoch):
 MACHINE_TYPES = ("14cpu-28gb", "basic", "elastic", "enhanced", "standard", "turbo")
 
 
+# {account key: deployment setting} for Vercel accounts that read with their own credential, set from the
+# signed budget policy's accounts (metering.account_credentials). Every other team reads with
+# ACP_VERCEL_TOKEN.
+ACCOUNT_CREDENTIALS = {}
+
+
+def set_account_credentials(mapping):
+    ACCOUNT_CREDENTIALS.clear()
+    ACCOUNT_CREDENTIALS.update(mapping or {})
+
+
+ACCOUNT_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def _account(provider, account_id):
+    """"<provider>:<id>", or DIVERGED: an id ACP cannot key a budget or a ledger row by is not guessed at."""
+    if not ACCOUNT_ID_RE.fullmatch(account_id):
+        raise ProviderError(provider, "DIVERGED", "the account id is not a plain identifier")
+    return f"{provider}:{account_id}"
+
+
+def vercel_account(team_id=None):
+    """The billing account key of a Vercel team (the policy's, else ACP_VERCEL_TEAM_ID), or None."""
+    team = team_id or os.getenv("ACP_VERCEL_TEAM_ID", "").strip()
+    return _account("vercel", team) if team else None
+
+
+def _vercel_token(team_id=None):
+    """The read credential for one team. An account that names its own setting reads only with it: unset,
+    the read fails and names the setting, never falling back to the owner's token."""
+    setting = ACCOUNT_CREDENTIALS.get(vercel_account(team_id) or "")
+    if setting is None:
+        return os.getenv("ACP_VERCEL_TOKEN", "").strip()
+    token = os.getenv(setting, "").strip()
+    if not token:
+        raise ProviderError("vercel", "UNAVAILABLE", f"no credential is configured for {vercel_account(team_id)}",
+                            missing_setting=setting)
+    return token
+
+
 def _vercel_url(path, team_id=None, **query):
     # A project lives in one team; the policy names it. ACP_VERCEL_TEAM_ID is only the default.
     team = team_id or os.getenv("ACP_VERCEL_TEAM_ID", "").strip()
@@ -156,7 +196,7 @@ def vercel_project(project_id, now=None, fetch=_fetch, team_id=None, fresh=False
 
     def load():
         raw = fetch("vercel", _vercel_url("/v9/projects/" + quote(project_id, safe=""), team_id),
-                    os.getenv("ACP_VERCEL_TOKEN", "").strip())
+                    _vercel_token(team_id))
         _need("vercel", raw, "id", str, "project")
         _need("vercel", raw, "name", str, "project")
         link = _need("vercel", raw, "link", dict, "project", optional=True)
@@ -210,7 +250,7 @@ def vercel_deployment_sha(id_or_url, team_id=None, fetch=_fetch):
     from a git commit (a folder upload). Never cached: the caller names a deployment to ship it."""
     target = re.sub(r"^https?://", "", id_or_url or "").rstrip("/")
     raw = fetch("vercel", _vercel_url("/v13/deployments/" + quote(target, safe=""), team_id),
-                os.getenv("ACP_VERCEL_TOKEN", "").strip())
+                _vercel_token(team_id))
     _need("vercel", raw, "id", str, "deployment")
     return _deployment_sha(raw, "deployment")
 
@@ -219,7 +259,7 @@ def vercel_production_sha(project_id, team_id=None, fetch=_fetch):
     """The commit the project's current production deployment was built from, or None when there is none or it
     came from a folder upload (GET /v6/deployments, newest READY production deployment). Never cached."""
     raw = fetch("vercel", _vercel_url("/v6/deployments", team_id, projectId=project_id, target="production",
-                                      state="READY", limit=1), os.getenv("ACP_VERCEL_TOKEN", "").strip())
+                                      state="READY", limit=1), _vercel_token(team_id))
     rows = _need("vercel", raw, "deployments", list, "deployments")
     return _deployment_sha(rows[0], "deployments[]") if rows else None
 
@@ -247,7 +287,7 @@ def vercel_find_deployment(project_id, sha, target, team_id=None, fetch=_fetch):
     It is how ACP stays idempotent per (project, commit, target) without a store of its own: Vercel is the
     record of what was deployed. Never cached."""
     raw = fetch("vercel", _vercel_url("/v6/deployments", team_id, projectId=project_id, target=target, sha=sha,
-                                      limit=20), os.getenv("ACP_VERCEL_TOKEN", "").strip())
+                                      limit=20), _vercel_token(team_id))
     for row in _need("vercel", raw, "deployments", list, "deployments"):
         if _deployment_sha(row, "deployments[]") != sha:
             continue            # the filter is Vercel's; the commit is checked here as well
@@ -268,7 +308,7 @@ def vercel_create_deployment(project, sha, branch, target, team_id=None, fetch=_
     if target == "production":
         body["target"] = "production"
     raw = fetch("vercel", _vercel_url("/v13/deployments", team_id, skipAutoDetectionConfirmation="1"),
-                os.getenv("ACP_VERCEL_TOKEN", "").strip(), body=body)
+                _vercel_token(team_id), body=body)
     return _deployment_view(raw, "deployment")
 
 
@@ -282,7 +322,7 @@ def vercel_deployments_per_day(project_id, days=7, now=None, fetch=_fetch, team_
         if until:
             query["until"] = until
         raw = fetch("vercel", _vercel_url("/v7/deployments", team_id, **query),
-                    os.getenv("ACP_VERCEL_TOKEN", "").strip())
+                    _vercel_token(team_id))
         rows = _need("vercel", raw, "deployments", list, "deployments")
         for row in rows:
             created = _need("vercel", row, "created", (int, float), "deployments[]")
@@ -301,14 +341,14 @@ def vercel_last_build_machine(project_id, now=None, fetch=_fetch, team_id=None):
     The project setting says what the next build should use; this says what the last one used.
     """
     raw = fetch("vercel", _vercel_url("/v7/deployments", team_id, projectId=project_id, limit=1),
-                os.getenv("ACP_VERCEL_TOKEN", "").strip())
+                _vercel_token(team_id))
     rows = _need("vercel", raw, "deployments", list, "deployments")
     if not rows:
         return None
     uid = _need("vercel", rows[0], "uid", str, "deployments[]")
     created = _need("vercel", rows[0], "created", (int, float), "deployments[]")
     detail = fetch("vercel", _vercel_url("/v13/deployments/" + quote(uid, safe=""), team_id),
-                   os.getenv("ACP_VERCEL_TOKEN", "").strip())
+                   _vercel_token(team_id))
     resource = _need("vercel", detail, "resourceConfig", dict, "deployment", optional=True) or {}
     machine = _need("vercel", resource, "buildMachine", dict, "deployment.resourceConfig", optional=True)
     if machine is None:
@@ -347,7 +387,7 @@ def vercel_team_activity(team_id, now=None, fetch=_fetch):
             if until:
                 query["until"] = until
             raw = fetch("vercel", _vercel_url("/v6/deployments", team_id, **query),
-                        os.getenv("ACP_VERCEL_TOKEN", "").strip())
+                        _vercel_token(team_id))
             rows = _need("vercel", raw, "deployments", list, "deployments")
             for row in rows:
                 _need("vercel", row, "uid", str, "deployments[]")
@@ -414,7 +454,7 @@ def vercel_team_projects(team_id, now=None, fetch=_fetch):
             if after:
                 query["from"] = after
             raw = fetch("vercel", _vercel_url("/v9/projects", team_id, **query),
-                        os.getenv("ACP_VERCEL_TOKEN", "").strip())
+                        _vercel_token(team_id))
             for row in _need("vercel", raw, "projects", list, "projects"):
                 link = _need("vercel", row, "link", dict, "projects[]", optional=True) or {}
                 repo = None
@@ -1188,13 +1228,16 @@ def build_evidence(action, policy, claim, context, token_for, now=None, fetch=_f
                 config = github_json_file(owner, name, config_path, sha, token_for, fetch, fallback_ref=branch or "")
                 runs, why = vercel_would_build(project, config, claim, branch, trigger)
                 builds.append({"provider": "vercel", "project": project["name"], "project_id": project["id"],
-                               "would_build": runs, "why": why})
+                               "would_build": runs, "why": why,
+                               **({"account": vercel_account(vercel.get("team_id"))}
+                                  if vercel_account(vercel.get("team_id")) else {})})
         if trigger in ("push", "merge", "promote", "railway_up") and providers.get("railway"):
             railway = providers["railway"]
             project = railway_project(railway["project_id"], now, fetch)
             runs, why = railway_would_build(project, set(railway.get("service_ids") or []), claim, branch, trigger)
             builds.append({"provider": "railway", "project": project["name"], "project_id": project["id"],
-                           "would_build": runs, "why": why})
+                           "would_build": runs, "why": why,
+                           **({"account": _account("railway", project["workspace_id"])} if project.get("workspace_id") else {})})
         if trigger in ("push", "merge", "promote", "workflow_dispatch", "rerun", "pull_request"):
             event = "push" if trigger in ("merge", "promote") else trigger
             analyses = github_workflows(owner, name, sha, token_for, fetch, fallback_ref=branch)

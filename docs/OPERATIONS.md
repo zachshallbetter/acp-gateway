@@ -120,7 +120,7 @@ decisions made under the current one). Other subcommands:
 | `policy-admin.py recover OWNER/NAME ACTION` | Allows one repository transfer, default-branch change or history rewrite; see [AUTHORIZATION.md](AUTHORIZATION.md#recovery-is-separate-from-containment). |
 | `policy-admin.py grant OWNER/NAME --checkout DIR` | Authorizes a commit's changes to pinned files; see [INTEGRITY.md](INTEGRITY.md#moving-the-baseline). |
 | `policy-admin.py caller ID --kind …` | Issues a lane, coordinator or runner credential. |
-| `policy-admin.py budget-policy`, `budget-grant` | Signs the deployment-wide limits; lets one action through past a budget. |
+| `policy-admin.py budget-policy`, `budget-grant` | Signs the deployment-wide limits and billing accounts (`--limits`, `--accounts`; what a flag leaves out stays as stored); lets one action through past a budget. See [METERED_ACTIONS.md](METERED_ACTIONS.md#billing-accounts). |
 | `policy-admin.py coverage [OWNER/NAME]` | Lists live Vercel projects and whether a policy meters them. |
 
 `scripts/register-policy.py --local FILE` builds, signs and validates a policy

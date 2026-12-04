@@ -154,6 +154,26 @@ class PostgresStoreTests(unittest.TestCase):
                 "budget_day": time.strftime("%Y-%m-%d", time.gmtime(now)), "grant_id": None,
                 "evidence_digest": None, "created_at": now, "project": None}
 
+    def test_ledger_rows_record_their_account_and_lend_only_within_it(self):
+        now = time.time()
+        day = time.strftime("%Y-%m-%d", time.gmtime(now))
+        client, owned, legacy = (f"prj_{uuid.uuid4().hex[:12]}" for _ in range(3))
+        account = f"vercel:team_{uuid.uuid4().hex[:12]}"
+        with postgres_store.transaction() as store:
+            store.ledger_insert({**self._ledger_row(uuid.uuid4().hex * 2, "a" * 40, now), "project": client,
+                                 "account": account})
+            store.ledger_insert({**self._ledger_row(uuid.uuid4().hex * 2, "b" * 40, now), "project": owned,
+                                 "account": "vercel:team_owner"})
+            store.ledger_insert({**self._ledger_row(uuid.uuid4().hex * 2, "c" * 40, now), "project": legacy})
+        with postgres_store.transaction() as store:
+            self.assertEqual(store.ledger_projects(["hosted_build"], "vercel", [day], account=account), [client])
+            self.assertIn(legacy, store.ledger_projects(["hosted_build"], "vercel", [day]))
+            self.assertNotIn(client, store.ledger_projects(["hosted_build"], "vercel", [day]))
+            self.assertEqual(store.ledger_count(day, ["hosted_build"], provider="vercel", account=account), 1)
+        with self.assertRaisesRegex(postgres_store.StorageError, "23514"), postgres_store.transaction() as store:
+            store.ledger_insert({**self._ledger_row(uuid.uuid4().hex * 2, "d" * 40, now), "project": client,
+                                 "account": "github:someone"})
+
     def test_project_queries_pace_and_budget_one_project(self):
         now = time.time()
         day = time.strftime("%Y-%m-%d", time.gmtime(now))
@@ -305,16 +325,16 @@ class PostgresStoreTests(unittest.TestCase):
     def test_runtime_accepts_only_additive_newer_migrations(self):
         with psycopg.connect(DSN) as connection:
             connection.execute("INSERT INTO schema_migrations (version, checksum, applied_at, additive) "
-                               "VALUES (15, %s, CURRENT_TIMESTAMP, true)", ("a" * 64,))
+                               "VALUES (16, %s, CURRENT_TIMESTAMP, true)", ("a" * 64,))
         try:
             postgres_store.validate_schema()             # a newer, additive migration: still runs
             with psycopg.connect(DSN) as connection:
-                connection.execute("UPDATE schema_migrations SET additive = false WHERE version = 15")
+                connection.execute("UPDATE schema_migrations SET additive = false WHERE version = 16")
             with self.assertRaises(postgres_store.StorageError):
                 postgres_store.validate_schema()         # not additive: refuses
         finally:
             with psycopg.connect(DSN) as connection:
-                connection.execute("DELETE FROM schema_migrations WHERE version = 15")
+                connection.execute("DELETE FROM schema_migrations WHERE version = 16")
         postgres_store.validate_schema()
 
     def test_applied_migration_records_whether_it_is_additive(self):
@@ -553,7 +573,7 @@ class PostgresStoreTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
-        self.assertEqual([version for version, *_ in migration_files()], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])
+        self.assertEqual([version for version, *_ in migration_files()], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
         postgres_store.validate_schema()
 
 

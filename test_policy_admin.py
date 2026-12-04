@@ -269,11 +269,47 @@ class DeploymentDocumentTests(unittest.TestCase):
         fake = FakeStore(None, version=0, name="budget")
         with patch.object(admin, "keychain", return_value=KEY), patch.multiple(admin, **fake.patches()), \
                 redirect_stdout(io.StringIO()):
-            self.assertEqual(admin.cmd_budget_policy(argparse.Namespace(limits=None, apply=True)), 0)
+            self.assertEqual(admin.cmd_budget_policy(argparse.Namespace(limits=None, accounts=None, apply=True)), 0)
         self.assertEqual(fake.writes, [("budget", 0)])
         with patch.dict(os.environ, {"ACP_POLICY_SIGNING_KEY": KEY}):
             text = json.dumps(fake.patched, separators=(",", ":"), sort_keys=True)
             self.assertIsNone(rp.gateway.document_errors("budget", text))
+
+    def test_budget_policy_signs_accounts_and_keeps_what_a_later_change_leaves_out(self):
+        accounts = {"vercel:team_Client1": {"label": "Client", "payer": "client", "credential": "ACP_VERCEL_TOKEN_CLIENT",
+                                            "hosted_build": {"per_provider_per_day": 150, "project_ceiling": 150}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "accounts.json"
+            path.write_text(json.dumps(accounts))
+            limits = Path(tmp) / "limits.json"
+            limits.write_text(json.dumps({"hosted_build": {"burst_builds": 4}}))
+            fake = FakeStore(None, version=0, name="budget")
+            out = io.StringIO()
+            with patch.object(admin, "keychain", return_value=KEY), patch.multiple(admin, **fake.patches()), \
+                    redirect_stdout(out):
+                self.assertEqual(admin.cmd_budget_policy(argparse.Namespace(limits=str(limits), accounts=str(path),
+                                                                            apply=True)), 0)
+                self.assertEqual(admin.cmd_budget_policy(argparse.Namespace(limits=None, accounts=None, apply=True)), 0)
+        self.assertIn("account vercel:team_Client1 (Client, client)", out.getvalue())
+        self.assertIn("reads with ACP_VERCEL_TOKEN_CLIENT", out.getvalue())
+        self.assertEqual((fake.patched["accounts"], fake.patched["limits"], fake.patched["version"]),
+                         (accounts, {"hosted_build": {"burst_builds": 4}}, 2))
+        with patch.dict(os.environ, {"ACP_POLICY_SIGNING_KEY": KEY}):
+            loaded = rp.gateway.load_budget(json.dumps(fake.patched))
+        self.assertIsNone(loaded["error"])
+        self.assertEqual(loaded["missing_credentials"], ["ACP_VERCEL_TOKEN_CLIENT"])
+        self.assertEqual(loaded["limits"]["accounts"]["vercel:team_Client1"]["hosted_build"]["per_provider_per_day"], 150)
+
+    def test_budget_policy_refuses_an_account_it_cannot_load(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "accounts.json"
+            path.write_text(json.dumps({"railway:ws-1": {"label": "R", "payer": "client",
+                                                         "credential": "ACP_VERCEL_TOKEN_R"}}))
+            fake = FakeStore(None, version=0, name="budget")
+            with patch.object(admin, "keychain", return_value=KEY), patch.multiple(admin, **fake.patches()), \
+                    redirect_stdout(io.StringIO()), self.assertRaisesRegex(SystemExit, "ACP's own railway credential"):
+                admin.cmd_budget_policy(argparse.Namespace(limits=None, accounts=str(path), apply=True))
+        self.assertEqual(fake.writes, [])
 
     def test_a_document_that_does_not_verify_is_never_sent(self):
         fake = FakeStore(None, version=0, name="callers")

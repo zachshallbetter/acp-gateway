@@ -122,12 +122,13 @@ when they rewrite its providers.
 ## Borrowing unused allowance
 
 A Vercel or Railway project past its own daily budget borrows from what the
-service's other projects left unused today, so a busy project keeps building
+service's other projects on its own billing account left unused today, so a busy project keeps building
 on a day the rest are quiet. Each project that built on the service in the last
 week or today lends its budget minus the larger of what it used today and its
 busiest day this week, so it keeps room for a typical day of its own; a
-lender's budget is the deployment budget policy's. The pool is that sum, less
-every build already borrowed from the service today. A borrowed build is
+lender's budget is its account's. The pool is that sum, less every build
+already borrowed on that account today. Ledger rows from before accounts were
+recorded carry none, and lend only to builds that also have none. A borrowed build is
 allowed as `BUDGET_BORROWED`, counted against the borrowing project and
 recorded with that reason, and `budget.usage` shows the project's `borrowing`
 (`borrowed_today`, `limit`, `pool`). One project borrows at most
@@ -138,6 +139,43 @@ production requirement, and it is tried before priority, so a day with spare
 allowance spends no priority uses. GitHub Actions builds never borrow: a
 workflow path names a file many repositories share. `GET /internal/budget`
 lists `borrowed_by_project` for each action.
+
+## Billing accounts
+
+Projects build and bill on different provider accounts: a client's Vercel team pays for its
+own builds. A build's account is `vercel:<team id>`, taken from the team its policy names
+(`metered.providers.vercel.team_id`, else `ACP_VERCEL_TEAM_ID`), or `railway:<workspace id>`,
+taken from the Railway project. The signed budget policy's `accounts` map gives an account
+its own limits:
+
+```json
+"accounts": {
+  "vercel:team_aX65inqJNQNT8OE6eUzgWsGc": {
+    "label": "SWAIA", "payer": "client", "credential": "ACP_VERCEL_TOKEN_SWAIA",
+    "hosted_build": {"per_provider_per_day": 150, "per_project_per_day": 150, "borrow_max_per_day": 40}
+  }
+}
+```
+
+- `hosted_build` may set `per_provider_per_day` and `per_provider_concurrent` (a number: the
+  provider is the account's), `per_project_per_day`, `project_floor`, `project_ceiling` and
+  `borrow_max_per_day`, each 0..1000 or `null` for unlimited. What it leaves out, and every
+  account the map leaves out, takes the deployment's limits. Burst, spacing and priority stay
+  deployment-wide; a repository's own `metered` budgets still win over its account's.
+- The service ceiling counts one account: the provider's live count is already per team, and
+  ACP's ledger fallback counts that account's rows. `budget.usage` names it
+  (`service vercel account vercel:team_…`).
+- Borrowing stays inside an account (see above): one payer's unused builds never fund another's.
+- `credential` names the deployment setting (`ACP_VERCEL_TOKEN_<LABEL>`) ACP reads that Vercel
+  team with. When it is unset, reads of that team fail closed and name the setting; they never
+  fall back to `ACP_VERCEL_TOKEN`. `GET /internal/budget` lists `missing_credentials` by name.
+  Railway accounts read with `ACP_RAILWAY_TOKEN`, because ACP reads a Railway project before it
+  knows the workspace.
+- `payer` (`owner` or `client`) and `label` are recorded and reported. Neither changes a decision.
+
+Each counted ledger row records its account (migration 0015). Set accounts with
+`scripts/policy-admin.py budget-policy --accounts accounts.json --apply`; what a flag leaves
+out (`--limits`, `--accounts`) stays as stored.
 
 ## Priority
 

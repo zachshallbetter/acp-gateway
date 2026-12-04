@@ -409,6 +409,88 @@ def validated_limits(raw):
     return merged
 
 
+# A billing account: the provider account a project builds and bills on. Vercel: the team the policy
+# names (metered.providers.vercel.team_id). Railway: the project's workspace. Its key is
+# "<provider>:<id>". The budget policy's `accounts` map gives an account its own service ceiling,
+# project budgets and borrowing cap, and for Vercel its own read credential. Burst and spacing stay
+# deployment-wide and per project. An account the map leaves out takes the deployment's limits.
+ACCOUNT_KEY_RE = re.compile(r"(vercel|railway):[A-Za-z0-9_-]{1,64}")
+ACCOUNT_LIMIT_KEYS = ("per_provider_per_day", "per_provider_concurrent", "per_project_per_day",
+                      "project_floor", "project_ceiling", "borrow_max_per_day")
+ACCOUNT_PAYERS = ("owner", "client")
+CREDENTIAL_RE = {"vercel": re.compile(r"ACP_VERCEL_TOKEN_[A-Z0-9_]{1,40}")}
+
+
+def validated_accounts(raw):
+    """The budget policy's `accounts` map, checked field by field, or a precise error. None is {}."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict) or len(raw) > 50:
+        raise ValueError("accounts must be an object of at most 50 accounts")
+    out = {}
+    for key in sorted(raw):
+        block = raw[key]
+        match = ACCOUNT_KEY_RE.fullmatch(key) if isinstance(key, str) else None
+        if not match:
+            raise ValueError(f"accounts key {key!r} must be vercel:<team id> or railway:<workspace id>")
+        provider = match.group(1)
+        if not isinstance(block, dict) or set(block) - {"label", "payer", "credential", "hosted_build"}:
+            raise ValueError(f"accounts.{key} may carry only label, payer, credential, hosted_build")
+        label = block.get("label")
+        if not isinstance(label, str) or not re.fullmatch(r"[A-Za-z0-9 ._-]{1,64}", label):
+            raise ValueError(f"accounts.{key}.label must be 1..64 plain characters")
+        if block.get("payer") not in ACCOUNT_PAYERS:
+            raise ValueError(f"accounts.{key}.payer must be one of {', '.join(ACCOUNT_PAYERS)}")
+        credential = block.get("credential")
+        if credential is not None:
+            pattern = CREDENTIAL_RE.get(provider)
+            if pattern is None:
+                raise ValueError(f"accounts.{key}.credential: a {provider} account reads with ACP's own "
+                                 f"{provider} credential, because ACP reads a Railway project before it knows "
+                                 "the workspace")
+            if not isinstance(credential, str) or not pattern.fullmatch(credential):
+                raise ValueError(f"accounts.{key}.credential must name a setting like ACP_VERCEL_TOKEN_<LABEL>")
+        limits = block.get("hosted_build") or {}
+        if not isinstance(limits, dict) or set(limits) - set(ACCOUNT_LIMIT_KEYS):
+            raise ValueError(f"accounts.{key}.hosted_build may carry only {', '.join(ACCOUNT_LIMIT_KEYS)}")
+        for name, value in limits.items():
+            if value is not None and (not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 1000):
+                raise ValueError(f"accounts.{key}.hosted_build.{name} must be an integer 0..1000 or null")
+        if limits.get("project_floor") is not None and limits.get("project_ceiling") is not None and \
+                limits["project_floor"] > limits["project_ceiling"]:
+            raise ValueError(f"accounts.{key}.hosted_build.project_floor must not exceed project_ceiling")
+        out[key] = {"provider": provider, "label": label, "payer": block["payer"],
+                    **({"credential": credential} if credential else {}),
+                    "hosted_build": {name: limits[name] for name in sorted(limits)}}
+    return out
+
+
+def account_credentials(accounts):
+    """{account key: credential setting name} for the accounts that name their own credential."""
+    return {key: block["credential"] for key, block in sorted((accounts or {}).items()) if block.get("credential")}
+
+
+def hosted_limits(limits, account):
+    """The hosted_build limits for builds on one account: the deployment's, with the account's own
+    block over them. `null` in the account's block is unlimited, as in the deployment's."""
+    hb = dict(limits["hosted_build"])
+    block = ((limits.get("accounts") or {}).get(account) or {}) if account else {}
+    for name, value in (block.get("hosted_build") or {}).items():
+        if name in ("per_provider_per_day", "per_provider_concurrent"):
+            hb[name] = {**(hb.get(name) or {}), block["provider"]: value}
+        elif value is None:
+            hb.pop(name, None)
+        else:
+            hb[name] = value
+    return hb
+
+
+def provider_account(building, provider):
+    """The account a request's builds on one provider bill to. A policy names one team per provider, so
+    every build of one provider in a request shares it."""
+    return next((b.get("account") for b in building if b["provider"] == provider), None)
+
+
 def record_key(*fields):
     """sha256 of the explicit key fields, in the order given. No time, no randomness."""
     canonical = json.dumps([("" if f is None else str(f)) for f in fields], separators=(",", ":"))
@@ -895,7 +977,7 @@ def project_limit(ledger, limits, metered, build, now):
     repo = (metered.get("hosted_build") or {}).get("per_day")
     if repo is not None:
         return repo, "repository policy: each project"
-    hb = limits["hosted_build"]
+    hb = hosted_limits(limits, build.get("account"))
     if hb.get("per_project_per_day") is not None:
         return hb["per_project_per_day"], "budget policy"
     peak = _project_peak(ledger, build, now)
@@ -914,24 +996,26 @@ def _project_peak(ledger, build, now):
                                           **ledger_scope(build)).values(), default=0)
 
 
-def _lendable(ledger, limits, provider, borrower, day, now):
+def _lendable(ledger, limits, provider, borrower, day, now, account=None):
     """Builds of `provider` that projects other than `borrower` leave unused today, less what has been
     borrowed from the service today.
 
     Each project that built on this service in the last week or today lends its budget minus the larger
     of what it used today and its busiest day this week, so a project keeps room for a typical day of its
-    own. A lender's budget is the deployment budget policy's (repository overrides belong to the
-    borrower's policy, not the lender's). Projects are read in a fixed order and nothing here reads the
+    own. Only projects on the borrower's billing account lend: one payer's unused builds never fund
+    another's. A lender's budget is its account's (repository overrides belong to the borrower's
+    policy, not the lender's). Projects are read in a fixed order and nothing here reads the
     clock beyond the budget day, so the same ledger always yields the same answer."""
     total = 0
-    for pid in ledger.ledger_projects(HOSTED, provider, [day, *_last_week(now)]):
+    for pid in ledger.ledger_projects(HOSTED, provider, [day, *_last_week(now)], account=account):
         if pid == borrower:
             continue
-        lender = {"provider": provider, "project": pid, "project_id": pid}
+        lender = {"provider": provider, "project": pid, "project_id": pid, "account": account}
         budget, _ = project_limit(ledger, limits, {}, lender, now)
         used = ledger.ledger_count(day, list(HOSTED), provider=provider, project=pid)
         total += max(0, budget - max(used, _project_peak(ledger, lender, now)))
-    return total - ledger.ledger_count(day, list(HOSTED), provider=provider, reason_code="BUDGET_BORROWED")
+    return total - ledger.ledger_count(day, list(HOSTED), provider=provider, reason_code="BUDGET_BORROWED",
+                                       account=account)
 
 
 def _usage(ledger, action, limits, metered, owner, name, building, capacity, day, now):
@@ -948,7 +1032,7 @@ def _usage(ledger, action, limits, metered, owner, name, building, capacity, day
                        "used": ledger.ledger_count(day, ["production_merge"], owner=owner, name=name,
                                                    distinct_sha=True)})
     if action in HOSTED:
-        hb = limits["hosted_build"]
+        hb = limits["hosted_build"]                   # repository and deployment totals: never per account
         taken = {}                                    # pool builds this request already borrows, per provider
         for b in building:
             limit, source = project_limit(ledger, limits, metered, b, now)
@@ -956,22 +1040,25 @@ def _usage(ledger, action, limits, metered, owner, name, building, capacity, day
                      "limit": limit, "limit_source": source, "adding": 1,
                      "used": ledger.ledger_count(day, list(HOSTED), provider=b["provider"],
                                                  project=project_id(b), **ledger_scope(b))}
-            cap = hb.get("borrow_max_per_day")
+            cap = hosted_limits(limits, b.get("account")).get("borrow_max_per_day")
             if limit is not None and check["used"] + 1 > limit and cap and b["provider"] in BORROWING_PROVIDERS:
                 borrowed = ledger.ledger_count(day, list(HOSTED), provider=b["provider"], project=project_id(b),
                                                reason_code="BUDGET_BORROWED")
-                pool = _lendable(ledger, limits, b["provider"], project_id(b), day, now) - taken.get(b["provider"], 0)
+                pool = _lendable(ledger, limits, b["provider"], project_id(b), day, now,
+                                 account=b.get("account")) - taken.get(b["provider"], 0)
                 if borrowed < cap and pool >= 1:
                     taken[b["provider"]] = taken.get(b["provider"], 0) + 1
                     check["borrowing"] = {"borrowed_today": borrowed, "limit": cap, "pool": pool}
             checks.append(check)
         for provider in sorted({b["provider"] for b in building}):
             live = capacity.get(provider) or {}
+            account = provider_account(building, provider)
             from_provider = live.get("source") == "live" and "deployments_today" in live
-            used = live["deployments_today"] if from_provider else ledger.ledger_count(day, list(HOSTED),
-                                                                                         provider=provider)
-            checks.append({"scope": f"service {provider}", "kind": "service", "provider": provider,
-                           "limit": (hb.get("per_provider_per_day") or {}).get(provider),
+            used = live["deployments_today"] if from_provider else ledger.ledger_count(
+                day, list(HOSTED), provider=provider, **({"account": account} if account else {}))
+            checks.append({"scope": f"service {provider}" + (f" account {account}" if account else ""),
+                           "kind": "service", "provider": provider,
+                           "limit": (hosted_limits(limits, account).get("per_provider_per_day") or {}).get(provider),
                            "adding": sum(1 for b in building if b["provider"] == provider), "used": used,
                            "source": "provider" if from_provider else "ledger",
                            "over_limit": bool(live.get("over_limit"))})
@@ -1015,7 +1102,8 @@ def _pacing(ledger, limits, building, capacity, now, priority_ok):
     spacing = hb.get("min_spacing_seconds") or 0
     for provider in sorted({b["provider"] for b in building}):
         live = capacity.get(provider) or {}
-        concurrent = (hb.get("per_provider_concurrent") or {}).get(provider)
+        concurrent = (hosted_limits(limits, provider_account(building, provider)).get("per_provider_concurrent")
+                      or {}).get(provider)
         if concurrent and live.get("source") == "live" and (live.get("in_flight") or 0) >= concurrent:
             build = next(b for b in building if b["provider"] == provider)
             return {"reason": "SERVICE_AT_CAPACITY", "build": build, "retry_after": 120,
@@ -1187,11 +1275,15 @@ def advise(ledger, limits, metered, claim, context, action, building, capacity, 
     service = []
     for provider in sorted({b["provider"] for b in building}):
         live = capacity.get(provider) or {"source": "ledger"}
-        concurrent = (hb.get("per_provider_concurrent") or {}).get(provider)
+        account = provider_account(building, provider)
+        account_hb = hosted_limits(limits, account)
+        concurrent = (account_hb.get("per_provider_concurrent") or {}).get(provider)
         entry = {"provider": provider, "source": live.get("source", "ledger"),
-                 "ceiling": (hb.get("per_provider_per_day") or {}).get(provider),
+                 **({"account": account} if account else {}),
+                 "ceiling": (account_hb.get("per_provider_per_day") or {}).get(provider),
                  "deployments_today": live["deployments_today"] if "deployments_today" in live
-                 else ledger.ledger_count(day, list(HOSTED), provider=provider),
+                 else ledger.ledger_count(day, list(HOSTED), provider=provider,
+                                          **({"account": account} if account else {})),
                  "in_flight": live.get("in_flight"),
                  **({"lower_bound": True} if live.get("truncated") else {})}
         service.append(entry)
@@ -1214,10 +1306,13 @@ def advise(ledger, limits, metered, claim, context, action, building, capacity, 
 
 def _record(ledger, keys, action, grant, claim, context, caller, now, request_id, counted, evidence,
             priority=False, borrowed=frozenset()):
+    accounts = {(b.get("provider"), project_id(b)): b.get("account")
+                for b in (evidence or {}).get("builds") or [] if b.get("provider") and b.get("account")}
     for index, ((provider, project), key) in enumerate(sorted(keys.items())):
         ledger.ledger_insert({
             "record_key": key, "request_id": request_id if index == 0 else f"{request_id}.{index}",
             "action": action, "provider": provider, "project": project or None,
+            "account": accounts.get((provider, project)),
             "resource_owner": (claim.get("owner") or "").lower() or None,
             "resource_name": (claim.get("name") or "").lower() or None,
             "ref": context.get("ref"), "sha": context.get("new_sha"),
@@ -1417,8 +1512,9 @@ class MemoryLedger:
         self.rows[row["record_key"]] = dict(row)
 
     def ledger_count(self, day, actions, owner=None, name=None, provider=None, distinct_sha=False,
-                     project=None, reason_code=None):
+                     project=None, reason_code=None, account=None):
         rows = [r for r in self.rows.values() if r["counted"] and r["budget_day"] == day
+                and (account is None or r.get("account") == account)
                 and r["action"] in actions
                 and (owner is None or (r["resource_owner"] or "").lower() == owner.lower())
                 and (name is None or (r["resource_name"] or "").lower() == name.lower())
@@ -1445,10 +1541,10 @@ class MemoryLedger:
                 counts[r["budget_day"]] = counts.get(r["budget_day"], 0) + 1
         return counts
 
-    def ledger_projects(self, actions, provider, days):
+    def ledger_projects(self, actions, provider, days, account=None):
         return sorted({r["project"] for r in self.rows.values()
                        if r["counted"] and r["action"] in actions and r["provider"] == provider
-                       and r.get("project") and r["budget_day"] in days})
+                       and r.get("project") and r["budget_day"] in days and r.get("account") == account})
 
     def ledger_sha_refs(self, actions, owner, name, sha):
         return sorted({r["ref"] for r in self.rows.values()
