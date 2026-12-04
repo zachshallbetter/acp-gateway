@@ -54,9 +54,12 @@ change stores nothing and says so: a new version would invalidate decisions made
 Errors that name a fix print the exact command, with absolute paths and the Pistachio reference for the
 signing key; ACP_GRANT_COMMAND_PREFIX, when set, replaces the runner in it.
 
-budget-policy signs the deployment-wide limits (defaults: 20 hosted builds per repository and 60
-          in all per day, Vercel 40 / Railway 10 / Actions 30, 5 production merges per repository,
-          10 manual CI runs, 6 heavy subagents per session) and writes ACP_BUDGET_POLICY.
+budget-policy signs the deployment-wide limits and stores them in ACP as the budget document.
+          Defaults: each project 1.5x its busiest day of the last week, kept to 15-40 a day, and a
+          Vercel or Railway project may borrow up to 40 more a day from other projects' unused room;
+          Vercel 150 / Railway 30 / Actions 100 a day and 4 Vercel builds at once; 5 production merges
+          per repository, 10 manual CI runs, 6 heavy subagents per session. The 20 per repository
+          and 60 in all are reported, never enforced.
 
 budget-grant lets an action through past a budget or for production: a bounded number of uses
           for a bounded time, for one repository or deployment-wide. It needs the admin credential
