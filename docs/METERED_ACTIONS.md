@@ -115,7 +115,9 @@ deployment-wide totals (`per_repo_per_day` 20, `per_day_total` 60) are reported
 in `budget.usage` with `enforced: false`, never enforced: one project's builds
 never refuse another's. A policy's `metered` block may set `hosted_build.per_day`
 for each of its projects, `projects: {<project id>: {per_day}}` for one, and its
-merge limit.
+merge limit. `policy-admin.py meter OWNER/NAME --builds-per-day N --merges-per-day N`
+sets the first and the last (0..500); `meter` and `enroll` keep a policy's budgets
+when they rewrite its providers.
 
 ## Borrowing unused allowance
 

@@ -539,10 +539,29 @@ class ProtectMeterTests(unittest.TestCase):
         message, fake, _ = self.protect([metered_policy_doc()], action="Not An Action")
         self.assertIn("is not an action name", message)
 
-    def meter(self, document, apply=True, vercel=(), protect=()):
+    def meter(self, document, apply=True, vercel=(), protect=(), builds=None, merges=None):
         return self.run_command(admin.cmd_meter, document, repository="o/site", vercel=list(vercel),
                                 vercel_team=None, railway_project=None, railway_service=[],
-                                production_branch=[], protect=list(protect), apply=apply)
+                                production_branch=[], protect=list(protect), apply=apply,
+                                builds_per_day=builds, merges_per_day=merges)
+
+    def test_meter_sets_daily_budgets_and_a_later_meter_keeps_them(self):
+        code, fake, out = self.meter([metered_policy_doc(), *existing()], vercel=["prj_v"], builds=120, merges=20)
+        self.assertEqual(code, 0)
+        self.assertIn('hosted_build budget: null -> {"per_day": 120}', out)
+        self.assertIn('production_merge budget: null -> {"per_day": 20}', out)
+        written = next(p for p in fake.patched if p["policy_id"] == "o-site")
+        self.assertEqual((written["metered"]["hosted_build"], written["metered"]["production_merge"]),
+                         ({"per_day": 120}, {"per_day": 20}))
+        code, fake, out = self.meter(fake.patched, vercel=["prj_v"], protect=["database.migrate"])
+        written = next(p for p in fake.patched if p["policy_id"] == "o-site")
+        self.assertEqual(written["metered"]["hosted_build"], {"per_day": 120})
+        self.assertNotIn("budget", out)
+
+    def test_meter_refuses_a_budget_outside_0_to_500(self):
+        message, fake, _ = self.meter([metered_policy_doc(), *existing()], builds=501)
+        self.assertIn("0..500", message)
+        self.assertEqual(fake.writes, [])
 
     def test_meter_dry_run_prints_the_provider_it_would_drop(self):
         code, fake, out = self.meter([metered_policy_doc(), *existing()], apply=False, protect=["database.migrate"])

@@ -485,7 +485,7 @@ def _unsigned(policy: dict) -> dict:
 
 
 def change_lines(old: dict, new: dict) -> list:
-    """What a policy write changes: protected actions and metered providers, one line each."""
+    """What a policy write changes: protected actions, metered budgets and providers, one line each."""
     lines = []
     before, after = set(old.get("protected_actions") or []), set(new.get("protected_actions") or [])
     if before != after:
@@ -495,6 +495,10 @@ def change_lines(old: dict, new: dict) -> list:
     if old_meter.get("production_branches") != new_meter.get("production_branches"):
         lines.append(f"  production branches: {old_meter.get('production_branches')} -> "
                      f"{new_meter.get('production_branches')}")
+    for block in ("hosted_build", "production_merge", "projects"):
+        if old_meter.get(block) != new_meter.get(block):
+            lines.append(f"  {block} budget: {json.dumps(old_meter.get(block), sort_keys=True)} -> "
+                         f"{json.dumps(new_meter.get(block), sort_keys=True)}")
     old_providers, new_providers = old_meter.get("providers") or {}, new_meter.get("providers") or {}
     for provider in sorted(set(old_providers) | set(new_providers)):
         if old_providers.get(provider) != new_providers.get(provider):
@@ -530,7 +534,8 @@ def cmd_meter(args) -> int:
     if policy is None:
         raise SystemExit(f"error: no production policy governs {owner}/{name}; register it first")
     providers = explicit_providers(args)
-    signed = metered_policy(policy, providers, args.production_branch, args.protect, rp, key)
+    signed = metered_policy(policy, providers, args.production_branch, args.protect, rp, key,
+                            {"hosted_build": args.builds_per_day, "production_merge": args.merges_per_day})
     remaining = [signed if p is policy else p for p in policies]
     updated = {**document, "policies": remaining} if isinstance(document, dict) else remaining
     states = rp.validate(updated, key, KEY_ID)
@@ -700,9 +705,20 @@ def explicit_providers(args) -> dict:
     return providers
 
 
-def metered_policy(policy: dict, providers: dict, branches: list, protect: list, rp, key: str) -> dict:
-    """The policy at version+1 with metered actions on and these providers named, signed."""
+def metered_policy(policy: dict, providers: dict, branches: list, protect: list, rp, key: str,
+                   budgets: dict | None = None) -> dict:
+    """The policy at version+1 with metered actions on and these providers named, signed.
+
+    The policy's own daily budgets (metered.hosted_build, metered.production_merge, metered.projects) are
+    kept; `budgets` ({"hosted_build": N, "production_merge": N}) sets those two."""
     updated = {k: v for k, v in policy.items() if k not in ("signature", "signing_key_id")}
+    kept = {k: v for k, v in (policy.get("metered") or {}).items()
+            if k in ("hosted_build", "production_merge", "projects")}
+    for action, per_day in (budgets or {}).items():
+        if per_day is not None:
+            if not 0 <= per_day <= 500:
+                raise SystemExit(f"error: a {action} budget is 0..500 a day, not {per_day}")
+            kept[action] = {"per_day": per_day}
     actions = list(updated.get("protected_actions") or rp.gateway.DEFAULT_PROTECTED_ACTIONS)
     for action in ("hosted_build", "production_merge", "manual_ci", *protect):
         if not rp.gateway.ACTION_RE.match(action):
@@ -710,7 +726,7 @@ def metered_policy(policy: dict, providers: dict, branches: list, protect: list,
         if action not in actions:
             actions.append(action)
     updated.update(protected_actions=sorted(actions), version=int(policy["version"]) + 1,
-                   metered={"production_branches": branches or ["main"], "providers": providers})
+                   metered={"production_branches": branches or ["main"], "providers": providers, **kept})
     return rp.sign(updated, key, KEY_ID)
 
 
@@ -991,6 +1007,10 @@ def main() -> int:
     meter.add_argument("--production-branch", action="append", default=[])
     meter.add_argument("--protect", action="append", default=[], metavar="ACTION",
                        help="also list this action, e.g. database.migrate")
+    meter.add_argument("--builds-per-day", type=int, metavar="N",
+                       help="each of this repository's provider projects may build N times a day (0..500)")
+    meter.add_argument("--merges-per-day", type=int, metavar="N",
+                       help="production merges a day for this repository (0..500)")
     meter.add_argument("--apply", action="store_true")
     protect = sub.add_parser("protect", help="add one protected action; the metered block is kept")
     protect.add_argument("repository", metavar="OWNER/NAME")
