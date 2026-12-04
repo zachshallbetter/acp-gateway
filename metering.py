@@ -556,6 +556,17 @@ def evaluate_repo(action, policy, claim, context, caller, limits, evidence, ledg
     # provider: a push builds every connected provider whichever one the caller names.
     building = [dict(b, repository=(owner.lower(), name.lower())) if b["provider"] == "github_actions" else b
                 for b in evidence["builds"] if b["would_build"]]
+    unlinked = [b for b in evidence["builds"] if b["provider"] == TRIGGER_PROVIDER.get(trigger)
+                and not b["would_build"] and "not connected" in (b.get("why") or "")]
+    if trigger in TRIGGER_PROVIDER and not building and unlinked:
+        # Metered, but linked to another repository: ACP would build that repository's code, so it refuses.
+        project = unlinked[0].get("project") or "the project"
+        return Outcome("DENY", "PROVIDER_NOT_CONNECTED",
+                       f"The {TRIGGER_PROVIDER[trigger]} project {project} is metered for {owner}/{name} but its Git "
+                       "link names another repository, so ACP cannot build this repository's commit there.",
+                       f"Link {project} to {owner}/{name} in {TRIGGER_PROVIDER[trigger]} (Project Settings > Git), "
+                       "then ask again in 10 minutes, when ACP reads the project's settings again.",
+                       builds=evidence["builds"])
     if trigger in TRIGGER_PROVIDER and not building:
         return Outcome("DENY", "PROVIDER_NOT_METERED",
                        f"{trigger} deploys to {TRIGGER_PROVIDER[trigger]}, but the policy meters no "

@@ -94,7 +94,7 @@ A repository opts in by listing the first three in its policy's
    grant and no priority use, and neither a grant nor the coordinator's
    credential excuses a burst. A commit no provider builds is
    allowed and not counted (`NO_HOSTED_BUILD`); a CLI deploy to a provider the
-   policy does not meter is refused (`PROVIDER_NOT_METERED`). What builds comes
+   policy does not meter is refused (`PROVIDER_NOT_METERED`), and one whose metered project is linked to another repository is refused with `PROVIDER_NOT_CONNECTED`. What builds comes
    from the repository's evidence for the trigger, never from
    `context.provider`, and a CLI deploy counts as production whatever ref it
    claims.

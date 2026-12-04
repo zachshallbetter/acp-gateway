@@ -6097,7 +6097,7 @@ def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
     branch = ref[len("refs/heads/"):]
     team = vercel.get("team_id")
     try:
-        projects = [providers.vercel_project(pid, now, team_id=team) for pid in vercel["project_ids"]]
+        projects = [providers.vercel_project(pid, now, team_id=team, fresh=True) for pid in vercel["project_ids"]]
         live = {p["id"]: providers.vercel_find_deployment(p["id"], sha, target, team) for p in projects}
     except providers.ProviderError as exc:
         raise UpstreamError(502, "PROVIDER_EVIDENCE_UNAVAILABLE", f"ACP could not read Vercel ({exc.kind}).",

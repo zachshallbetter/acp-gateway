@@ -45,7 +45,7 @@ class Vercel:
 
 def deploy(payload, caller, vercel, provide=None, ledger=None):
     ledger = ledger if ledger is not None else metering.MemoryLedger()
-    with patch.object(providers, "vercel_project", lambda pid, now=None, team_id=None: dict(PROJECT)), \
+    with patch.object(providers, "vercel_project", lambda pid, now=None, team_id=None, fresh=False: dict(PROJECT)), \
             patch.object(providers, "vercel_find_deployment", vercel.find), \
             patch.object(providers, "vercel_create_deployment", vercel.create), \
             patch.object(gateway, "github_evidence", verifier()), \
@@ -157,7 +157,7 @@ def test_a_conflict_with_a_concurrent_request_is_asked_again():
     with env():
         fresh()
         vercel = Vercel()
-        with patch.object(providers, "vercel_project", lambda pid, now=None, team_id=None: dict(PROJECT)), \
+        with patch.object(providers, "vercel_project", lambda pid, now=None, team_id=None, fresh=False: dict(PROJECT)), \
                 patch.object(providers, "vercel_find_deployment", vercel.find), \
                 patch.object(providers, "vercel_create_deployment", vercel.create), \
                 patch.object(gateway, "github_evidence", verifier()), \
@@ -165,6 +165,31 @@ def test_a_conflict_with_a_concurrent_request_is_asked_again():
             out = gateway.request_deploy(body(), LANE, now=NOW, transaction=transaction,
                                          ledger=metering.MemoryLedger())
     assert out["decision"] == "ALLOW" and len(opened) == 3 and len(vercel.created) == 1, (out, opened)
+
+
+def test_a_project_linked_elsewhere_is_refused_as_not_connected():
+    def provide(action, policy_body, claim, context):
+        return evidence(builds=[{"provider": "vercel", "project": "widget", "would_build": False,
+                                 "why": "the Vercel project is not connected to this repository"}])(
+            action, policy_body, claim, context)
+    with env():
+        fresh()
+        vercel = Vercel()
+        out, _ = deploy(body(), LANE, vercel, provide=provide)
+    assert out["decision"] == "DENY" and out["reason"] == "PROVIDER_NOT_CONNECTED", out
+    assert "Link widget" in out["remedy"] and vercel.created == []
+
+
+def test_acp_deploy_reads_the_project_link_past_the_cache():
+    raw = {"id": "prj_widget", "name": "widget",
+           "link": {"type": "github", "org": OWNER, "repo": "Old", "repoId": 1, "productionBranch": "main"}}
+    with patch.dict("os.environ", {"ACP_VERCEL_TOKEN": "v-token"}):
+        providers._CACHE.clear()
+        providers.vercel_project("prj_widget", NOW, fetch=lambda *a, **k: raw)
+        raw["link"] = {**raw["link"], "repo": REPO, "repoId": 2}       # relinked since
+        cached = providers.vercel_project("prj_widget", NOW + 1, fetch=lambda *a, **k: raw)
+        fresh_read = providers.vercel_project("prj_widget", NOW + 2, fetch=lambda *a, **k: raw, fresh=True)
+    assert cached["repository"]["name"] == "Old" and fresh_read["repository"]["name"] == REPO
 
 
 def test_authorize_refuses_acp_deploy_from_outside():

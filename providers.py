@@ -147,9 +147,12 @@ def _vercel_url(path, team_id=None, **query):
     return "https://api.vercel.com" + path + ("?" + urlencode(query) if query else "")
 
 
-def vercel_project(project_id, now=None, fetch=_fetch, team_id=None):
-    """The project's git link and build settings (GET /v9/projects/{idOrName})."""
+def vercel_project(project_id, now=None, fetch=_fetch, team_id=None, fresh=False):
+    """The project's git link and build settings (GET /v9/projects/{idOrName}). `fresh` reads past the cache: a
+    deployment ACP creates builds from the link as it is now, not as it was up to SETTINGS_TTL ago."""
     now = time.time() if now is None else now
+    if fresh:
+        _CACHE.pop(("vercel-project", team_id, project_id), None)
 
     def load():
         raw = fetch("vercel", _vercel_url("/v9/projects/" + quote(project_id, safe=""), team_id),
@@ -1179,7 +1182,7 @@ def build_evidence(action, policy, claim, context, token_for, now=None, fetch=_f
             vercel = providers["vercel"]
             config_path = "vercel.json"
             for project_id in vercel.get("project_ids", []):
-                project = vercel_project(project_id, now, fetch, vercel.get("team_id"))
+                project = vercel_project(project_id, now, fetch, vercel.get("team_id"), fresh=trigger == "acp_deploy")
                 if project.get("root_directory"):
                     config_path = project["root_directory"].strip("/") + "/vercel.json"
                 config = github_json_file(owner, name, config_path, sha, token_for, fetch, fallback_ref=branch or "")
