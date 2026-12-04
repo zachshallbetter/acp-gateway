@@ -6116,10 +6116,19 @@ def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
                "context": {"trigger": "acp_deploy", "ref": ref, "new_sha": sha, "reason": reason,
                            "provider": "vercel"}}
     memo = prefetch_authorize_evidence(json.dumps(request).encode()) if postgres_store.enabled() else {}
-    with transaction():
-        decision = authorize(request, verifier=_from_memo(memo, "verify", github_evidence), now=now,
-                             caller=caller, provider_evidence=_from_memo(memo, "provider", provider_evidence),
-                             ledger=ledger, internal_deploy=True)
+    for attempt in range(SERIALIZATION_ATTEMPTS):
+        # A conflict with a concurrent request rolls the whole decision back, so asking again is safe; the
+        # authorize route retries the same way.
+        try:
+            with transaction():
+                decision = authorize(request, verifier=_from_memo(memo, "verify", github_evidence), now=now,
+                                     caller=caller, provider_evidence=_from_memo(memo, "provider", provider_evidence),
+                                     ledger=ledger, internal_deploy=True)
+            break
+        except postgres_store.StorageError as exc:
+            if not postgres_store.serialization_failure(exc) or attempt + 1 == SERIALIZATION_ATTEMPTS:
+                raise
+            time.sleep(0.05 * (attempt + 1))
     if decision.get("decision") != "ALLOW":
         return {**decision, "target": target, "sha": sha, "deployments": found}
     deployments = list(found)
@@ -7125,7 +7134,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send_reply(200, request_deploy(body, caller, transaction=storage))
         except GatewayError as exc:
             self._send_reply(exc.status, exc.payload())
-        except postgres_store.StorageError:
+        except postgres_store.StorageError as exc:
+            logging.getLogger("acp_gateway").warning("deploy storage failure: %s", scrub(str(exc)))
             self._send_reply(503, {"error": "STATE_STORE_UNAVAILABLE",
                                    "detail": "The shared state transaction could not be completed.",
                                    "remedy": "Retry only after ACP reports ready."})

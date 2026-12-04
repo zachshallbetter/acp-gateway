@@ -143,6 +143,30 @@ def test_a_failed_create_says_the_build_was_counted():
     assert "counted" in exc.detail and "reuses" in exc.remedy
 
 
+def test_a_conflict_with_a_concurrent_request_is_asked_again():
+    import contextlib
+    import postgres_store
+    opened = []
+
+    @contextlib.contextmanager
+    def transaction():
+        opened.append(1)
+        if len(opened) == 2:        # the decision's first attempt conflicts (rolled back, nothing recorded)
+            raise postgres_store.StorageError("database transaction failed SQLSTATE 40001", sqlstate="40001")
+        yield
+    with env():
+        fresh()
+        vercel = Vercel()
+        with patch.object(providers, "vercel_project", lambda pid, now=None, team_id=None: dict(PROJECT)), \
+                patch.object(providers, "vercel_find_deployment", vercel.find), \
+                patch.object(providers, "vercel_create_deployment", vercel.create), \
+                patch.object(gateway, "github_evidence", verifier()), \
+                patch.object(gateway, "provider_evidence", evidence()):
+            out = gateway.request_deploy(body(), LANE, now=NOW, transaction=transaction,
+                                         ledger=metering.MemoryLedger())
+    assert out["decision"] == "ALLOW" and len(opened) == 3 and len(vercel.created) == 1, (out, opened)
+
+
 def test_authorize_refuses_acp_deploy_from_outside():
     with env():
         fresh()
