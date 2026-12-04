@@ -1331,6 +1331,13 @@ class MemoryLedger:
                 n += 1
         return n
 
+    def ci_job_cancel(self, job_id, now):
+        job = self.ci_jobs.get(job_id)
+        if not job or job["state"] not in ("queued", "claimed"):
+            return False
+        job.update(state="cancelled", outcome="CANCELLED", lease_until=None, updated_at=now)
+        return True
+
     def ci_job_requeue_expired(self, now, max_attempts=3):
         for job in self.ci_jobs.values():
             if job["state"] == "claimed" and job["lease_until"] is not None and job["lease_until"] < now:

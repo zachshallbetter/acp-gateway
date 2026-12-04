@@ -5800,7 +5800,9 @@ def report_ci(body, caller, now, ledger, head_sha_of, post_check, tree_of=None):
     if not tree:
         raise UpstreamError(502, "TREE_UNAVAILABLE", f"GitHub did not return the tree of {sha[:12]}.",
                             remedy="Report again in a minute; nothing was recorded.")
-    return record_ci_result(owner, name, ref, sha, tree, gate, caller, now, ledger, post_check)
+    out = record_ci_result(owner, name, ref, sha, tree, gate, caller, now, ledger, post_check)
+    out["cancelled_older"] = ledger.ci_job_cancel_ref(owner, name, ref, sha, now)
+    return out
 
 
 def report_ci_job(owner, name, ref, sha, gate, caller, now, ledger, post_check):
@@ -5981,6 +5983,38 @@ def enqueue_ci_request(body, caller, now, ledger, read_ci, tree_of, head_sha_of)
         raise TargetError(409, "REVISION_MISMATCH", f"{ref} on GitHub is not at {sha}.",
                           remedy="Push the commit first; jobs are queued for a branch head.")
     return enqueue_ci_jobs(owner, name, ref, sha, reason, ledger, read_ci, tree_of, now)
+
+
+CI_CANCEL_MAX = 50
+
+
+def cancel_ci_jobs(body, caller, now, ledger):
+    """POST /internal/ci-jobs/cancel: a lane, coordinator or the owner drops queued or claimed jobs that no longer
+    matter (a merged branch, a renamed gate). A runner still holding a cancelled job is refused when it reports."""
+    if not isinstance(body, dict) or set(body) - {"repository", "job_ids"}:
+        raise TargetError(400, "INVALID_REQUEST", "Send {repository: {owner, name}, job_ids: [...]}.")
+    repo = body.get("repository") if isinstance(body.get("repository"), dict) else {}
+    owner, name = repo.get("owner") or "", repo.get("name") or ""
+    job_ids = body.get("job_ids")
+    if not REPO_PATTERN_RE.match(f"{owner}/{name}") or not isinstance(job_ids, list) or not job_ids \
+            or len(job_ids) > CI_CANCEL_MAX or not all(isinstance(j, str) and len(j) == 64 for j in job_ids):
+        raise TargetError(400, "INVALID_REQUEST", f"repository and 1 to {CI_CANCEL_MAX} full job ids are required.",
+                          remedy="Take the job ids from GET /internal/ci-jobs?owner=&name=.", field="job_ids")
+    if not caller or caller.get("kind") not in CI_REPORTERS or not caller_covers(caller, owner, name):
+        raise TargetError(403, "CALLER_OUT_OF_SCOPE", f"Cancel jobs for {owner}/{name} with a lane, coordinator or "
+                          "owner credential that covers it.", remedy="Send your lane or coordinator credential.")
+    if ledger is None:
+        raise TargetError(503, "REPORT_STORE_UNAVAILABLE", "This ACP deployment has no shared store.")
+    cancelled, unchanged = [], []
+    for job_id in sorted(set(job_ids)):
+        job = ledger.ci_job_get(job_id)
+        if job is None or (job["resource_owner"], job["resource_name"]) != (owner.lower(), name.lower()):
+            unchanged.append({"job_id": job_id, "why": f"no job of {owner}/{name}"})
+        elif ledger.ci_job_cancel(job_id, now):
+            cancelled.append(job_id)
+        else:
+            unchanged.append({"job_id": job_id, "why": f"already {job['state']}"})
+    return {"cancelled": cancelled, "unchanged": unchanged}
 
 
 def claim_ci_job(body, caller, now, ledger):
@@ -6420,6 +6454,7 @@ ENDPOINTS = {
     "GET /internal/ci-results?owner=&name=&tree=&gate=&toolchain=": "whether a pass exists for that tree, gate and "
                                                                     "toolchain",
     "POST /internal/ci-jobs/enqueue": "queue a branch head's gates from its ci.json; lane, coordinator or owner",
+    "POST /internal/ci-jobs/cancel": "cancel a repository's queued or claimed jobs by id; lane, coordinator or owner",
     "POST /internal/ci-jobs/claim": "a runner takes the oldest job its labels, tools and repositories allow",
     "GET /internal/ci-jobs?owner=&name=": "a repository's queued, running and finished CI jobs",
     "POST /internal/ci-logs?record_key=": "the reporter of a CI result sends its log (text/plain, at most 4 MiB, the "
@@ -6800,7 +6835,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise TargetError(404, "NOT_FOUND", f"No route {route}.", endpoints=ENDPOINTS)
         if route in ("/internal/authorize", "/internal/recover", "/internal/recovery/complete",
                      "/internal/verify-capability", "/internal/report", "/internal/ci-report",
-                     "/internal/ci-jobs/claim", "/internal/ci-jobs/enqueue",
+                     "/internal/ci-jobs/claim", "/internal/ci-jobs/enqueue", "/internal/ci-jobs/cancel",
                      "/internal/integrity/snapshot", "/internal/subagent/release", "/internal/budget/grant",
                      "/internal/posture/refresh", "/internal/documents"):
             raise TargetError(405, "METHOD_NOT_ALLOWED", f"{route} is a POST.",
@@ -6873,6 +6908,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if route == "/internal/ci-jobs/enqueue":
                 self.reply(200, enqueue_ci_request(self.json_body(), caller_for(self), time.time(), store_ledger(),
                                                    read_ci_doc, commit_tree, branch_head))
+                return
+            if route == "/internal/ci-jobs/cancel":
+                self.reply(200, cancel_ci_jobs(self.json_body(), caller_for(self), time.time(), store_ledger()))
                 return
             if route == "/internal/integrity/snapshot":
                 self.reply(200, integrity_snapshot(self.json_body(snapshot=True),

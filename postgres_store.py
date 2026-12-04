@@ -982,6 +982,12 @@ class PostgresStore:
             "resource_name=%s AND ref=%s AND sha<>%s AND state='queued'",
             (_timestamp(now), owner.lower(), name.lower(), ref, keep_sha)).rowcount
 
+    def ci_job_cancel(self, job_id, now):
+        """Cancel one queued or claimed job; a runner holding it is refused when it reports."""
+        return self.connection.execute(
+            "UPDATE ci_jobs SET state='cancelled', outcome='CANCELLED', lease_until=NULL, updated_at=%s "
+            "WHERE job_id=%s AND state IN ('queued', 'claimed')", (_timestamp(now), job_id)).rowcount == 1
+
     def ci_job_requeue_expired(self, now, max_attempts=3):
         """Claimed jobs whose lease ran out go back to the queue, or fail after max_attempts."""
         stamp = _timestamp(now)

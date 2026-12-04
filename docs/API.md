@@ -46,6 +46,7 @@ The public routes are rate limited per client address; see
 | `POST /internal/ci-report` | Record a gate result for a branch head and post it as a check run. Lane, coordinator or owner credential. See [CI.md](CI.md). |
 | `GET /internal/ci-results?owner=&name=&tree=&gate=&toolchain=` | Whether a pass exists for that tree, gate and toolchain. |
 | `POST /internal/ci-jobs/enqueue` | Queue a branch head's gates. Lane, coordinator or owner credential. |
+| `POST /internal/ci-jobs/cancel` | Cancel up to 50 queued or claimed jobs of one repository by id. Lane, coordinator or owner credential. |
 | `POST /internal/ci-jobs/claim` | A runner takes the oldest job its labels, tools and repositories allow. |
 | `GET /internal/ci-jobs?owner=&name=` | A repository's queued, running and finished CI jobs. |
 | `POST /internal/ci-logs?record_key=` | The reporter of a CI result sends its log (`text/plain`, at most 4 MiB). ACP redacts it and keeps it 30 days. See [CI.md](CI.md). |

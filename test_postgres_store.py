@@ -505,8 +505,17 @@ class PostgresStoreTests(unittest.TestCase):
                 self.assertEqual(store.ci_job_get("2" * 64)["state"], "queued", "an expired lease requeues it")
                 store.ci_job_claim("2" * 64, "titan-1", 1_800_000_201.0, 1_800_000_300.0)
                 store.ci_job_finish("2" * 64, "done", "success", 1_800_000_250.0)
+                self.assertFalse(store.ci_job_cancel("2" * 64, 1_800_000_260.0), "a finished job stays finished")
+                three = {**base, "job_id": "3" * 64, "sha": "d" * 40, "gate_name": "fast", "ref": "refs/heads/old"}
+                self.assertTrue(store.ci_job_insert(three))
+                store.ci_job_claim("3" * 64, "titan-1", 1_800_000_261.0, 1_800_000_400.0)
+                self.assertTrue(store.ci_job_cancel("3" * 64, 1_800_000_262.0), "a claimed job can be cancelled")
+                self.assertEqual(store.ci_job_get("3" * 64)["outcome"], "CANCELLED")
+                store.ci_job_requeue_expired(1_800_000_500.0)
+                self.assertEqual(store.ci_job_get("3" * 64)["state"], "cancelled", "a cancelled job is not requeued")
                 listed = store.ci_jobs_list("Example-Org", "widget")
-                self.assertEqual({j["job_id"]: j["state"] for j in listed}, {"1" * 64: "cancelled", "2" * 64: "done"})
+                self.assertEqual({j["job_id"]: j["state"] for j in listed}, {"1" * 64: "cancelled", "2" * 64: "done",
+                                                                          "3" * 64: "cancelled"})
         finally:
             with psycopg.connect(DSN) as connection:
                 connection.execute("DELETE FROM ci_jobs")

@@ -49,6 +49,11 @@ ACP queues a project's gates (`.agents/project/ci.json`) as jobs for internal ru
 - **Runner credentials** are issued by the owner: `scripts/policy-admin.py caller NAME --kind runner --label linux
   [--label gpu] --repo OWNER/* --apply`. A runner credential reaches only claim, report, the results lookup and the
   log upload.
+- **Superseded** when a lane, coordinator or the owner reports a result for a branch head: that branch's queued
+  jobs for older commits are cancelled (`cancelled_older` in the answer).
+- **Cancelled** by a lane, coordinator or the owner: `POST /internal/ci-jobs/cancel {repository, job_ids}` drops up
+  to 50 queued or claimed jobs of one repository (a merged branch, a renamed gate). A runner still holding a
+  cancelled job gets `JOB_NOT_CLAIMED` when it reports, and an expired lease never requeues it.
 - `GET /internal/ci-jobs?owner=&name=` lists a repository's jobs.
 
 ## Logs and history

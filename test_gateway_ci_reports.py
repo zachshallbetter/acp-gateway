@@ -366,11 +366,58 @@ def test_a_runner_reports_its_claimed_job_and_the_result_is_marked_run():
                 raise AssertionError(code)
 
 
+def test_a_reported_result_for_the_branch_head_cancels_the_branch_s_older_queued_jobs():
+    ledger = metering.MemoryLedger()
+    enqueue(ledger)
+    with env(**CHECKS):
+        fresh()
+        out = gateway.report_ci(body(sha=SHA2, name="fast"), LANE, NOW, ledger, lambda *a: SHA2, Posts(),
+                                lambda *a: "e" * 40)
+    assert out["cancelled_older"] == 2, out
+    assert {j["state"] for j in ledger.ci_jobs.values()} == {"cancelled"}
+
+
+def test_a_coordinator_cancels_stale_jobs_and_their_runner_is_refused_at_report():
+    ledger = metering.MemoryLedger()
+    enqueue(ledger)
+    fast, mac = (next(j["job_id"] for j in ledger.ci_jobs.values() if j["gate_name"] == g) for g in ("fast", "mac"))
+    held = gateway.claim_ci_job({}, RUNNER, NOW, ledger)["job"]
+    assert held["job_id"] == fast
+    out = gateway.cancel_ci_jobs({"repository": {"owner": OWNER, "name": REPO}, "job_ids": [fast, mac, "0" * 64]},
+                                 LANE, NOW, ledger)
+    assert out["cancelled"] == sorted([fast, mac]) and out["unchanged"][0]["job_id"] == "0" * 64, out
+    again = gateway.cancel_ci_jobs({"repository": {"owner": OWNER, "name": REPO}, "job_ids": [fast]}, LANE, NOW, ledger)
+    assert again["unchanged"] == [{"job_id": fast, "why": "already cancelled"}], again
+    assert gateway.claim_ci_job({"labels": ["macos"], "tools": ["xcode"]}, MAC, NOW, ledger)["job"] is None
+    with env(**CHECKS):
+        fresh()
+        try:
+            gateway.report_ci(body(job_id=fast), RUNNER, NOW, ledger, lambda *a: SHA, Posts(), lambda *a: TREE)
+        except gateway.TargetError as exc:
+            assert exc.code == "JOB_NOT_CLAIMED", exc.code
+        else:
+            raise AssertionError("a cancelled job's report is refused")
+    outsider = dict(LANE, repos=["Someone-Else/*"])
+    for caller, payload, code in ((outsider, {"repository": {"owner": OWNER, "name": REPO}, "job_ids": [fast]},
+                                   "CALLER_OUT_OF_SCOPE"),
+                                  (RUNNER, {"repository": {"owner": OWNER, "name": REPO}, "job_ids": [fast]},
+                                   "CALLER_OUT_OF_SCOPE"),
+                                  (LANE, {"repository": {"owner": OWNER, "name": REPO}, "job_ids": []},
+                                   "INVALID_REQUEST")):
+        try:
+            gateway.cancel_ci_jobs(payload, caller, NOW, ledger)
+        except gateway.TargetError as exc:
+            assert exc.code == code, (code, exc.code)
+        else:
+            raise AssertionError(code)
+
+
 def test_a_runner_credential_reaches_only_its_routes():
     gateway.refuse_runner(RUNNER, "/internal/ci-jobs/claim")
     gateway.refuse_runner(RUNNER, "/internal/ci-report")
     gateway.refuse_runner(LANE, "/internal/authorize")
-    for route in ("/internal/authorize", "/internal/report", "/internal/ci-jobs/enqueue", "/internal/budget"):
+    for route in ("/internal/authorize", "/internal/report", "/internal/ci-jobs/enqueue", "/internal/ci-jobs/cancel",
+                  "/internal/budget"):
         try:
             gateway.refuse_runner(RUNNER, route)
         except gateway.TargetError as exc:
