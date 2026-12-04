@@ -15,8 +15,8 @@ pending migrations also needs ACP_DATABASE_MIGRATION_URL, the owner's credential
    exact `database.migrate`, apply them, and check again. Only migrations marked additive
    are applied here: the running release keeps serving on them. Anything else stops.
 4. Merge: fast-forward main under an exact `git.protected_ref.update` (scripts/ff-merge.py).
-   Vercel builds main and moves the production alias on its own.
-5. Vercel: wait for that build to be READY and the alias to point at it.
+5. Vercel: ask ACP for the production build of that SHA (POST /internal/deploy, with the coordinator
+   credential: Git-triggered builds are off in vercel.json), wait for it to be READY and the alias to point at it.
 6. Railway: deploy `git archive` of the same SHA (nothing local rides along) and wait for SUCCESS.
 7. Verify: /health and /ready on both hosts.
 
@@ -147,8 +147,29 @@ def vercel_json(result) -> object:
     return payload
 
 
+def request_build(update: dict, token: str, work_item: str, timeout: float) -> dict:
+    """Ask ACP to build new_sha for production. ACP answers with an existing deployment of it when there is one,
+    so a resumed release asks again safely. Waits while the commit's CI is still running."""
+    deadline = time.monotonic() + timeout
+    while True:
+        answer = acp_ops.deploy(token, update["owner"], update["name"], update["new_sha"], "production",
+                                f"release {update['new_sha'][:12]} for {work_item}")
+        report("build", decision=answer.get("decision"), reason=answer.get("reason"),
+               request_id=answer.get("request_id"),
+               deployments=[d.get("url") for d in answer.get("deployments") or []])
+        if answer.get("decision") == "ALLOW":
+            return answer
+        wait = answer.get("retry_after")
+        if answer.get("reason") == "CI_PENDING" and type(wait) is int and time.monotonic() + wait < deadline:
+            sleep(wait)
+            continue
+        raise Stop(f"ACP did not start the production build: {answer.get('decision')} {answer.get('reason')}. "
+                   f"{answer.get('remedy') or answer.get('detail') or ''} main is at {update['new_sha'][:12]}; "
+                   "Vercel and Railway were not deployed. Run this again once that is resolved: it resumes".rstrip())
+
+
 def vercel_build(new_sha: str, timeout: float) -> dict:
-    """Wait for Vercel's production build of new_sha. Returns the deployment once READY."""
+    """Wait for the production build of new_sha that ACP started. Returns the deployment once READY."""
     deadline = time.monotonic() + timeout
     while True:
         result = acp_ops.run("vercel", "ls", VERCEL_PROJECT, "--environment", "production", "--json",
@@ -310,6 +331,7 @@ def deploy(args, checkout: Path, update: dict, step, branch: str, resuming: bool
         ff_merge.merge(checkout, update, token, args.work_item)
         progress["merged"] = True
         report("merged", ref=update["ref"], new_sha=update["new_sha"])
+    request_build(update, acp_ops.bearer(args.deploy_account), args.work_item, args.timeout)
     build = vercel_build(update["new_sha"], args.timeout)
     vercel_alias(build)
     report("vercel", deployment=build.get("url"))
@@ -327,6 +349,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--branch", help="the published branch at HEAD (default: the checked-out branch)")
     parser.add_argument("--skip-railway", action="store_true", help="release to Vercel only")
     parser.add_argument("--token-account", default="ACP_GATEWAY_TOKEN")
+    parser.add_argument("--deploy-account", default="ACP_GATEWAY_TOKEN_COORD",
+                        help="credential that asks ACP for the production build (a coordinator's)")
     parser.add_argument("--timeout", type=float, default=600, help="seconds to wait for each host's deployment")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)

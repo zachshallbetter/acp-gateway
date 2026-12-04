@@ -382,7 +382,8 @@ class ReleaseOrderTests(unittest.TestCase):
             return record
 
         args = argparse.Namespace(work_item="zachshallbetter/acp-gateway#1", branch="feature", dry_run=dry_run,
-                                  token_account="ACP_GATEWAY_TOKEN", timeout=60, skip_railway=skip_railway)
+                                  token_account="ACP_GATEWAY_TOKEN", deploy_account="ACP_GATEWAY_TOKEN_COORD",
+                                  timeout=60, skip_railway=skip_railway)
         state = {"status": "pending" if step else "current", "pending_versions": step["versions"] if step else []}
         owner_env = {"ACP_DATABASE_MIGRATION_URL": "set" if owner else ""}
         with patch.object(release, "git", git), patch.dict(os.environ, owner_env), \
@@ -394,6 +395,7 @@ class ReleaseOrderTests(unittest.TestCase):
                 patch.object(release, "migrate", note("migrate")), \
                 patch.object(release.ff_merge, "merge", self.failing("ACP could not be reached") if merge_fails
                              else note("merge")), \
+                patch.object(release, "request_build", note("build", {"decision": "ALLOW"})), \
                 patch.object(release, "vercel_build", note("vercel", {"url": "dpl-new.vercel.app"})), \
                 patch.object(release, "vercel_alias", note("alias")), \
                 patch.object(release, "railway_deploy", self.failing("railway down") if railway_fails
@@ -407,8 +409,8 @@ class ReleaseOrderTests(unittest.TestCase):
     def test_migrates_before_merging_and_deploys_railway_after_vercel(self):
         step = {"from": "0003", "to": "0004", "versions": ["0004"]}
         self.assertEqual(self.run_release(step=step),
-                         ["plan", "check", "harness", "bearer", "migrate", "merge", "vercel", "alias", "railway",
-                          "verify"])
+                         ["plan", "check", "harness", "bearer", "migrate", "merge", "bearer", "build", "vercel",
+                          "alias", "railway", "verify"])
 
     @staticmethod
     def failing(message):
@@ -437,7 +439,7 @@ class ReleaseOrderTests(unittest.TestCase):
 
     def test_a_rerun_after_the_merge_resumes_with_the_deploys(self):
         self.assertEqual(self.run_release(resuming=True),
-                         ["check", "harness", "vercel", "alias", "railway", "verify"])
+                         ["check", "harness", "bearer", "build", "vercel", "alias", "railway", "verify"])
 
     def test_a_rerun_with_pending_migrations_stops(self):
         step = {"from": "0003", "to": "0004", "versions": ["0004"]}
@@ -459,6 +461,30 @@ class ReleaseOrderTests(unittest.TestCase):
     def test_dry_run_changes_nothing(self):
         step = {"from": "0003", "to": "0004", "versions": ["0004"]}
         self.assertEqual(self.run_release(dry_run=True, step=step), ["plan", "check"])
+
+
+class RequestBuildTests(unittest.TestCase):
+    UPDATE = {"owner": "zachshallbetter", "name": "acp-gateway", "new_sha": "1" * 40}
+
+    def test_asks_acp_for_the_production_build_and_waits_out_pending_ci(self):
+        answers = [{"decision": "REVERIFY_REQUIRED", "reason": "CI_PENDING", "retry_after": 1},
+                   {"decision": "ALLOW", "reason": "WITHIN_BUDGET", "deployments": [{"url": "https://d"}]}]
+        asked = []
+
+        def deploy(token, owner, name, sha, target, reason):
+            asked.append((token, owner, name, sha, target))
+            return answers.pop(0)
+        with patch.object(acp_ops, "deploy", deploy), patch.object(release, "sleep", lambda s: None), \
+                patch("sys.stdout", io.StringIO()):
+            out = release.request_build(self.UPDATE, "coord", "zachshallbetter/acp-gateway#1", 600)
+        self.assertEqual(out["decision"], "ALLOW")
+        self.assertEqual(asked, [("coord", "zachshallbetter", "acp-gateway", "1" * 40, "production")] * 2)
+
+    def test_a_refusal_stops_before_any_host_is_deployed(self):
+        refusal = {"decision": "AUTH_REQUIRED", "reason": "OWNER_REQUIRED", "remedy": "Use a coordinator."}
+        with patch.object(acp_ops, "deploy", lambda *a: refusal), patch("sys.stdout", io.StringIO()):
+            with self.assertRaisesRegex(Stop, "OWNER_REQUIRED. Use a coordinator.*were not deployed"):
+                release.request_build(self.UPDATE, "lane", "zachshallbetter/acp-gateway#1", 600)
 
 
 class VerifyTests(unittest.TestCase):

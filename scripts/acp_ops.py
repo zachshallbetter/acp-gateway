@@ -144,6 +144,26 @@ def authorize(token: str, owner: str, name: str, action: str, head_sha: str, con
     return {key: decision.get(key) for key in DECISION_FIELDS}
 
 
+def deploy(token: str, owner: str, name: str, sha: str, target: str, reason: str) -> dict:
+    """One POST /internal/deploy: ACP decides the build and creates the Vercel deployment. Returns its answer."""
+    body = {"repository": {"owner": owner, "name": name}, "sha": sha, "target": target, "reason": reason}
+    request = urllib.request.Request(GATEWAY + "/internal/deploy", data=json.dumps(body).encode(),
+                                     headers={"Authorization": "Bearer " + token,
+                                              "Content-Type": "application/json"})
+    try:
+        with urlopen(request, timeout=90) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = json.load(exc)
+        except ValueError:
+            detail = {}
+        raise Stop(f"ACP answered {exc.code} {detail.get('error', '')}: {detail.get('detail', '')} "
+                   f"{detail.get('remedy', '')}".rstrip())
+    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+        raise Stop(f"ACP could not be reached ({type(exc).__name__}) to start the build")
+
+
 def require_allow(decision: dict, action: str, **exact: str) -> None:
     """Pass only an ALLOW whose authorized_action names this action and every exact field."""
     allowed = decision.get("authorized_action") or {}
