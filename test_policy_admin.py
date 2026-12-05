@@ -300,6 +300,23 @@ class DeploymentDocumentTests(unittest.TestCase):
         self.assertEqual(loaded["missing_credentials"], ["ACP_VERCEL_TOKEN_CLIENT"])
         self.assertEqual(loaded["limits"]["accounts"]["vercel:team_Client1"]["hosted_build"]["per_provider_per_day"], 150)
 
+    def test_budget_policy_sets_keeps_and_clears_the_client_minimum(self):
+        releases = rp.gateway.release_versions()
+        fake = FakeStore(None, version=0, name="budget")
+        ns = lambda minimum=None: argparse.Namespace(limits=None, accounts=None, client_minimum=minimum, apply=True)
+        with patch.object(admin, "keychain", return_value=KEY), patch.multiple(admin, **fake.patches()), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(admin.cmd_budget_policy(ns("default")), 0)
+            self.assertEqual(fake.patched["client_minimum"], releases[-2], "default is one behind the latest")
+            self.assertEqual(admin.cmd_budget_policy(ns()), 0)
+            self.assertEqual(fake.patched["client_minimum"], releases[-2], "left out, it stays as stored")
+            with patch.dict(os.environ, {"ACP_POLICY_SIGNING_KEY": KEY}):
+                self.assertEqual(rp.gateway.load_budget(json.dumps(fake.patched))["client_minimum"], releases[-2])
+            self.assertEqual(admin.cmd_budget_policy(ns("none")), 0)
+            self.assertNotIn("client_minimum", fake.patched)
+            with self.assertRaisesRegex(SystemExit, "not a recorded release"):
+                admin.cmd_budget_policy(ns("9.9.9"))
+
     def test_budget_policy_refuses_an_account_it_cannot_load(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "accounts.json"

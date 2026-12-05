@@ -148,16 +148,32 @@ requesting client. Today the one notice is `CLIENT_LAYOUT_DEPRECATED`: the
 request's `principal` has `client_type: formal-project-bootstrap` and a
 `client_version` below 0.7.0, so the client is on the pre-0.7 layout, and the
 notice carries the `upgrade` command. A notice never changes `decision`, `reason`
-or `remedy`, and ACP never refuses on version alone. A request with no version, or
-one that is not a release number, gets no notice. `/internal/client-status`
-reports the same layout check for a client that asks.
+or `remedy`. A request with no version, or one that is not a release number, gets
+no notice. `/internal/client-status` reports the same layout check for a client
+that asks.
+
+The owner can set a minimum client version (#197): `client_minimum` in the signed
+budget policy, set with `scripts/policy-admin.py budget-policy --client-minimum
+VERSION|default|none` (`default` is one release behind the latest recorded in
+`client_releases.json`). With none set, versions are not enforced. With one set, a
+`git.protected_ref.update` or `production_merge` whose commit carries an older
+client is refused `DENY CLIENT_UPGRADE_REQUIRED`, with the `bootstrap upgrade`
+remedy. ACP reads the client in the commit, never the version a request reports:
+the release whose `.agents/acp/lib/acp.py` (or pre-0.7 `scripts/acp.py`) has that
+exact digest, `.agents/acp/VERSION` choosing among releases that ship the same
+script. A script no release ships counts as below the minimum. A commit with no
+client at all is exempt, and so is everything else: reads, local work, branch pushes
+and the upgrade's own push and merge, which carry the new client. A tagged release
+counts whether or not it was published. When GitHub can't be read the answer is
+`REVERIFY_REQUIRED CLIENT_VERSION_UNREADABLE`, retryable.
 
 Reason codes are stable: `POLICY_NOT_FOUND`, `POLICY_INVALID`,
 `POLICY_INACTIVE`, `OUT_OF_POLICY_SCOPE`, `NOT_PROTECTED_ACTION`,
 `ACTION_NOT_RECOGNIZED`, `ACTION_NOT_IN_POLICY`, `REPOSITORY_MISMATCH`, `REMOTE_MISMATCH`,
 `NOTICE_MISMATCH`, `SOURCE_UNVERIFIED`, `PROTECTED_ACTION_REQUIRES_VERIFICATION`,
 `MISSING_REF_CONTEXT`, `STALE_REF_STATE`, `REVISION_NOT_PUBLISHED`,
-`FAST_FORWARD_UNVERIFIED`, `GITHUB_INSTALLATION_REMOVED`,
+`FAST_FORWARD_UNVERIFIED`, `GITHUB_INSTALLATION_REMOVED`, `CLIENT_UPGRADE_REQUIRED`,
+`CLIENT_VERSION_UNREADABLE`,
 `GITHUB_PERMISSION_MISSING`, `GITHUB_AUTH_REQUIRED`,
 `RECOVERY_AUTHORIZATION_REQUIRED`, `RECOVERY_AUTHORIZED`,
 `CIRCUMVENTION_SUSPECTED`, `POLICY_MODIFICATION_FORBIDDEN`,

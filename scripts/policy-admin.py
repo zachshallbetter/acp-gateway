@@ -10,7 +10,7 @@
     .venv/bin/python scripts/policy-admin.py meter OWNER/NAME [--vercel PRJ ... [--vercel-team TEAM]] [--railway-project ID
                      [--railway-service ID ...]] [--production-branch B] [--protect ACTION] [--apply]
     .venv/bin/python scripts/policy-admin.py protect OWNER/NAME ACTION [--apply]
-    .venv/bin/python scripts/policy-admin.py budget-policy [--limits FILE] [--apply]
+    .venv/bin/python scripts/policy-admin.py budget-policy [--limits FILE] [--accounts FILE] [--client-minimum V] [--apply]
     .venv/bin/python scripts/policy-admin.py budget-grant --action A [--repo OWNER/NAME] --uses N
                      --expires 2h --reason TEXT [--apply]
     .venv/bin/python scripts/policy-admin.py caller CALLER_ID --kind lane|coordinator --repo OWNER/NAME|OWNER/*
@@ -851,14 +851,23 @@ def cmd_budget_policy(args) -> int:
         else (current or {}).get("limits") or {}
     accounts = json.loads(Path(args.accounts).read_text(encoding="utf-8")) if args.accounts \
         else (current or {}).get("accounts")
+    minimum = (current or {}).get("client_minimum")
+    if getattr(args, "client_minimum", None):
+        releases = rp.gateway.release_versions()
+        minimum = None if args.client_minimum == "none" else \
+            (releases[-2] if len(releases) > 1 else None) if args.client_minimum == "default" else args.client_minimum
+        if minimum is not None and minimum not in releases:
+            raise SystemExit(f"error: --client-minimum {minimum} is not a recorded release ({', '.join(releases[-3:])})")
     version = int((current or {}).get("version", 0)) + 1
     document = {"budget_policy_id": "acp-budgets", "version": version, "limits": limits,
-                **({"accounts": accounts} if accounts else {})}
+                **({"accounts": accounts} if accounts else {}),
+                **({"client_minimum": minimum} if minimum else {})}
     if (current or {}).get("build_admission") is not None:
         document["build_admission"] = current["build_admission"]
     signed = signed_document(document, key, "budget", rp)
     effective = rp.gateway.metering.validated_limits(limits)
     print(f"budget policy acp-budgets v{version}: {json.dumps(effective, sort_keys=True)}")
+    print(f"  client minimum: {minimum or 'none (client versions are not enforced)'}")
     for account, block in rp.gateway.metering.validated_accounts(accounts).items():
         print(f"  account {account} ({block['label']}, {block['payer']}): {json.dumps(block['hosted_build'], sort_keys=True)}"
               + (f"; reads with {block['credential']}" if block.get("credential") else "")
@@ -1038,6 +1047,9 @@ def main() -> int:
     budget = sub.add_parser("budget-policy", help="sign the deployment-wide limits")
     budget.add_argument("--limits", help="JSON file of limits overriding the defaults (default: as stored)")
     budget.add_argument("--accounts", help="JSON file of billing accounts and their limits (default: as stored)")
+    budget.add_argument("--client-minimum", metavar="VERSION|default|none",
+                        help="refuse protected-ref updates and merges whose commit carries an older bootstrap client; "
+                             "default is one release behind the latest recorded (default: as stored)")
     budget.add_argument("--apply", action="store_true")
     bgrant = sub.add_parser("budget-grant", help="let an action through past a budget or for production")
     bgrant.add_argument("--action", required=True, choices=["hosted_build", "production_merge", "manual_ci",

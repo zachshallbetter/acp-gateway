@@ -1250,15 +1250,15 @@ def load_budget(raw):
     "missing_credentials"}. Billing accounts (`accounts`) ride in limits["accounts"]."""
     value = {"limits": None, "error": "ACP_BUDGET_POLICY is not set", "budget_policy_id": None,
              "version": None, "digest": None, "admission": dict(metering.ADMISSION_CONTRACT),
-             "missing_credentials": []}
+             "missing_credentials": [], "client_minimum": None}
     if raw:
         try:
             doc = json.loads(raw)
             if not isinstance(doc, dict) or \
                     set(doc) - {"budget_policy_id", "version", "limits", "build_admission", "accounts", "signature",
-                                "signing_key_id"}:
+                                "signing_key_id", "client_minimum"}:
                 raise ValueError("ACP_BUDGET_POLICY must be {budget_policy_id, version, limits, build_admission?, "
-                                 "accounts?, signature}")
+                                 "accounts?, client_minimum?, signature}")
             if not POLICY_ID_RE.match(str(doc.get("budget_policy_id") or "")):
                 raise ValueError("budget_policy_id must be a plain identifier")
             version = doc.get("version")
@@ -1273,7 +1273,10 @@ def load_budget(raw):
             # Named at load, by setting name only: a build on that account then fails closed naming it.
             missing = sorted(setting for setting in metering.account_credentials(limits["accounts"]).values()
                              if not os.getenv(setting, "").strip())
-            value = {"limits": limits, "error": None, "missing_credentials": missing,
+            minimum = doc.get("client_minimum")
+            if minimum is not None and minimum not in release_versions():
+                raise ValueError("client_minimum must be a recorded bootstrap release (client_releases.json)")
+            value = {"limits": limits, "error": None, "missing_credentials": missing, "client_minimum": minimum,
                      "budget_policy_id": doc["budget_policy_id"], "version": version, "digest": digest,
                      "admission": metering.validated_admission_contract(doc.get("build_admission"))}
         except (ValueError, TypeError) as exc:
@@ -3590,6 +3593,12 @@ def authorize(request, verifier=None, admin=False, now=None, caller=None, provid
                       capability=body, capability_token=token,
                       authorized_action={"action": action, **scope_of})
 
+    refused_client = client_version_refusal(budget_policy().get("client_minimum"), action, claim, context)
+    if refused_client:
+        decision, reason, detail, remedy = refused_client
+        return finish(decision, reason, detail, remedy=remedy,
+                      **({"retry_after": 60} if decision == "REVERIFY_REQUIRED" else {}))
+
     if trace["class"] == "metered":
         if provider_evidence is None:
             seen = {"available": False, "kind": "UNAVAILABLE", "provider": "providers",
@@ -4523,6 +4532,50 @@ def client_status(version, digest):
             "current": current,
             "deprecated_layout": matched is not None and legacy_layout(matched),
             "upgrade": None if current or not latest else f".agents/bootstrap/bootstrap upgrade --to v{latest}"}
+
+
+CLIENT_VERSION_ACTIONS = frozenset({"git.protected_ref.update", "production_merge"})
+
+
+def read_client_files(owner, name, sha):
+    """The bootstrap client in one commit: {path: text or None} for .agents/acp/VERSION and the client script."""
+    return {path: providers.github_file(owner, name, path, sha, _github_token_for)
+            for path in (".agents/acp/VERSION", *CLIENT_FILES)}
+
+
+def commit_client_version(files):
+    """(installed, version) for the client in a commit. Not installed: no client file at all, which is exempt.
+    The version is the release whose client script has this exact digest, the VERSION file choosing among
+    releases that ship the same script; None for a script no release ships."""
+    scripts = [(path, files.get(path)) for path in CLIENT_FILES if files.get(path) is not None]
+    if not scripts and files.get(".agents/acp/VERSION") is None:
+        return False, None
+    claimed = (files.get(".agents/acp/VERSION") or "").strip()
+    shipped = sorted({v for path, text in scripts
+                      for v in releases_shipping(path, hashlib.sha256(text.encode()).hexdigest())}, key=version_key)
+    return True, (claimed if claimed in shipped else (shipped[-1] if shipped else None))
+
+
+def client_version_refusal(minimum, action, claim, context, read=None):
+    """(decision, reason, detail, remedy) when the client in the commit is below the owner's minimum (#197), else
+    None. Checked where GitHub has the commit: a protected-ref update (after acp push staged it) and a merge."""
+    sha = context.get("new_sha") or ""
+    if not minimum or action not in CLIENT_VERSION_ACTIONS or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
+        return None
+    upgrade = f".agents/bootstrap/bootstrap upgrade --to v{minimum}"
+    try:
+        installed, version = commit_client_version((read or read_client_files)(claim["owner"], claim["name"], sha))
+    except providers.ProviderError as exc:
+        return ("REVERIFY_REQUIRED", "CLIENT_VERSION_UNREADABLE",
+                f"ACP could not read the bootstrap client in {sha[:12]} ({exc.detail}).",
+                "Retry in a minute; the commit's client files decide, not the version a client reports.")
+    if not installed or (version and version_key(version) >= version_key(minimum)):
+        return None
+    found = f"version {version}" if version else "a client no release ships (modified or unknown)"
+    return ("DENY", "CLIENT_UPGRADE_REQUIRED",
+            f"The bootstrap client in {sha[:12]} is {found}; the owner requires {minimum} or newer for this action.",
+            f"Upgrade on a branch with `{upgrade}`, commit, and ask again with that commit. Reads, local work and "
+            "the upgrade's own push are not refused.")
 
 
 def released_client_version(path, digest):

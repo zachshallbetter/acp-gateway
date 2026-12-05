@@ -3,7 +3,7 @@
 Provider evidence and GitHub verification are injected; the ledger is the
 in-process MemoryLedger. Nothing here touches the network or a real credential.
 """
-import hashlib, hmac, http.client, json, os, sys, threading
+import hashlib, hmac, http.client, json, os, sys, tempfile, threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -13,6 +13,7 @@ sys.path.insert(0, str(root))
 os.environ.setdefault("ACP_GATEWAY_TOKEN", "test-token")
 import gateway  # noqa: E402
 import metering  # noqa: E402
+import providers  # noqa: E402
 
 OWNER, REPO = "Example-Org", "Widget"
 REMOTE = f"https://github.com/{OWNER}/{REPO}.git"
@@ -2015,6 +2016,75 @@ def test_a_build_avoided_twice_is_priced_once_and_later_allowed_costs_nothing():
                                        [{"resource_owner": "o", "resource_name": "n", "sha": "b" * 40}])
     assert summary["cost_avoided"] == {"usd_cents": 50, "unpriced_builds": 0}, summary
     assert summary["later_allowed"] == 1, summary
+
+
+
+# ---- minimum client version (#197) -------------------------------------------------
+def client_env(minimum, tmp):
+    """A releases file where 0.8.9 and 0.8.11 ship different client scripts, and a budget naming `minimum`."""
+    releases = {"0.8.9": {".agents/acp/lib/acp.py": hashlib.sha256(b"old client").hexdigest()},
+                "0.8.10": {".agents/acp/lib/acp.py": hashlib.sha256(b"new client").hexdigest()},
+                "0.8.11": {".agents/acp/lib/acp.py": hashlib.sha256(b"new client").hexdigest()}}
+    path = os.path.join(tmp, "client_releases.json")
+    with open(path, "w") as f:
+        json.dump({"format": 1, "releases": releases}, f)
+    doc = signed({"budget_policy_id": "acp-budgets", "version": 1, "limits": {},
+                  **({"client_minimum": minimum} if minimum else {})})
+    return env(ACP_CLIENT_RELEASES_FILE=path, ACP_BUDGET_POLICY=json.dumps(doc))
+
+
+def client_files(version=None, script=None):
+    return {".agents/acp/VERSION": version, ".agents/acp/lib/acp.py": script, "scripts/acp.py": None}
+
+
+def test_a_merge_whose_commit_carries_an_old_client_is_refused_with_the_upgrade():
+    with tempfile.TemporaryDirectory() as tmp, client_env("0.8.10", tmp):
+        fresh()
+        for files, reason in ((client_files("0.8.9\n", "old client"), "CLIENT_UPGRADE_REQUIRED"),
+                              (client_files("0.8.11\n", "tampered client"), "CLIENT_UPGRADE_REQUIRED"),
+                              (client_files("0.8.11\n", "old client"), "CLIENT_UPGRADE_REQUIRED")):
+            with patch.object(gateway, "read_client_files", lambda o, n, s, f=files: f):
+                out = decide(request("production_merge", ref="refs/heads/main"), metering.MemoryLedger(),
+                             caller=COORDINATOR)
+            assert (out["decision"], out["reason"]) == ("DENY", reason), (files, out)
+            assert "bootstrap upgrade --to v0.8.10" in out["remedy"], out
+
+
+def test_a_current_client_or_none_at_all_is_not_refused_for_its_version():
+    with tempfile.TemporaryDirectory() as tmp, client_env("0.8.10", tmp):
+        fresh()
+        for files in (client_files("0.8.11\n", "new client"), client_files("0.8.10\n", "new client"),
+                      client_files(None, None)):
+            with patch.object(gateway, "read_client_files", lambda o, n, s, f=files: f):
+                out = decide(request("production_merge", ref="refs/heads/main"), metering.MemoryLedger(),
+                             caller=COORDINATOR)
+            assert out["reason"] not in ("CLIENT_UPGRADE_REQUIRED", "CLIENT_VERSION_UNREADABLE"), (files, out)
+
+
+def test_an_unreadable_client_fails_closed_and_no_minimum_reads_nothing():
+    def broken(*_):
+        raise providers.ProviderError("github_actions", "UNAVAILABLE", "HTTP 503")
+    with tempfile.TemporaryDirectory() as tmp, client_env("0.8.10", tmp):
+        fresh()
+        with patch.object(gateway, "read_client_files", broken):
+            out = decide(request("production_merge", ref="refs/heads/main"), metering.MemoryLedger(),
+                         caller=COORDINATOR)
+        assert (out["decision"], out["reason"]) == ("REVERIFY_REQUIRED", "CLIENT_VERSION_UNREADABLE"), out
+        with patch.object(gateway, "read_client_files", broken):
+            pushed = decide(request(), metering.MemoryLedger(), caller=COORDINATOR)
+        assert pushed["reason"] != "CLIENT_VERSION_UNREADABLE", "a branch push is not version-checked"
+    with tempfile.TemporaryDirectory() as tmp, client_env(None, tmp):
+        fresh()
+        with patch.object(gateway, "read_client_files", broken):
+            out = decide(request("production_merge", ref="refs/heads/main"), metering.MemoryLedger(),
+                         caller=COORDINATOR)
+        assert out["reason"] != "CLIENT_VERSION_UNREADABLE", "without a minimum nothing is read"
+
+
+def test_a_minimum_that_is_not_a_recorded_release_is_refused_at_load():
+    with tempfile.TemporaryDirectory() as tmp, client_env("9.9.9", tmp):
+        fresh()
+        assert "client_minimum must be a recorded" in (gateway.budget_policy()["error"] or ""), gateway.budget_policy()
 
 
 if __name__ == "__main__":
