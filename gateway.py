@@ -3611,11 +3611,12 @@ def authorize(request, verifier=None, admin=False, now=None, caller=None, provid
                     if after:
                         metering.name_after_wait(refused, after, action, claim, context, "CI")
                 metering.record_refusal(ledger, refused, action, claim, context, caller, seen, now,
-                                        trace["request_id"])
+                                        trace["request_id"], (budget_policy()["limits"] or {}).get("accounts"))
                 return metered_finish(refused)
         outcome = metering.evaluate_repo(action, policy, claim, context, caller, budget_policy()["limits"], seen,
                                          ledger, now, trace["request_id"])
-        metering.record_refusal(ledger, outcome, action, claim, context, caller, seen, now, trace["request_id"])
+        metering.record_refusal(ledger, outcome, action, claim, context, caller, seen, now, trace["request_id"],
+                                (budget_policy()["limits"] or {}).get("accounts"))
         return metered_finish(outcome)
 
     if action == "database.migrate":

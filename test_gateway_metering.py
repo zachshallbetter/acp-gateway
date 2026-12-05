@@ -1893,6 +1893,9 @@ def test_accounts_are_validated_field_by_field():
                          ({CLIENT: {**ok, "payer": "someone"}}, "payer"),
                          ({CLIENT: {**ok, "credential": "ACP_VERCEL_TOKEN"}}, "ACP_VERCEL_TOKEN_<LABEL>"),
                          ({CLIENT: {**ok, "hosted_build": {"burst_builds": 1}}}, "may carry only"),
+                         ({CLIENT: {**ok, "build_price_cents": -1}}, "build_price_cents"),
+                         ({CLIENT: {**ok, "build_price_cents": 2.5}}, "build_price_cents"),
+                         ({CLIENT: {**ok, "build_price_cents": True}}, "build_price_cents"),
                          ({CLIENT: {**ok, "hosted_build": {"project_floor": 9, "project_ceiling": 3}}}, "floor")):
         try:
             metering.validated_accounts(raw)
@@ -1901,6 +1904,8 @@ def test_accounts_are_validated_field_by_field():
         else:
             raise AssertionError(f"accepted {raw}")
     assert metering.validated_accounts(None) == {}
+    assert metering.validated_accounts({CLIENT: {**ok, "build_price_cents": 40}})[CLIENT]["build_price_cents"] == 40
+    assert "build_price_cents" not in metering.validated_accounts({CLIENT: ok})[CLIENT]
 
 
 def test_a_budget_policy_with_accounts_names_credentials_it_cannot_find():
@@ -1943,7 +1948,7 @@ def test_a_refusal_is_recorded_once_with_the_builds_it_would_have_started():
         summary = metering.refusal_summary(ledger.refusal_day(metering.budget_day(NOW)), [])
         assert summary == {"total": 1, "attempts": 3, "by_reason": {"WORKFLOW_UNBOUNDED": 1},
                            "builds_avoided": {"total": 2, "by_provider": {"github_actions": 1, "vercel": 1}},
-                           "later_allowed": 0}, summary
+                           "cost_avoided": {"usd_cents": 0, "unpriced_builds": 2}, "later_allowed": 0}, summary
 
 
 def test_waits_holds_and_allows_are_not_refusals():
@@ -1984,6 +1989,31 @@ def test_one_commit_refused_for_two_reasons_avoids_its_builds_once():
     summary = metering.refusal_summary([{**row, "reason_code": "CI_FAILED"},
                                         {**row, "reason_code": "NOT_ON_PRODUCTION_BRANCH", "attempts": 2}], [])
     assert summary["total"] == 2 and summary["attempts"] == 3 and summary["builds_avoided"]["total"] == 1, summary
+
+
+def test_a_refused_build_carries_its_accounts_price_at_the_time():
+    priced = {"vercel:team_a": {"label": "Team A", "payer": "owner", "build_price_cents": 35}}
+    with env(accounts=priced):
+        fresh()
+        ledger = metering.MemoryLedger()
+        result = decide(request(), ledger, caller=LANE, provide=evidence(**UNBOUNDED_CI))
+        assert result["decision"] == "DENY", result
+        [row] = ledger.refusal_day(metering.budget_day(NOW))
+        by_provider = {b["provider"]: b for b in row["builds"]}
+        assert by_provider["vercel"]["price_cents"] == 35, row
+        assert "price_cents" not in by_provider["github_actions"], "an unpriced account records no price"
+        summary = metering.refusal_summary(ledger.refusal_day(metering.budget_day(NOW)), [])
+        assert summary["cost_avoided"] == {"usd_cents": 35, "unpriced_builds": 1}, summary
+
+
+def test_a_build_avoided_twice_is_priced_once_and_later_allowed_costs_nothing():
+    row = {"resource_owner": "o", "resource_name": "n", "sha": "a" * 40, "ref": "refs/heads/main", "attempts": 1,
+           "reason_code": "CI_FAILED", "builds": [{"provider": "vercel", "project_id": "prj_1", "price_cents": 50}]}
+    other = {**row, "sha": "b" * 40}
+    summary = metering.refusal_summary([row, {**row, "reason_code": "WORKFLOW_UNBOUNDED"}, other],
+                                       [{"resource_owner": "o", "resource_name": "n", "sha": "b" * 40}])
+    assert summary["cost_avoided"] == {"usd_cents": 50, "unpriced_builds": 0}, summary
+    assert summary["later_allowed"] == 1, summary
 
 
 if __name__ == "__main__":

@@ -412,12 +412,14 @@ def validated_limits(raw):
 # A billing account: the provider account a project builds and bills on. Vercel: the team the policy
 # names (metered.providers.vercel.team_id). Railway: the project's workspace. Its key is
 # "<provider>:<id>". The budget policy's `accounts` map gives an account its own service ceiling,
-# project budgets and borrowing cap, and for Vercel its own read credential. Burst and spacing stay
-# deployment-wide and per project. An account the map leaves out takes the deployment's limits.
+# project budgets and borrowing cap, for Vercel its own read credential, and the owner's price for one
+# build (`build_price_cents`, US cents), which prices refused builds and changes no decision. Burst and
+# spacing stay deployment-wide and per project. An account the map leaves out takes the deployment's limits.
 ACCOUNT_KEY_RE = re.compile(r"(vercel|railway):[A-Za-z0-9_-]{1,64}")
 ACCOUNT_LIMIT_KEYS = ("per_provider_per_day", "per_provider_concurrent", "per_project_per_day",
                       "project_floor", "project_ceiling", "borrow_max_per_day")
 ACCOUNT_PAYERS = ("owner", "client")
+MAX_BUILD_PRICE_CENTS = 100000
 CREDENTIAL_RE = {"vercel": re.compile(r"ACP_VERCEL_TOKEN_[A-Z0-9_]{1,40}")}
 
 
@@ -434,8 +436,9 @@ def validated_accounts(raw):
         if not match:
             raise ValueError(f"accounts key {key!r} must be vercel:<team id> or railway:<workspace id>")
         provider = match.group(1)
-        if not isinstance(block, dict) or set(block) - {"label", "payer", "credential", "hosted_build"}:
-            raise ValueError(f"accounts.{key} may carry only label, payer, credential, hosted_build")
+        if not isinstance(block, dict) or set(block) - {"label", "payer", "credential", "hosted_build", "build_price_cents"}:
+            raise ValueError(f"accounts.{key} may carry only label, payer, credential, hosted_build, "
+                             "build_price_cents")
         label = block.get("label")
         if not isinstance(label, str) or not re.fullmatch(r"[A-Za-z0-9 ._-]{1,64}", label):
             raise ValueError(f"accounts.{key}.label must be 1..64 plain characters")
@@ -450,6 +453,10 @@ def validated_accounts(raw):
                                  "the workspace")
             if not isinstance(credential, str) or not pattern.fullmatch(credential):
                 raise ValueError(f"accounts.{key}.credential must name a setting like ACP_VERCEL_TOKEN_<LABEL>")
+        price = block.get("build_price_cents")
+        if price is not None and (not isinstance(price, int) or isinstance(price, bool)
+                                  or not 0 <= price <= MAX_BUILD_PRICE_CENTS):
+            raise ValueError(f"accounts.{key}.build_price_cents must be an integer 0..{MAX_BUILD_PRICE_CENTS} or null")
         limits = block.get("hosted_build") or {}
         if not isinstance(limits, dict) or set(limits) - set(ACCOUNT_LIMIT_KEYS):
             raise ValueError(f"accounts.{key}.hosted_build may carry only {', '.join(ACCOUNT_LIMIT_KEYS)}")
@@ -461,6 +468,7 @@ def validated_accounts(raw):
             raise ValueError(f"accounts.{key}.hosted_build.project_floor must not exceed project_ceiling")
         out[key] = {"provider": provider, "label": label, "payer": block["payer"],
                     **({"credential": credential} if credential else {}),
+                    **({"build_price_cents": price} if price is not None else {}),
                     "hosted_build": {name: limits[name] for name in sorted(limits)}}
     return out
 
@@ -1334,9 +1342,10 @@ def is_refusal(outcome):
     return outcome.decision == "DENY" or (outcome.decision == "AUTH_REQUIRED" and outcome.reason in BUDGET_REFUSALS)
 
 
-def record_refusal(ledger, outcome, action, claim, context, caller, evidence, now, request_id):
-    """Record a refused repository action and the builds it would have started (#205). Not a budget record:
-    it is never counted, and a retry after a grant is decided as if it were not there."""
+def record_refusal(ledger, outcome, action, claim, context, caller, evidence, now, request_id, accounts=None):
+    """Record a refused repository action and the builds it would have started (#205), each with its billing
+    account's `build_price_cents` at the time, when the account sets one (#207). Not a budget record: it is
+    never counted, and a retry after a grant is decided as if it were not there."""
     if ledger is None or action not in REPO_ACTIONS or not is_refusal(outcome):
         return
     builds = sorted({(b["provider"], project_id(b), b.get("project"), b.get("account"))
@@ -1351,28 +1360,39 @@ def record_refusal(ledger, outcome, action, claim, context, caller, evidence, no
         "action": action, "decision": outcome.decision, "reason_code": outcome.reason,
         "resource_owner": owner, "resource_name": name, "ref": context.get("ref"), "sha": sha,
         "trigger": context.get("trigger"), "caller_kind": caller["kind"], "caller_id": caller["id"],
-        "builds": [{"provider": p, "project_id": pid, "project": proj, "account": acct}
+        "builds": [{"provider": p, "project_id": pid, "project": proj, "account": acct,
+                    **({"price_cents": price} if (price := ((accounts or {}).get(acct) or {})
+                                                   .get("build_price_cents")) is not None else {})}
                    for p, pid, proj, acct in builds],
         "budget_day": day, "first_request_id": request_id, "created_at": now})
 
 
 def refusal_summary(refusals, counted):
     """Today's refusals for GET /internal/budget. A build is avoided once per repository, commit and project,
-    whatever the action or reason, and not at all when a counted record shows the commit was allowed after all."""
+    whatever the action or reason, and not at all when a counted record shows the commit was allowed after all.
+    Its cost is the price recorded with it; a build recorded without one is counted as unpriced, never guessed."""
     allowed = {(r["resource_owner"], r["resource_name"], r["sha"]) for r in counted if r.get("sha")}
-    by_reason, avoided, later = {}, set(), set()
+    by_reason, avoided, later = {}, {}, set()
     for row in refusals:
         by_reason[row["reason_code"]] = by_reason.get(row["reason_code"], 0) + 1
         commit = (row["resource_owner"], row["resource_name"], row["sha"] or row["ref"])
         if row["sha"] and commit in allowed:
             later.add(commit)
             continue
-        avoided.update(commit + (b["provider"], b["project_id"]) for b in row["builds"])
-    by_provider = {}
-    for *_, provider, _project in avoided:
+        for b in row["builds"]:
+            key = commit + (b["provider"], b["project_id"])
+            if avoided.get(key) is None:
+                avoided[key] = b.get("price_cents")
+    by_provider, priced, unpriced = {}, 0, 0
+    for (*_, provider, _project), price in avoided.items():
         by_provider[provider] = by_provider.get(provider, 0) + 1
+        if price is None:
+            unpriced += 1
+        else:
+            priced += price
     return {"total": len(refusals), "attempts": sum(r["attempts"] for r in refusals), "by_reason": by_reason,
-            "builds_avoided": {"total": len(avoided), "by_provider": by_provider}, "later_allowed": len(later)}
+            "builds_avoided": {"total": len(avoided), "by_provider": by_provider},
+            "cost_avoided": {"usd_cents": priced, "unpriced_builds": unpriced}, "later_allowed": len(later)}
 
 
 def evaluate_local(action, claim, context, caller, limits, ledger, now, request_id, session_id,

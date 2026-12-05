@@ -38,7 +38,7 @@ The public routes are rate limited per client address; see
 
 | Route | Purpose |
 |---|---|
-| `GET /internal/budget` | Today's metered use against every limit, billing accounts included (`limits.accounts`), `missing_credentials`: account credential settings that are not set, by name, and `refused`: today's refusals by reason, with the builds they avoided (docs/METERED_ACTIONS.md, Refusals). |
+| `GET /internal/budget` | Today's metered use against every limit, billing accounts included (`limits.accounts`), `missing_credentials`: account credential settings that are not set, by name, and `refused`: today's refusals by reason, with the builds they avoided and their cost at the owner's per-account prices (docs/METERED_ACTIONS.md, Refusals). |
 | `POST /internal/subagent/release` | Release a `heavy_subagent` lease when the subagent stops. |
 | `GET /internal/coverage` | Live Vercel projects matched to governed, metered repositories. `?owner=&name=` narrows it to one repository; the full audit needs a coordinator, the owner or the admin credential. |
 | `GET /internal/posture` | Every governed repository's build behaviour and risky settings, ranked, with fixes. |

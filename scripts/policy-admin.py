@@ -861,7 +861,8 @@ def cmd_budget_policy(args) -> int:
     print(f"budget policy acp-budgets v{version}: {json.dumps(effective, sort_keys=True)}")
     for account, block in rp.gateway.metering.validated_accounts(accounts).items():
         print(f"  account {account} ({block['label']}, {block['payer']}): {json.dumps(block['hosted_build'], sort_keys=True)}"
-              + (f"; reads with {block['credential']}" if block.get("credential") else ""))
+              + (f"; reads with {block['credential']}" if block.get("credential") else "")
+              + (f"; {block['build_price_cents']} cents a build" if "build_price_cents" in block else ""))
     if not args.apply:
         print("dry run: pass --apply to store it in ACP")
         return 0

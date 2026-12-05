@@ -151,7 +151,7 @@ its own limits:
 ```json
 "accounts": {
   "vercel:team_aX65inqJNQNT8OE6eUzgWsGc": {
-    "label": "SWAIA", "payer": "client", "credential": "ACP_VERCEL_TOKEN_SWAIA",
+    "label": "SWAIA", "payer": "client", "credential": "ACP_VERCEL_TOKEN_SWAIA", "build_price_cents": 40,
     "hosted_build": {"per_provider_per_day": 150, "per_project_per_day": 150, "borrow_max_per_day": 40}
   }
 }
@@ -172,6 +172,8 @@ its own limits:
   Railway accounts read with `ACP_RAILWAY_TOKEN`, because ACP reads a Railway project before it
   knows the workspace.
 - `payer` (`owner` or `client`) and `label` are recorded and reported. Neither changes a decision.
+- `build_price_cents` (0..100000, or left out) is the owner's price for one hosted build on the
+  account, in US cents. It prices refused builds (see Refusals) and changes no decision.
 
 Each counted ledger row records its account (migration 0015). Set accounts with
 `scripts/policy-admin.py budget-policy --accounts accounts.json --apply`; what a flag leaves
@@ -266,9 +268,11 @@ Nothing there is counted against a budget or blocks a retry after a grant.
   `builds_avoided` by provider, and `later_allowed`. A build is avoided once per repository,
   commit and project, whatever the action or reason. A commit that a counted record shows was
   allowed after all (for example under a grant) is `later_allowed`, not avoided.
-
-Builds are the unit, as the budgets use. A cost in money would need a per-provider price,
-which ACP does not keep.
+- Each recorded build carries `price_cents`, its account's `build_price_cents` at the time of the
+  refusal, when the account sets one. `refused.cost_avoided` sums those prices over the builds
+  avoided (`usd_cents`) and counts the avoided builds recorded without a price
+  (`unpriced_builds`). ACP never guesses a price: the figure is only as complete as the prices
+  the owner set.
 
 ## Posture
 
