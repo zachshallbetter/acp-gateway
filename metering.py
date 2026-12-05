@@ -740,9 +740,10 @@ def evaluate_repo(action, policy, claim, context, caller, limits, evidence, ledg
     if any(w.get("read_at") for w in unbounded):
         advice.setdefault("recommendations", []).append({
             "code": "WORKFLOW_UNBOUNDED_ON_BRANCH", "blocking": False,
-            "text": "On " + str(unbounded[0]["read_at"]) + ", " + ", ".join(w["path"] for w in unbounded) +
-                    " lack a timeout or a concurrency group; if this push does not bound them, the merge is "
-                    "refused until it does."})
+            "text": "GitHub does not have this commit yet, so ACP read " + str(unbounded[0]["read_at"]) +
+                    " as it is on GitHub before this push: there " + ", ".join(w["path"] for w in unbounded) +
+                    " lack a timeout or a concurrency group. If this push already bounds them, ignore this; "
+                    "if not, the merge is refused until it does."})
         unbounded = [w for w in unbounded if not w.get("read_at")]
     if unbounded:
         lines = []

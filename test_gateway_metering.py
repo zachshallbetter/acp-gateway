@@ -1583,7 +1583,8 @@ def test_unbounded_workflows_read_at_the_branch_advise_but_never_refuse_the_push
         out = decide(request(), metering.MemoryLedger(), caller=COORDINATOR,
                      provide=evidence(builds=ci, workflows=branch_copy))
         assert out["decision"] == "ALLOW", out
-        assert "WORKFLOW_UNBOUNDED_ON_BRANCH" in [r["code"] for r in out["advice"]["recommendations"]]
+        [note] = [r for r in out["advice"]["recommendations"] if r["code"] == "WORKFLOW_UNBOUNDED_ON_BRANCH"]
+        assert "feature as it is on GitHub before this push" in note["text"], note
         exact = [dict(branch_copy[0], read_at=None)]
         refused = decide(request(sha=SHA2), metering.MemoryLedger(), caller=COORDINATOR,
                          provide=evidence(builds=ci, workflows=exact))

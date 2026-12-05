@@ -471,6 +471,17 @@ def test_build_evidence_fails_closed_on_any_provider():
         assert seen == {"available": False, "kind": "UNAVAILABLE", "provider": "vercel", "detail": "HTTP 503"}
 
 
+def test_a_policy_project_vercel_no_longer_has_is_named():
+    with creds():
+        fresh()
+        fake = Fake({**github_routes(), "/v9/projects/": providers.ProviderError("vercel", "UNAVAILABLE", "HTTP 404")})
+        seen = providers.build_evidence("hosted_build", POLICY, CLAIM,
+                                        {"trigger": "push", "ref": "refs/heads/feature", "new_sha": SHA},
+                                        token_for, NOW, fake)
+        assert seen["available"] is False and seen["kind"] == "UNAVAILABLE", seen
+        assert seen["detail"].startswith("HTTP 404: project prj_") and "deleted or moved" in seen["detail"], seen
+
+
 def test_vercel_json_branch_rule_is_read_at_the_commit():
     with creds():
         fresh()

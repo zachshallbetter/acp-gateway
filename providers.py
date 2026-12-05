@@ -195,8 +195,16 @@ def vercel_project(project_id, now=None, fetch=_fetch, team_id=None, fresh=False
         _CACHE.pop(("vercel-project", team_id, project_id), None)
 
     def load():
-        raw = fetch("vercel", _vercel_url("/v9/projects/" + quote(project_id, safe=""), team_id),
-                    _vercel_token(team_id))
+        try:
+            raw = fetch("vercel", _vercel_url("/v9/projects/" + quote(project_id, safe=""), team_id),
+                        _vercel_token(team_id))
+        except ProviderError as exc:
+            if exc.detail == "HTTP 404":
+                # Name what is missing: a project the policy still lists after it was deleted or moved.
+                raise ProviderError("vercel", exc.kind, f"HTTP 404: project {project_id} is not on "
+                                    f"{team_id or 'the default team'}; the policy may list a deleted or moved "
+                                    "project") from exc
+            raise
         _need("vercel", raw, "id", str, "project")
         _need("vercel", raw, "name", str, "project")
         link = _need("vercel", raw, "link", dict, "project", optional=True)
