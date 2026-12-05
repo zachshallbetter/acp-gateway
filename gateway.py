@@ -3610,10 +3610,13 @@ def authorize(request, verifier=None, admin=False, now=None, caller=None, provid
                                                     budget_policy()["limits"], seen, ledger, now)
                     if after:
                         metering.name_after_wait(refused, after, action, claim, context, "CI")
+                metering.record_refusal(ledger, refused, action, claim, context, caller, seen, now,
+                                        trace["request_id"])
                 return metered_finish(refused)
-        return metered_finish(metering.evaluate_repo(action, policy, claim, context, caller,
-                                                     budget_policy()["limits"], seen, ledger, now,
-                                                     trace["request_id"]))
+        outcome = metering.evaluate_repo(action, policy, claim, context, caller, budget_policy()["limits"], seen,
+                                         ledger, now, trace["request_id"])
+        metering.record_refusal(ledger, outcome, action, claim, context, caller, seen, now, trace["request_id"])
+        return metered_finish(outcome)
 
     if action == "database.migrate":
         scope_of = {name: context[name] for name in
@@ -5394,6 +5397,7 @@ def budget_view(now=None):
             "missing_credentials": budget.get("missing_credentials") or []}
     if ledger is not None:
         rows = [r for r in ledger.ledger_day(day) if r["counted"]]
+        view["refused"] = metering.refusal_summary(ledger.refusal_day(day), rows)
         per_action = {}
         for row in rows:
             entry = per_action.setdefault(row["action"], {"total": 0, "by_provider": {}, "by_repository": {}})

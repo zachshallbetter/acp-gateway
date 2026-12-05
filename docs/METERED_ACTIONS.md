@@ -250,6 +250,26 @@ ungoverned repository, or a deployment without the shared PostgreSQL ledger
 never blocked outright: a refused heavy local build points at `reg build`, a
 refused heavy subagent at sonnet or haiku.
 
+## Refusals
+
+`spend_ledger` records only what ACP allowed, and every budget counts it. A refused hosted build,
+production merge or manual CI run goes to `refusal_ledger` instead (migration 0016), with the
+provider projects the evidence said would build (`would_build`) and their billing accounts.
+Nothing there is counted against a budget or blocks a retry after a grant.
+
+- Recorded: every DENY, plus the budget refusals `BUDGET_EXCEEDED`, `SERVICE_LIMIT_REACHED` and
+  `SERVICE_OVER_LIMIT`. Left out, because they wait or hand off rather than refuse: pacing, pending
+  CI, unreadable evidence and `OWNER_REQUIRED`.
+- One row per action, repository, commit (or ref), reason and day. Asking again for the same
+  refused commit raises `attempts`.
+- `GET /internal/budget` adds `refused`: today's refusals by reason, total attempts,
+  `builds_avoided` by provider, and `later_allowed`. A build is avoided once per repository,
+  commit and project, whatever the action or reason. A commit that a counted record shows was
+  allowed after all (for example under a grant) is `later_allowed`, not avoided.
+
+Builds are the unit, as the budgets use. A cost in money would need a per-provider price,
+which ACP does not keep.
+
 ## Posture
 
 `GET /internal/posture` lists every governed repository's Vercel,

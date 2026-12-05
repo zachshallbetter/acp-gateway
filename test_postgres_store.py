@@ -174,6 +174,26 @@ class PostgresStoreTests(unittest.TestCase):
             store.ledger_insert({**self._ledger_row(uuid.uuid4().hex * 2, "d" * 40, now), "project": client,
                                  "account": "github:someone"})
 
+    def test_a_refusal_is_one_row_whose_attempts_rise(self):
+        now = time.time()
+        day = time.strftime("%Y-%m-%d", time.gmtime(now))
+        key = uuid.uuid4().hex * 2
+        row = {"record_key": key, "action": "hosted_build", "decision": "DENY", "reason_code": "CI_FAILED",
+               "resource_owner": "synthetic", "resource_name": "refused", "ref": "refs/heads/main", "sha": "e" * 40,
+               "trigger": "cli_deploy", "caller_kind": "lane", "caller_id": "lane-a",
+               "builds": [{"provider": "vercel", "project_id": "prj_x", "project": "x", "account": None}],
+               "budget_day": day, "first_request_id": "req-first", "created_at": now}
+        with postgres_store.transaction() as store:
+            store.refusal_record(row)
+            store.refusal_record({**row, "first_request_id": "req-second", "created_at": now + 60})
+        with postgres_store.transaction() as store:
+            [stored] = [r for r in store.refusal_day(day) if r["record_key"] == key]
+        self.assertEqual((stored["attempts"], stored["first_request_id"]), (2, "req-first"))
+        self.assertEqual(stored["builds"], row["builds"])
+        self.assertAlmostEqual(stored["last_at"], now + 60, delta=1)
+        with self.assertRaisesRegex(postgres_store.StorageError, "23514"), postgres_store.transaction() as store:
+            store.refusal_record({**row, "record_key": uuid.uuid4().hex * 2, "decision": "ALLOW"})
+
     def test_project_queries_pace_and_budget_one_project(self):
         now = time.time()
         day = time.strftime("%Y-%m-%d", time.gmtime(now))
@@ -325,16 +345,16 @@ class PostgresStoreTests(unittest.TestCase):
     def test_runtime_accepts_only_additive_newer_migrations(self):
         with psycopg.connect(DSN) as connection:
             connection.execute("INSERT INTO schema_migrations (version, checksum, applied_at, additive) "
-                               "VALUES (16, %s, CURRENT_TIMESTAMP, true)", ("a" * 64,))
+                               "VALUES (17, %s, CURRENT_TIMESTAMP, true)", ("a" * 64,))
         try:
             postgres_store.validate_schema()             # a newer, additive migration: still runs
             with psycopg.connect(DSN) as connection:
-                connection.execute("UPDATE schema_migrations SET additive = false WHERE version = 16")
+                connection.execute("UPDATE schema_migrations SET additive = false WHERE version = 17")
             with self.assertRaises(postgres_store.StorageError):
                 postgres_store.validate_schema()         # not additive: refuses
         finally:
             with psycopg.connect(DSN) as connection:
-                connection.execute("DELETE FROM schema_migrations WHERE version = 16")
+                connection.execute("DELETE FROM schema_migrations WHERE version = 17")
         postgres_store.validate_schema()
 
     def test_applied_migration_records_whether_it_is_additive(self):
@@ -573,7 +593,7 @@ class PostgresStoreTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
-        self.assertEqual([version for version, *_ in migration_files()], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+        self.assertEqual([version for version, *_ in migration_files()], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
         postgres_store.validate_schema()
 
 

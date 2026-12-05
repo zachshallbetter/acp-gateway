@@ -915,6 +915,28 @@ class PostgresStore:
         if cursor.rowcount != 1:
             raise StorageError("metered action was recorded concurrently")
 
+    _REFUSAL_COLUMNS = ("record_key", "action", "decision", "reason_code", "resource_owner", "resource_name", "ref",
+                        "sha", "trigger", "caller_kind", "caller_id", "builds", "attempts", "budget_day",
+                        "first_request_id", "created_at", "last_at")
+
+    def refusal_record(self, row):
+        """Insert a refusal, or raise the attempts of the same refusal already recorded today (#205)."""
+        at = _timestamp(row["created_at"])
+        values = [row[c] for c in self._REFUSAL_COLUMNS[:12]]
+        values[self._REFUSAL_COLUMNS.index("builds")] = _json(row["builds"])
+        self.connection.execute(
+            "INSERT INTO refusal_ledger (" + ", ".join(self._REFUSAL_COLUMNS) + ") VALUES ("
+            + ", ".join(["%s"] * 11) + ", %s::jsonb, 1, %s, %s, %s, %s) ON CONFLICT (record_key) DO UPDATE SET "
+            "attempts = refusal_ledger.attempts + 1, last_at = GREATEST(refusal_ledger.last_at, EXCLUDED.last_at)",
+            values + [row["budget_day"], row["first_request_id"], at, at])
+
+    def refusal_day(self, day):
+        rows = self.connection.execute(
+            "SELECT " + ", ".join(self._REFUSAL_COLUMNS) + " FROM refusal_ledger WHERE budget_day = %s "
+            "ORDER BY created_at, record_key LIMIT %s", (day, MAX_STATE_ROWS)).fetchall()
+        return [{**row, "budget_day": row["budget_day"].isoformat(), "created_at": _epoch(row["created_at"]),
+                 "last_at": _epoch(row["last_at"])} for row in rows]
+
     # ---------------------------------------------------------- local gate reports
 
     _CI_REPORT_COLUMNS = ("record_key", "resource_owner", "resource_name", "ref", "sha", "command", "exit_code",

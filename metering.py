@@ -1325,6 +1325,56 @@ def _record(ledger, keys, action, grant, claim, context, caller, now, request_id
             "evidence_digest": evidence.get("digest"), "created_at": now})
 
 
+# Budget refusals answer AUTH_REQUIRED (an owner grant clears them) but stop the build like a DENY does.
+# Pacing, pending CI, missing evidence and OWNER_REQUIRED hand-offs are waits or holds, not refusals.
+BUDGET_REFUSALS = frozenset({"BUDGET_EXCEEDED", "SERVICE_LIMIT_REACHED", "SERVICE_OVER_LIMIT"})
+
+
+def is_refusal(outcome):
+    return outcome.decision == "DENY" or (outcome.decision == "AUTH_REQUIRED" and outcome.reason in BUDGET_REFUSALS)
+
+
+def record_refusal(ledger, outcome, action, claim, context, caller, evidence, now, request_id):
+    """Record a refused repository action and the builds it would have started (#205). Not a budget record:
+    it is never counted, and a retry after a grant is decided as if it were not there."""
+    if ledger is None or action not in REPO_ACTIONS or not is_refusal(outcome):
+        return
+    builds = sorted({(b["provider"], project_id(b), b.get("project"), b.get("account"))
+                     for b in (evidence or {}).get("builds") or []
+                     if b.get("would_build") and b.get("provider") and (b.get("project_id") or b.get("project"))},
+                    key=lambda t: tuple("" if v is None else str(v) for v in t))
+    owner, name = (claim.get("owner") or "").lower(), (claim.get("name") or "").lower()
+    sha = context.get("new_sha") if FULL_SHA.match(context.get("new_sha") or "") else None
+    day = budget_day(now)
+    ledger.refusal_record({
+        "record_key": record_key("refusal", action, owner, name, sha or context.get("ref"), outcome.reason, day),
+        "action": action, "decision": outcome.decision, "reason_code": outcome.reason,
+        "resource_owner": owner, "resource_name": name, "ref": context.get("ref"), "sha": sha,
+        "trigger": context.get("trigger"), "caller_kind": caller["kind"], "caller_id": caller["id"],
+        "builds": [{"provider": p, "project_id": pid, "project": proj, "account": acct}
+                   for p, pid, proj, acct in builds],
+        "budget_day": day, "first_request_id": request_id, "created_at": now})
+
+
+def refusal_summary(refusals, counted):
+    """Today's refusals for GET /internal/budget. A build is avoided once per repository, commit and project,
+    whatever the action or reason, and not at all when a counted record shows the commit was allowed after all."""
+    allowed = {(r["resource_owner"], r["resource_name"], r["sha"]) for r in counted if r.get("sha")}
+    by_reason, avoided, later = {}, set(), set()
+    for row in refusals:
+        by_reason[row["reason_code"]] = by_reason.get(row["reason_code"], 0) + 1
+        commit = (row["resource_owner"], row["resource_name"], row["sha"] or row["ref"])
+        if row["sha"] and commit in allowed:
+            later.add(commit)
+            continue
+        avoided.update(commit + (b["provider"], b["project_id"]) for b in row["builds"])
+    by_provider = {}
+    for *_, provider, _project in avoided:
+        by_provider[provider] = by_provider.get(provider, 0) + 1
+    return {"total": len(refusals), "attempts": sum(r["attempts"] for r in refusals), "by_reason": by_reason,
+            "builds_avoided": {"total": len(avoided), "by_provider": by_provider}, "later_allowed": len(later)}
+
+
 def evaluate_local(action, claim, context, caller, limits, ledger, now, request_id, session_id,
                    admission_contract=None):
     """local_heavy_build and heavy_subagent. Local work is never blocked outright: every refusal
@@ -1390,7 +1440,7 @@ class MemoryLedger:
 
     def __init__(self):
         self.rows, self.grants, self.leases, self.ci_reports, self.ci_jobs = {}, {}, {}, {}, {}
-        self.ci_logs = {}
+        self.ci_logs, self.refusals = {}, {}
 
     def ledger_get(self, key):
         return self.rows.get(key)
@@ -1603,3 +1653,16 @@ class MemoryLedger:
 
     def ledger_day(self, day):
         return [r for r in self.rows.values() if r["budget_day"] == day]
+
+    def refusal_record(self, row):
+        prior = self.refusals.get(row["record_key"])
+        if prior is None:
+            self.refusals[row["record_key"]] = {**row, "builds": [dict(b) for b in row["builds"]], "attempts": 1,
+                                                "last_at": row["created_at"]}
+        else:
+            prior["attempts"] += 1
+            prior["last_at"] = max(prior["last_at"], row["created_at"])
+
+    def refusal_day(self, day):
+        return sorted((r for r in self.refusals.values() if r["budget_day"] == day),
+                      key=lambda r: (r["created_at"], r["record_key"]))

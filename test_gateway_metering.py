@@ -1914,6 +1914,78 @@ def test_a_budget_policy_with_accounts_names_credentials_it_cannot_find():
     gateway.providers.set_account_credentials({})
 
 
+# ---- refusals are recorded (#205) -------------------------------------------
+UNBOUNDED_CI = dict(
+    builds=[{"provider": "github_actions", "project": ".github/workflows/ci.yml", "would_build": True,
+             "why": "runs on pushes"},
+            {"provider": "vercel", "project": "widget", "project_id": "prj_widget", "would_build": True,
+             "account": "vercel:team_a"},
+            {"provider": "railway", "project": "api", "would_build": False, "why": "branch turned off"}],
+    workflows=[{"path": ".github/workflows/ci.yml", "would_run": True, "jobs_without_timeout": ["test"],
+                "has_concurrency": False}])
+
+
+def test_a_refusal_is_recorded_once_with_the_builds_it_would_have_started():
+    with env():
+        fresh()
+        ledger = metering.MemoryLedger()
+        for _ in range(3):
+            result = decide(request(), ledger, caller=LANE, provide=evidence(**UNBOUNDED_CI))
+            assert result["decision"] == "DENY" and result["reason"] == "WORKFLOW_UNBOUNDED", result
+        [row] = ledger.refusal_day(metering.budget_day(NOW))
+        assert row["attempts"] == 3 and row["reason_code"] == "WORKFLOW_UNBOUNDED" and row["sha"] == SHA, row
+        assert row["resource_owner"] == OWNER.lower() and row["caller_id"] == "lane-a" and row["trigger"] == "push"
+        assert row["builds"] == [
+            {"provider": "github_actions", "project_id": ".github/workflows/ci.yml",
+             "project": ".github/workflows/ci.yml", "account": None},
+            {"provider": "vercel", "project_id": "prj_widget", "project": "widget", "account": "vercel:team_a"}], row
+        assert ledger.ledger_count(metering.budget_day(NOW), ["hosted_build"]) == 0, "a refusal is never counted"
+        summary = metering.refusal_summary(ledger.refusal_day(metering.budget_day(NOW)), [])
+        assert summary == {"total": 1, "attempts": 3, "by_reason": {"WORKFLOW_UNBOUNDED": 1},
+                           "builds_avoided": {"total": 2, "by_provider": {"github_actions": 1, "vercel": 1}},
+                           "later_allowed": 0}, summary
+
+
+def test_waits_holds_and_allows_are_not_refusals():
+    with env():
+        fresh()
+        ledger = metering.MemoryLedger()
+        assert decide(request(), ledger)["decision"] == "ALLOW"
+        assert decide(request(), ledger, provide=evidence(available=False))["decision"] == "REVERIFY_REQUIRED"
+        held = decide(request("production_merge", ref="refs/heads/main", sha="4" * 40), ledger, caller=LANE)
+        assert held["reason"] == "OWNER_REQUIRED", held
+        assert ledger.refusal_day(metering.budget_day(NOW)) == []
+
+
+def test_a_budget_refusal_later_allowed_under_a_grant_is_not_an_avoided_build():
+    with env(policy_body=policy(metered={"production_branches": ["main"], "hosted_build": {"per_day": 1},
+                                         "providers": {"vercel": {"project_ids": ["prj_widget"]}}})), \
+            patch.object(gateway, "store_ledger", return_value=metering.MemoryLedger()) as store:
+        fresh()
+        ledger = store.return_value
+        assert decide(request(sha="1" * 40), ledger)["decision"] == "ALLOW"
+        over = decide(request(sha="2" * 40), ledger)
+        assert over["reason"] == "BUDGET_EXCEEDED", over
+        day = metering.budget_day(NOW)
+        refused = gateway.budget_view(now=_CLOCK["now"])["refused"]
+        assert refused["by_reason"] == {"BUDGET_EXCEEDED": 1} and refused["builds_avoided"]["total"] == 1, refused
+        gateway.issue_grant({"action": "hosted_build", "owner": OWNER, "name": REPO, "uses": 1,
+                             "expires_minutes": 120, "reason": "ship the urgent fix today",
+                             "request_id": "req-0123456789"}, now=_CLOCK["now"])
+        assert decide(request(sha="2" * 40), ledger)["reason"] == "GRANT_APPLIED"
+        refused = gateway.budget_view(now=_CLOCK["now"])["refused"]
+        assert refused["later_allowed"] == 1 and refused["builds_avoided"]["total"] == 0, refused
+        assert len(ledger.refusal_day(day)) == 1
+
+
+def test_one_commit_refused_for_two_reasons_avoids_its_builds_once():
+    row = {"resource_owner": "o", "resource_name": "n", "sha": "a" * 40, "ref": "refs/heads/main", "attempts": 1,
+           "builds": [{"provider": "vercel", "project_id": "prj_1"}]}
+    summary = metering.refusal_summary([{**row, "reason_code": "CI_FAILED"},
+                                        {**row, "reason_code": "NOT_ON_PRODUCTION_BRANCH", "attempts": 2}], [])
+    assert summary["total"] == 2 and summary["attempts"] == 3 and summary["builds_avoided"]["total"] == 1, summary
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:
