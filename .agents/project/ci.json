@@ -23,6 +23,16 @@
       ],
       "runner": "macos",
       "timeoutMinutes": 15
+    },
+    {
+      "name": "db",
+      "command": "uv sync --frozen --quiet && P=${PGPORT:-55432} D=$(mktemp -d) && initdb -D $D/d -U postgres -A trust >/dev/null && pg_ctl -D $D/d -o \"-p $P -k $D\" -l $D/log -w start >/dev/null && createdb -h localhost -p $P -U postgres acp_test && export ACP_TEST_DATABASE_URL=postgresql://postgres@localhost:$P/acp_test && r=0 && for t in test_postgres_store.py test_migrate_db.py test_vercel_build.py; do .venv/bin/python $t || r=1; done; pg_ctl -D $D/d stop -m fast >/dev/null; rm -rf $D; exit ${r:-1}",
+      "when": [
+        "pre_merge",
+        "release"
+      ],
+      "runner": "linux",
+      "timeoutMinutes": 15
     }
   ]
 }
