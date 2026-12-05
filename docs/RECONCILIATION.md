@@ -19,9 +19,8 @@ It does not authorize a protected effect or replace a signed ACP decision.
   reported PostgreSQL. These reads do not prove authorization, database parity,
   backup recoverability, or Titan availability.
 - Bootstrap's local work is committed on `feat/issue-16-outage-safe-bootstrap`
-  (renamed from the never-pushed `codex/issue-16-outage-safe-bootstrap`), four
-  or more commits ahead of `bfef2e8`. The earlier Codex worktree candidate is on
-  `feat/acp-client-failover` at `8cd9259`. Neither is on GitHub.
+  (renamed before it was ever pushed), four or more commits ahead of `bfef2e8`.
+  An earlier candidate is on `feat/acp-client-failover` at `8cd9259`. Neither is on GitHub.
 - CUDA's primary checkout is on `main` at `850ccad`. The publication commit
   `405e692` is on `docs/site-product-pages` with no upstream; the ACP
   integration changes are on `chore/acp-endpoint-registry` at `789a4c8`.
