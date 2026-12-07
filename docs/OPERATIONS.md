@@ -89,7 +89,15 @@ The operator enrolls repositories with one command:
 ```bash
 python3 scripts/policy-admin.py enroll OWNER/NAME [OWNER/NAME ...]           # dry run
 python3 scripts/policy-admin.py enroll OWNER/NAME [OWNER/NAME ...] --apply
+python3 scripts/policy-admin.py enroll --owner LOGIN [--owner LOGIN ...] --apply   # every repository under an account
 ```
+
+`--owner` lists every repository the signed-in `gh` account can see under a user
+or organization, leaving out archived repositories and forks, and enrolls the
+ones ACP doesn't govern yet alongside any named on the command line. Governed
+repositories are re-checked for newly linked Vercel projects and otherwise left
+at their version, so rerunning it picks up new repositories without naming them.
+Enroll a fork or an archived repository by name.
 
 It needs `ACP_POLICY_SIGNING_KEY`, `ACP_POLICY_ADMIN_TOKEN` and
 `ACP_GATEWAY_TOKEN` in the environment (or the macOS Keychain); run it through a

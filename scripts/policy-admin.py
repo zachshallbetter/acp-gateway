@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """policy-admin.py -- the owner's policy and baseline changes for the Vercel deployment.
 
-    .venv/bin/python scripts/policy-admin.py enroll OWNER/NAME [OWNER/NAME ...] [--vercel PRJ ... --vercel-team TEAM]
+    .venv/bin/python scripts/policy-admin.py enroll [OWNER/NAME ...] [--owner LOGIN ...] [--vercel PRJ ... --vercel-team TEAM]
                      [--railway-project ID --railway-service ID | --railway-map FILE] [--apply]
     .venv/bin/python scripts/policy-admin.py register OWNER/NAME [OWNER/NAME ...] [--apply]
     .venv/bin/python scripts/policy-admin.py grant OWNER/NAME --checkout DIR [--ref REF] [--apply]
@@ -22,6 +22,9 @@ enroll    is how a project joins ACP: it registers each repository that isn't go
           for a site deployed from the CLI), all as one stored version. --railway-map names Railway
           services for many repositories at once. A provider not named or discovered keeps what the
           policy already meters, and a repository whose providers don't change is left as it is.
+          --owner LOGIN (a user or organization, repeatable) adds every repository the signed-in `gh`
+          account sees under it that isn't archived or a fork, so a new repository is picked up by
+          the next run without naming it; a fork or archived repository is enrolled only by name.
 
 register  puts repositories under an ACP policy. It reads production's ACP_POLICY from
           Vercel, checks that the Keychain signing key reproduces every existing signature,
@@ -764,8 +767,32 @@ def vercel_projects_by_repo() -> dict:
     return found
 
 
+def owner_repositories(owner: str) -> list:
+    """OWNER/NAME of every repository under a user or organization that the signed-in `gh` account can see,
+    leaving out archived repositories and forks."""
+    result = subprocess.run(["gh", "repo", "list", owner, "--no-archived", "--source", "--limit", "1000",
+                             "--json", "nameWithOwner"], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise SystemExit(f"error: `gh repo list {owner}` failed: {result.stderr.strip()[:300]}; "
+                         "run `gh auth status` and retry")
+    return sorted(item["nameWithOwner"] for item in json.loads(result.stdout or "[]"))
+
+
+def enroll_targets(args) -> list:
+    """The repositories named on the command line, then those discovered under each --owner, each once."""
+    seen, targets = set(), []
+    for spec in [*args.repositories, *(r for owner in args.owner for r in owner_repositories(owner))]:
+        if spec.lower() not in seen:
+            seen.add(spec.lower())
+            targets.append(spec)
+    if not targets:
+        raise SystemExit("error: name repositories as OWNER/NAME, or an account with --owner LOGIN")
+    return targets
+
+
 def cmd_enroll(args) -> int:
     """Register each repository (when it isn't yet) and meter it with the providers that build it, in one write."""
+    args.repositories = enroll_targets(args)
     rp = load_register_policy()
     key = keychain("ACP_POLICY_SIGNING_KEY")
     version, document = production_policy()
@@ -1060,7 +1087,9 @@ def main() -> int:
     bgrant.add_argument("--reason", required=True)
     bgrant.add_argument("--apply", action="store_true")
     enroll = sub.add_parser("enroll", help="register repositories and meter the providers that build them")
-    enroll.add_argument("repositories", nargs="+", metavar="OWNER/NAME")
+    enroll.add_argument("repositories", nargs="*", metavar="OWNER/NAME")
+    enroll.add_argument("--owner", action="append", default=[], metavar="LOGIN",
+                        help="also every non-archived, non-fork repository under this user or organization")
     enroll.add_argument("--vercel", action="append", default=[], metavar="PROJECT_ID")
     enroll.add_argument("--vercel-team")
     enroll.add_argument("--railway-project")

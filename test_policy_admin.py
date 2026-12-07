@@ -64,7 +64,7 @@ class RegisterTests(unittest.TestCase):
                 patch.object(admin, "keychain", return_value=key), \
                 patch.multiple(admin, **fake.patches()), \
                 patch.object(admin, "POLICY_FILE", Path(tmp) / "production.json"), redirect_stdout(out):
-            args = argparse.Namespace(repositories=list(repositories), board=[], apply=apply)
+            args = argparse.Namespace(owner=[], repositories=list(repositories), board=[], apply=apply)
             try:
                 code = admin.cmd_register(args)
             except SystemExit as exc:
@@ -343,7 +343,7 @@ class EnrollTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(admin, "keychain", return_value=KEY), \
                 patch.multiple(admin, **fake.patches()), patch.object(admin, "vercel_projects_by_repo", return_value=linked), \
                 patch.object(admin, "POLICY_FILE", Path(tmp) / "p.json"), redirect_stdout(io.StringIO()):
-            args = argparse.Namespace(repositories=["o/a", "o/b"], vercel=[], vercel_team=None, railway_project=None,
+            args = argparse.Namespace(owner=[], repositories=["o/a", "o/b"], vercel=[], vercel_team=None, railway_project=None,
                                       railway_service=[], railway_map=None, production_branch=[], apply=True)
             self.assertEqual(admin.cmd_enroll(args), 0)
         self.assertEqual(fake.writes, [("policy", 7)])
@@ -368,7 +368,7 @@ class EnrollTests(unittest.TestCase):
             with patch.object(admin, "keychain", return_value=KEY), patch.multiple(admin, **fake.patches()), \
                     patch.object(admin, "vercel_projects_by_repo", return_value={}), \
                     patch.object(admin, "POLICY_FILE", Path(tmp) / "p.json"), redirect_stdout(io.StringIO()) as out:
-                args = argparse.Namespace(repositories=["o/site", "o/a"], vercel=[], vercel_team=None,
+                args = argparse.Namespace(owner=[], repositories=["o/site", "o/a"], vercel=[], vercel_team=None,
                                           railway_project=None, railway_service=[], railway_map=str(mapping),
                                           production_branch=[], apply=True)
                 self.assertEqual(admin.cmd_enroll(args), 0)
@@ -385,10 +385,39 @@ class EnrollTests(unittest.TestCase):
         fake = FakeStore([metered])
         with patch.object(admin, "keychain", return_value=KEY), patch.multiple(admin, **fake.patches()), \
                 patch.object(admin, "vercel_projects_by_repo", return_value={}), redirect_stdout(io.StringIO()) as out:
-            args = argparse.Namespace(repositories=["o/a"], vercel=[], vercel_team=None, railway_project=None,
+            args = argparse.Namespace(owner=[], repositories=["o/a"], vercel=[], vercel_team=None, railway_project=None,
                                       railway_service=[], railway_map=None, production_branch=[], apply=False)
             self.assertEqual(admin.cmd_enroll(args), 0)
         self.assertIn("unchanged o-a v4", out.getvalue())
+
+    def test_owner_adds_its_non_archived_non_fork_repositories_once(self):
+        listed = subprocess.CompletedProcess([], 0, json.dumps([{"nameWithOwner": "o/b"}, {"nameWithOwner": "o/a"}]), "")
+        fake = FakeStore(existing())
+        with tempfile.TemporaryDirectory() as tmp, patch.object(admin, "keychain", return_value=KEY), \
+                patch.multiple(admin, **fake.patches()), patch.object(admin, "vercel_projects_by_repo", return_value={}), \
+                patch.object(admin.subprocess, "run", return_value=listed) as ran, \
+                patch.object(admin, "POLICY_FILE", Path(tmp) / "p.json"), redirect_stdout(io.StringIO()):
+            args = argparse.Namespace(owner=["o"], repositories=["O/A"], vercel=[], vercel_team=None,
+                                      railway_project=None, railway_service=[], railway_map=None,
+                                      production_branch=[], apply=True)
+            self.assertEqual(admin.cmd_enroll(args), 0)
+        command = ran.call_args.args[0]
+        self.assertEqual(command[:4], ["gh", "repo", "list", "o"])
+        self.assertIn("--no-archived", command)
+        self.assertIn("--source", command)
+        self.assertEqual(args.repositories, ["O/A", "o/b"])
+        self.assertEqual(sorted(p["policy_id"] for p in fake.patched if p.get("metered")), ["o-a", "o-b"])
+
+    def test_enroll_needs_a_repository_or_an_owner(self):
+        args = argparse.Namespace(owner=[], repositories=[])
+        with self.assertRaisesRegex(SystemExit, "--owner LOGIN"):
+            admin.cmd_enroll(args)
+
+    def test_a_failed_owner_listing_names_the_fix(self):
+        failed = subprocess.CompletedProcess([], 1, "", "HTTP 404")
+        with patch.object(admin.subprocess, "run", return_value=failed), \
+                self.assertRaisesRegex(SystemExit, "gh auth status"):
+            admin.owner_repositories("nobody")
 
     def test_vercel_output_after_a_hint_line_still_parses(self):
         printed = subprocess.CompletedProcess([], 0, '<claude-code-hint v="1" />\n{"teams": [{"id": "team_A"}]}\n', "")
@@ -396,7 +425,7 @@ class EnrollTests(unittest.TestCase):
             self.assertEqual(admin.vercel_json("teams", "ls", "--format", "json"), {"teams": [{"id": "team_A"}]})
 
     def test_explicit_projects_name_one_repository(self):
-        args = argparse.Namespace(repositories=["o/a", "o/b"], vercel=["prj_x"], vercel_team=None,
+        args = argparse.Namespace(owner=[], repositories=["o/a", "o/b"], vercel=["prj_x"], vercel_team=None,
                                   railway_project=None, railway_service=[], railway_map=None, production_branch=[],
                                   apply=False)
         with patch.object(admin, "keychain", return_value=KEY), patch.multiple(admin, **FakeStore(existing()).patches()), \
@@ -639,7 +668,7 @@ class ProtectMeterTests(unittest.TestCase):
         metered = signed({"policy_id": "o-a", "version": 4, "status": "active", "repository": {"owner": "o", "name": "a"},
                           "protected_actions": ["hosted_build", "manual_ci", "production_merge"],
                           "metered": {"production_branches": ["main"], "providers": {}}})
-        fields = dict(repositories=["o/a"], vercel=[], vercel_team=None, railway_project=None, railway_service=[],
+        fields = dict(owner=[], repositories=["o/a"], vercel=[], vercel_team=None, railway_project=None, railway_service=[],
                       railway_map=None, production_branch=[])
         with patch.object(admin, "vercel_projects_by_repo", return_value={}):
             message, fake, _ = self.run_command(admin.cmd_enroll, [metered], apply=True, **fields)
