@@ -22,9 +22,10 @@ def test_the_manifest_and_the_gateway_define_the_same_permissions():
         "github-app/manifest.json and gateway.APP_PERMISSIONS must list the same grant")
 
 
-def test_the_app_writes_only_check_runs_and_listens_to_nothing():
+def test_the_app_writes_only_check_runs_and_adoption_pull_requests_and_listens_to_nothing():
     writes = {k for k, v in MANIFEST["default_permissions"].items() if v != "read"}
-    assert writes == {"checks"}, f"the App's one write is the ACP local gate check run, not {sorted(writes)}"
+    assert writes == {"checks", "contents", "pull_requests"}, (
+        f"the App writes the ACP local gate check run and the owner's bootstrap adoption PR, not {sorted(writes)}")
     assert MANIFEST["default_permissions"]["checks"] == "write"
     assert not (APP / "checks-manifest.json").exists(), "one App on every account; no separate checks App"
     assert MANIFEST["default_events"] == [], "the gateway has no webhook endpoint"
@@ -71,9 +72,9 @@ def test_a_user_installation_is_not_missing_organization_permissions():
 
 
 def test_a_broader_grant_than_read_is_excess_even_when_read_is_needed():
-    grant = dict(gateway.APP_PERMISSIONS, contents="write")
+    grant = dict(gateway.APP_PERMISSIONS, issues="write")
     drift = gateway.permission_drift(grant, "Organization")
-    assert drift["permissions_missing"] == [] and drift["permissions_excess"] == ["contents"], drift
+    assert drift["permissions_missing"] == [] and drift["permissions_excess"] == ["issues"], drift
 
 
 def test_each_installation_reports_its_drift():

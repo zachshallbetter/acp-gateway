@@ -345,16 +345,16 @@ class PostgresStoreTests(unittest.TestCase):
     def test_runtime_accepts_only_additive_newer_migrations(self):
         with psycopg.connect(DSN) as connection:
             connection.execute("INSERT INTO schema_migrations (version, checksum, applied_at, additive) "
-                               "VALUES (17, %s, CURRENT_TIMESTAMP, true)", ("a" * 64,))
+                               "VALUES (18, %s, CURRENT_TIMESTAMP, true)", ("a" * 64,))
         try:
             postgres_store.validate_schema()             # a newer, additive migration: still runs
             with psycopg.connect(DSN) as connection:
-                connection.execute("UPDATE schema_migrations SET additive = false WHERE version = 17")
+                connection.execute("UPDATE schema_migrations SET additive = false WHERE version = 18")
             with self.assertRaises(postgres_store.StorageError):
                 postgres_store.validate_schema()         # not additive: refuses
         finally:
             with psycopg.connect(DSN) as connection:
-                connection.execute("DELETE FROM schema_migrations WHERE version = 17")
+                connection.execute("DELETE FROM schema_migrations WHERE version = 18")
         postgres_store.validate_schema()
 
     def test_applied_migration_records_whether_it_is_additive(self):
@@ -521,6 +521,44 @@ class PostgresStoreTests(unittest.TestCase):
                 connection.execute("DELETE FROM ci_reports")
                 connection.execute("ALTER TABLE ci_reports ENABLE TRIGGER ci_reports_append_only")
 
+    def test_enrollment_rows_record_decisions_and_lease_adoptions(self):
+        t = 1_800_000_000.0
+        try:
+            with postgres_store.transaction() as store:
+                self.assertEqual(store.enrollment_count(), 0)
+                row, new = store.enrollment_seen("Example-Org/Widget", "main", t)
+                self.assertTrue(new)
+                self.assertEqual((row["resource_owner"], row["repository"], row["decision"], row["first_seen"]),
+                                 ("example-org", "Example-Org/Widget", "none", t))
+                row, new = store.enrollment_seen("Example-Org/Widget", "trunk", t + 5)
+                self.assertFalse(new, "a repository is recorded once")
+                self.assertEqual((row["default_branch"], row["first_seen"]), ("trunk", t))
+                snoozed = store.enrollment_update("example-org/widget", {"decision": "later",
+                                                                        "snoozed_until": t + 60}, t + 1)
+                self.assertEqual((snoozed["decision"], snoozed["snoozed_until"]), ("later", t + 60))
+                with self.assertRaises(postgres_store.StorageError):
+                    store.enrollment_update("example-org/widget", {"repository": "x/y"}, t)
+                store.enrollment_update("Example-Org/Widget", {"decision": "none", "snoozed_until": None,
+                                                              "adopt_state": "queued", "attempts": 0}, t + 2)
+                self.assertEqual([r["repository"] for r in store.enrollment_queued()], ["Example-Org/Widget"])
+                self.assertTrue(store.enrollment_claim("Example-Org/Widget", "titan-1", t + 3, t + 100))
+                self.assertFalse(store.enrollment_claim("Example-Org/Widget", "titan-2", t + 3, t + 100))
+                store.enrollment_requeue_expired(t + 200)
+                self.assertEqual(store.enrollment_get("example-org/widget")["adopt_state"], "queued")
+                for attempt in range(2):
+                    store.enrollment_claim("Example-Org/Widget", "titan-1", t + 300 + attempt * 200,
+                                           t + 400 + attempt * 200)
+                    store.enrollment_requeue_expired(t + 450 + attempt * 200)
+                failed = store.enrollment_get("Example-Org/Widget")
+                self.assertEqual((failed["adopt_state"], failed["attempts"]), ("failed", 3))
+                done = store.enrollment_update("Example-Org/Widget", {"adopt_state": "pr_open", "pr_number": 7,
+                                                                     "pr_url": "https://github.com/e/w/pull/7"}, t + 900)
+                self.assertEqual((done["pr_number"], done["updated_at"]), (7, t + 900))
+                self.assertIsNone(store.enrollment_update("example-org/missing", {"decision": "never"}, t))
+        finally:
+            with psycopg.connect(DSN) as connection:
+                connection.execute("DELETE FROM enrollment_repositories")
+
     def test_ci_jobs_queue_claim_supersede_requeue_and_finish(self):
         base = {"resource_owner": "example-org", "resource_name": "widget", "ref": "refs/heads/feature",
                 "tree_sha": "b" * 40, "command": "make test", "runner": "linux", "requires": ["docker"],
@@ -593,7 +631,7 @@ class PostgresStoreTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
-        self.assertEqual([version for version, *_ in migration_files()], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+        self.assertEqual([version for version, *_ in migration_files()], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17])
         postgres_store.validate_schema()
 
 

@@ -1078,6 +1078,82 @@ class PostgresStore:
             (_timestamp(since),)).fetchall()
         return [self._ci_job_row(r) for r in rows]
 
+    # ---------------------------------------------------------- enrollment offers
+
+    _ENROLLMENT_COLUMNS = ("resource_owner", "resource_name", "repository", "default_branch", "first_seen", "decision",
+                           "snoozed_until", "adopt_state", "adopt_detail", "claimed_by", "lease_until", "attempts",
+                           "pr_number", "pr_url", "updated_at")
+    _ENROLLMENT_TIMES = ("first_seen", "snoozed_until", "lease_until", "updated_at")
+    ENROLLMENT_UPDATABLE = frozenset({"decision", "snoozed_until", "adopt_state", "adopt_detail", "claimed_by",
+                                      "lease_until", "attempts", "pr_number", "pr_url"})
+
+    def _enrollment_row(self, row):
+        if row is None:
+            return None
+        out = dict(row)
+        for column in self._ENROLLMENT_TIMES:
+            out[column] = _epoch(out[column]) if out[column] is not None else None
+        return out
+
+    def enrollment_seen(self, repository, default_branch, now):
+        """Record an ungoverned repository the App can see: (row, True) the first time, (row, False) after."""
+        owner, name = repository.lower().split("/", 1)
+        stamp = _timestamp(now)
+        row = self.connection.execute(
+            "INSERT INTO enrollment_repositories (resource_owner, resource_name, repository, default_branch, "
+            "first_seen, updated_at) VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (resource_owner, resource_name) DO "
+            "UPDATE SET repository = EXCLUDED.repository, default_branch = EXCLUDED.default_branch "
+            "RETURNING " + ", ".join(self._ENROLLMENT_COLUMNS) + ", (xmax = 0) AS inserted",
+            (owner, name, repository, default_branch, stamp, stamp)).fetchone()
+        inserted = row.pop("inserted")
+        return self._enrollment_row(row), inserted
+
+    def enrollment_count(self):
+        return self.connection.execute("SELECT count(*) AS n FROM enrollment_repositories").fetchone()["n"]
+
+    def enrollment_get(self, repository):
+        owner, name = repository.lower().split("/", 1)
+        return self._enrollment_row(self.connection.execute(
+            "SELECT " + ", ".join(self._ENROLLMENT_COLUMNS) + " FROM enrollment_repositories WHERE resource_owner=%s "
+            "AND resource_name=%s", (owner, name)).fetchone())
+
+    def enrollment_update(self, repository, fields, now):
+        """Set some of ENROLLMENT_UPDATABLE on one repository's row; the updated row, or None when there is none."""
+        if not fields or set(fields) - self.ENROLLMENT_UPDATABLE:
+            raise StorageError("unsupported enrollment field")
+        owner, name = repository.lower().split("/", 1)
+        columns = sorted(fields)
+        values = [_timestamp(fields[c]) if c in self._ENROLLMENT_TIMES and fields[c] is not None else fields[c]
+                  for c in columns]
+        return self._enrollment_row(self.connection.execute(
+            "UPDATE enrollment_repositories SET " + ", ".join(f"{c}=%s" for c in columns) + ", updated_at=%s "
+            "WHERE resource_owner=%s AND resource_name=%s RETURNING " + ", ".join(self._ENROLLMENT_COLUMNS),
+            (*values, _timestamp(now), owner, name)).fetchone())
+
+    def enrollment_requeue_expired(self, now, max_attempts=3):
+        """Claimed adoptions whose lease ran out go back to the queue, or fail after max_attempts."""
+        stamp = _timestamp(now)
+        self.connection.execute(
+            "UPDATE enrollment_repositories SET adopt_state='failed', adopt_detail='The runner stopped answering "
+            "three times.', claimed_by=NULL, lease_until=NULL, updated_at=%s WHERE adopt_state='claimed' AND "
+            "lease_until < %s AND attempts >= %s", (stamp, stamp, max_attempts))
+        self.connection.execute(
+            "UPDATE enrollment_repositories SET adopt_state='queued', claimed_by=NULL, lease_until=NULL, "
+            "updated_at=%s WHERE adopt_state='claimed' AND lease_until < %s", (stamp, stamp))
+
+    def enrollment_queued(self, limit=50):
+        rows = self.connection.execute(
+            "SELECT " + ", ".join(self._ENROLLMENT_COLUMNS) + " FROM enrollment_repositories WHERE adopt_state='queued' "
+            "ORDER BY updated_at, resource_owner, resource_name LIMIT %s FOR UPDATE SKIP LOCKED", (limit,)).fetchall()
+        return [self._enrollment_row(r) for r in rows]
+
+    def enrollment_claim(self, repository, caller_id, now, lease_until):
+        owner, name = repository.lower().split("/", 1)
+        return self.connection.execute(
+            "UPDATE enrollment_repositories SET adopt_state='claimed', claimed_by=%s, attempts=attempts+1, "
+            "lease_until=%s, updated_at=%s WHERE resource_owner=%s AND resource_name=%s AND adopt_state='queued'",
+            (caller_id, _timestamp(lease_until), _timestamp(now), owner, name)).rowcount == 1
+
     _CI_LOG_COLUMNS = ("record_key", "resource_owner", "resource_name", "url", "stored_sha256", "stored_bytes",
                        "raw_bytes", "redactions", "uploaded_at", "expires_at")
 

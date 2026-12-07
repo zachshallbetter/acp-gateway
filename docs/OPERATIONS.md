@@ -150,6 +150,53 @@ What else a repository needs:
 | A caller credential for its agents (`coordinator` or `lane`) | `policy-admin.py caller`, kept in a secret store, never in a repository file |
 | A board binding, if the project reads a board through ACP | the `boards` field of its policy; see [BOARDS.md](BOARDS.md#binding-a-board-to-a-resource) |
 
+
+## Enrollment offers
+
+`GET /internal/enrollment` (admin; ACP Console's Repositories screen) lists every
+repository the GitHub App's installations can see, archived repositories and forks
+left out, each with a state:
+
+| State | Means | The owner can |
+|---|---|---|
+| `GOVERNED` | A policy names it. | — |
+| `CARRIES_CLIENT` | It has `.agents/acp/VERSION`; ACP enrolls it on its first request. | Add: enroll now |
+| `NOT_SET_UP` | No ACP client. | Add, Not now, Never |
+| `ADOPTING` | A runner is preparing the bootstrap pull request. | — |
+| `PR_OPEN` | The pull request is open; merging it makes the repository `CARRIES_CLIENT`. | — |
+| `ADOPT_FAILED` | `detail` says why. | Add: try again |
+| `SNOOZED` / `DECLINED` | The owner chose Not now (7 days) or Never. | Ask again, Add |
+
+The first time ACP lists a repository no policy governs it records it and emits
+`REPOSITORY_DISCOVERED`, which goes to `ACP_SECURITY_WEBHOOK_URL` and the event feed;
+the very first listing records what already exists without announcing each one.
+GitHub is read before the request's database transaction, and a list is reused
+for 60 seconds unless `?refresh=1`.
+
+`POST /internal/enrollment {repository, decision}` (admin) takes `add`, `later`,
+`never` or `ask`. Add on a repository without the client queues an adoption:
+
+1. A runner (`policy-admin.py caller NAME --kind runner`, covering the repository)
+   claims it with `POST /internal/enrollment/claim {}` and gets the repository, its
+   default branch, `base_sha`, the newest recorded bootstrap release
+   (`client_releases.json`) and `init_args`. The lease is 20 minutes; a lost lease
+   requeues it, and a third loss fails it.
+2. The runner checks out `base_sha`, fetches and verifies that release, runs
+   `python3 <release>/.agents/bootstrap/scripts/init-project.py <init_args> --output <checkout>`
+   and sends every file the installer added or changed to
+   `POST /internal/enrollment/result {repository, base_sha, bootstrap_version, files}`
+   (`files`: up to 400 `{path, mode, content_base64}`, 4 MB in all), or
+   `{repository, failed}` with why it couldn't.
+3. ACP commits the files on top of `base_sha` to `acp/bootstrap` with the App's own
+   token (moving the branch an earlier attempt left) and opens its pull request, or
+   reuses the open one, and emits `ADOPTION_PR_OPENED`. The runner never holds a
+   write credential. Paths are repository-relative, never absolute, never `..`, never
+   inside `.git`.
+
+This needs the App's `contents` and `pull_requests` write permissions
+([GITHUB_APP.md](GITHUB_APP.md)); until an installation accepts them, Add fails with
+`ADOPT_FAILED` naming it.
+
 ## Migrations
 
 `migrations/NNNN_name.sql` are applied in order by `scripts/migrate-db.py` under

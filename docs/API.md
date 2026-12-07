@@ -83,9 +83,12 @@ See [BOARDS.md](BOARDS.md).
 | `GET /internal/documents/<policy\|callers\|budget>` | The current signed document and its stored version. |
 | `POST /internal/documents` | Store the next version of a signed document. It takes effect without a redeploy. |
 | `POST /internal/budget/grant` | Issue an owner grant past a budget or for production. |
+| `GET /internal/enrollment[?refresh=1]` | Every repository the GitHub App can see: `GOVERNED`, or `NOT_SET_UP`, `CARRIES_CLIENT`, `ADOPT_FAILED`, `ADOPTING`, `PR_OPEN`, `SNOOZED`, `DECLINED`. Reused for 60 seconds unless refreshed. See [OPERATIONS.md](OPERATIONS.md#enrollment-offers). |
+| `POST /internal/enrollment` | `{repository, decision}`: `add`, `later` (7 days), `never` or `ask`. Answers the repository's updated row. |
 
-A runner credential reaches only `POST /internal/ci-jobs/claim`,
-`POST /internal/ci-report`, `GET /internal/ci-results` and `POST /internal/ci-logs`.
+A runner credential reaches only `POST /internal/ci-jobs/claim`, `POST /internal/ci-jobs/state`,
+`POST /internal/ci-report`, `GET /internal/ci-results`, `POST /internal/ci-logs`,
+`POST /internal/enrollment/claim` and `POST /internal/enrollment/result`.
 
 ## Errors
 

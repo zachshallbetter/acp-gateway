@@ -1461,7 +1461,7 @@ class MemoryLedger:
 
     def __init__(self):
         self.rows, self.grants, self.leases, self.ci_reports, self.ci_jobs = {}, {}, {}, {}, {}
-        self.ci_logs, self.refusals = {}, {}
+        self.ci_logs, self.refusals, self.enrollment = {}, {}, {}
 
     def ledger_get(self, key):
         return self.rows.get(key)
@@ -1559,6 +1559,59 @@ class MemoryLedger:
 
     def ci_jobs_since(self, since):
         return [dict(j) for j in self.ci_jobs.values() if j["created_at"] >= since]
+
+    ENROLLMENT_UPDATABLE = frozenset({"decision", "snoozed_until", "adopt_state", "adopt_detail", "claimed_by",
+                                      "lease_until", "attempts", "pr_number", "pr_url"})
+
+    def enrollment_seen(self, repository, default_branch, now):
+        key = repository.lower()
+        inserted = key not in self.enrollment
+        if inserted:
+            owner, name = key.split("/", 1)
+            self.enrollment[key] = {"resource_owner": owner, "resource_name": name, "first_seen": now,
+                                    "decision": "none", "snoozed_until": None, "adopt_state": None,
+                                    "adopt_detail": None, "claimed_by": None, "lease_until": None, "attempts": 0,
+                                    "pr_number": None, "pr_url": None, "updated_at": now}
+        self.enrollment[key].update(repository=repository, default_branch=default_branch)
+        return dict(self.enrollment[key]), inserted
+
+    def enrollment_count(self):
+        return len(self.enrollment)
+
+    def enrollment_get(self, repository):
+        row = self.enrollment.get(repository.lower())
+        return dict(row) if row else None
+
+    def enrollment_update(self, repository, fields, now):
+        if not fields or set(fields) - self.ENROLLMENT_UPDATABLE:
+            raise ValueError("unsupported enrollment field")
+        row = self.enrollment.get(repository.lower())
+        if row is None:
+            return None
+        row.update(fields, updated_at=now)
+        return dict(row)
+
+    def enrollment_requeue_expired(self, now, max_attempts=3):
+        for row in self.enrollment.values():
+            if row["adopt_state"] == "claimed" and row["lease_until"] is not None and row["lease_until"] < now:
+                if row["attempts"] >= max_attempts:
+                    row.update(adopt_state="failed", adopt_detail="The runner stopped answering three times.",
+                               claimed_by=None, lease_until=None, updated_at=now)
+                else:
+                    row.update(adopt_state="queued", claimed_by=None, lease_until=None, updated_at=now)
+
+    def enrollment_queued(self, limit=50):
+        rows = sorted((r for r in self.enrollment.values() if r["adopt_state"] == "queued"),
+                      key=lambda r: (r["updated_at"], r["resource_owner"], r["resource_name"]))
+        return [dict(r) for r in rows[:limit]]
+
+    def enrollment_claim(self, repository, caller_id, now, lease_until):
+        row = self.enrollment.get(repository.lower())
+        if not row or row["adopt_state"] != "queued":
+            return False
+        row.update(adopt_state="claimed", claimed_by=caller_id, attempts=row["attempts"] + 1,
+                   lease_until=lease_until, updated_at=now)
+        return True
 
     def ci_log_get(self, key):
         row = self.ci_logs.get(key)

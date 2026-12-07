@@ -17,7 +17,7 @@ Three design rules shape the whole file:
      is allowed -- it never disables enforcement. See authorize().
 """
 from __future__ import annotations
-import base64, contextlib, copy, hashlib, hmac, http.server, json, logging, os, re, shlex, stat, subprocess, sys, tempfile, threading, time
+import base64, binascii, contextlib, copy, hashlib, hmac, http.server, json, logging, os, re, shlex, stat, subprocess, sys, tempfile, threading, time
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
@@ -314,6 +314,374 @@ def auto_enroll(owner, name, now=None):
     return text, None
 
 
+# ---------------------------------------------------------------- enrollment offers
+
+# Every repository the GitHub App can see is listed for the owner with one of these states (GET /internal/enrollment).
+# A repository that needs a decision comes first.
+ENROLLMENT_STATES = ("NOT_SET_UP", "CARRIES_CLIENT", "ADOPT_FAILED", "ADOPTING", "PR_OPEN", "SNOOZED", "DECLINED",
+                     "GOVERNED")
+ENROLLMENT_DECISIONS = ("add", "later", "never", "ask")
+ENROLLMENT_SNOOZE_SECONDS = 7 * 86400
+ENROLLMENT_VIEW_TTL = 60             # seconds one host reuses the list it built
+ENROLLMENT_MAX_PAGES = 10            # 1,000 repositories per installation
+MARKER_TTL = 600                     # seconds a repository's ENROLL_MARKER answer is reused
+ADOPT_LEASE_SECONDS = 20 * 60
+ADOPT_BRANCH = "acp/bootstrap"
+ADOPT_MAX_FILES = 400
+ADOPT_MAX_BODY = 4 * 1024 * 1024     # under Vercel's 4.5 MB request limit
+ADOPT_PATH_RE = re.compile(r"\A(?!/)(?!.*(?:\A|/)\.\.?(?:/|\Z))(?!(?:.*/)?\.git(?:/|\Z))[^\x00-\x1f\\]{1,255}\Z")
+_MARKERS, _ENROLLMENT_VIEW = {}, {"at": None, "value": None}
+
+
+def repo_write(owner, path, body, method="POST"):
+    """One GitHub write with the owner's installation token (the App's contents and pull-request permissions)."""
+    token, _ = owner_token(owner)
+    request = Request("https://api.github.com" + path, method=method, data=json.dumps(body).encode(), headers={
+        "Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json", "User-Agent": "acp-gateway"})
+    with urlopen(request, timeout=20) as response:
+        return json.load(response)
+
+
+def carries_client(owner, name, branch, now):
+    """(True | False | None, detail): whether the repository has ENROLL_MARKER on `branch`; None when unknown."""
+    key = (f"{owner}/{name}".lower(), branch)
+    cached = _MARKERS.get(key)
+    if cached and now - cached["at"] < MARKER_TTL:
+        return cached["has"], cached["detail"]
+    try:
+        repo_api(owner, f"/repos/{owner}/{name}/contents/{ENROLL_MARKER}?ref={quote(branch, safe='')}")
+        has, detail = True, f"Carries {ENROLL_MARKER} on {branch}; ACP enrolls it on its first request"
+    except HTTPError as exc:
+        has, detail = (False, f"No {ENROLL_MARKER} on {branch}") if exc.code == 404 else \
+            (None, f"GitHub did not return {ENROLL_MARKER}: HTTP {exc.code}")
+    except (OSError, ValueError, TargetError, UpstreamError) as exc:
+        has, detail = None, f"GitHub did not return {ENROLL_MARKER}: {str(exc)[:120]}"
+    _MARKERS[key] = {"at": now, "has": has, "detail": detail}
+    return has, detail
+
+
+def installation_repositories(login):
+    """Every repository the App's installation on `login` can see (GET /installation/repositories)."""
+    found = []
+    for page in range(1, ENROLLMENT_MAX_PAGES + 1):
+        batch = repo_api(login, f"/installation/repositories?per_page=100&page={page}")
+        repos = batch.get("repositories") if isinstance(batch, dict) else None
+        if not isinstance(repos, list):
+            raise ValueError("GitHub's installation repository list did not have the documented shape")
+        found.extend(repos)
+        if len(repos) < 100:
+            break
+    return found
+
+
+def enrollment_entry(stored, now):
+    """One repository as GET /internal/enrollment lists it, from its stored row."""
+    owner, name = stored["repository"].split("/", 1)
+    entry = {"repository": stored["repository"], "default_branch": stored["default_branch"],
+             "first_seen": iso(stored["first_seen"]) if stored.get("first_seen") is not None else None,
+             "policy_id": None, "pull_request": None, "job_id": None, "snoozed_until": None, "detail": None}
+    adopt = stored.get("adopt_state")
+    if stored["decision"] == "never":
+        return {**entry, "state": "DECLINED", "detail": "The owner chose Never"}
+    if stored["decision"] == "later" and (stored.get("snoozed_until") or 0) > now:
+        return {**entry, "state": "SNOOZED", "snoozed_until": iso(stored["snoozed_until"])}
+    if adopt in ("queued", "claimed"):
+        return {**entry, "state": "ADOPTING", "job_id": stored["repository"].lower(),
+                "detail": "Waiting for a runner" if adopt == "queued" else "A runner is preparing the pull request"}
+    if adopt == "failed":
+        return {**entry, "state": "ADOPT_FAILED", "detail": stored.get("adopt_detail")}
+    has, detail = carries_client(owner, name, stored["default_branch"], now)
+    if has:
+        return {**entry, "state": "CARRIES_CLIENT", "detail": detail}
+    if adopt == "pr_open":
+        return {**entry, "state": "PR_OPEN", "pull_request": {"number": stored["pr_number"], "url": stored["pr_url"]},
+                "detail": "Merge the pull request; ACP enrolls the repository on its first request after"}
+    return {**entry, "state": "NOT_SET_UP", "detail": detail}
+
+
+def _governed(registry):
+    return {f"{r['policy']['repository']['owner']}/{r['policy']['repository']['name']}".lower(): r["policy"]["policy_id"]
+            for r in registry["policies"].values()}
+
+
+def enrollment_listing(now=None):
+    """The GitHub half of the enrollment list, read before any database work: every repository each App
+    installation can see, with ENROLL_MARKER read (and cached) for each one no policy governs."""
+    now = time.time() if now is None else now
+    registry = policy_registry()
+    if registry["error"]:
+        raise UpstreamError(503, "POLICY_INVALID", registry["error"],
+                            remedy="Fix the policy document; enrollment is measured against it.")
+    governed = _governed(registry)
+    repos, errors = [], []
+    for installation in installations():
+        login = installation.get("login")
+        if not login:
+            continue
+        try:
+            listed = installation_repositories(login)
+        except (OSError, ValueError, TargetError, UpstreamError) as exc:
+            errors.append({"owner": login, "detail": f"could not list its repositories: {str(exc)[:160]}"})
+            continue
+        for repo in listed:
+            full, branch = repo.get("full_name"), repo.get("default_branch")
+            if not (isinstance(full, str) and REPO_PATTERN_RE.match(full) and "*" not in full
+                    and isinstance(branch, str) and branch):
+                errors.append({"owner": login, "detail": "GitHub listed a repository without a name or default branch"})
+                continue
+            if repo.get("archived") or repo.get("fork"):
+                continue
+            repos.append({"repository": full, "default_branch": branch, "policy_id": governed.get(full.lower())})
+            if full.lower() not in governed:
+                carries_client(*full.split("/", 1), branch, now)
+    return {"repositories": repos, "errors": errors}
+
+
+def enrollment_view_cached(now):
+    return _ENROLLMENT_VIEW["at"] is not None and now - _ENROLLMENT_VIEW["at"] < ENROLLMENT_VIEW_TTL
+
+
+def enrollment_view(ledger, listing=None, now=None, refresh=False):
+    """GET /internal/enrollment: every repository the App can see, governed or with what it needs from the owner.
+
+    An ungoverned repository is stored the first time it is seen and sends REPOSITORY_DISCOVERED, except on the
+    very first listing, which records what already exists without announcing each one."""
+    now = time.time() if now is None else now
+    if ledger is None:
+        raise TargetError(503, "REPORT_STORE_UNAVAILABLE", "This ACP deployment has no shared store.")
+    if not refresh and enrollment_view_cached(now):
+        return _ENROLLMENT_VIEW["value"]
+    listing = enrollment_listing(now) if listing is None else listing
+    seeding = ledger.enrollment_count() == 0
+    rows = []
+    for repo in listing["repositories"]:
+        if repo["policy_id"]:
+            rows.append({"repository": repo["repository"], "state": "GOVERNED", "default_branch": repo["default_branch"],
+                         "first_seen": None, "policy_id": repo["policy_id"], "pull_request": None, "job_id": None,
+                         "snoozed_until": None, "detail": None})
+            continue
+        stored, new = ledger.enrollment_seen(repo["repository"], repo["default_branch"], now)
+        entry = enrollment_entry(stored, now)
+        if new and not seeding:
+            emit_event("REPOSITORY_DISCOVERED", now=now, repository=repo["repository"], state=entry["state"])
+        rows.append(entry)
+    rows.sort(key=lambda r: (ENROLLMENT_STATES.index(r["state"]), r["repository"].lower()))
+    value = {"repositories": rows,
+             "summary": {state: sum(1 for r in rows if r["state"] == state) for state in ENROLLMENT_STATES},
+             "errors": listing["errors"], "checked_at": iso(now)}
+    _ENROLLMENT_VIEW.update(at=now, value=value)
+    return value
+
+
+def _enrollment_repository(body, allowed):
+    if not isinstance(body, dict) or set(body) - allowed or "repository" not in body:
+        raise TargetError(400, "INVALID_REQUEST", f"Send {{{', '.join(sorted(allowed))}}}.")
+    repository = body["repository"]
+    if not (isinstance(repository, str) and REPO_PATTERN_RE.match(repository) and "*" not in repository):
+        raise TargetError(400, "INVALID_REQUEST", "repository is OWNER/NAME.", field="repository")
+    return repository
+
+
+def enrollment_decide(body, handler, ledger, now=None):
+    """POST /internal/enrollment {repository, decision}: the owner's Add, Not now, Never, or Ask again."""
+    now = time.time() if now is None else now
+    if not admin_authorized(handler):
+        raise TargetError(403, "ADMIN_REQUIRED", "Enrollment decisions need the administrative credential.",
+                          remedy="Decide in ACP Console, which sends the owner's credential.")
+    repository = _enrollment_repository(body, {"repository", "decision"})
+    decision = body.get("decision")
+    if decision not in ENROLLMENT_DECISIONS:
+        raise TargetError(400, "INVALID_REQUEST", "decision is add, later, never or ask.", field="decision")
+    if ledger is None:
+        raise TargetError(503, "REPORT_STORE_UNAVAILABLE", "This ACP deployment has no shared store.")
+    registry = policy_registry()
+    policy_id = _governed(registry).get(repository.lower()) if registry["error"] is None else None
+    if policy_id:
+        raise TargetError(409, "ALREADY_GOVERNED", f"{repository} is already governed by {policy_id}.",
+                          remedy="Nothing to decide; it appears as GOVERNED in the list.")
+    stored = ledger.enrollment_get(repository)
+    if stored is None:
+        raise TargetError(404, "REPOSITORY_NOT_LISTED", f"ACP has not listed {repository}.",
+                          remedy="ACP lists only repositories its GitHub App can see; refresh the list first.")
+    repository = stored["repository"]
+    state = enrollment_entry(stored, now)["state"]
+    owner, name = repository.split("/", 1)
+    if decision == "add" and state == "CARRIES_CLIENT":
+        _ENROLL_SKIPPED.pop(repository.lower(), None)
+        text, why = auto_enroll(owner, name, now)
+        if text is None:
+            raise TargetError(409, "ENROLL_REFUSED", f"ACP did not enroll {repository}: {why}.",
+                              remedy="Fix what the detail names and choose Add again.")
+        _ENROLLMENT_VIEW.update(at=None)
+        policy = match_policy(load_policies(text, "enrollment"), {"owner": owner, "name": name})
+        return {**enrollment_entry(stored, now), "state": "GOVERNED", "detail": None,
+                "policy_id": (policy or {}).get("policy", {}).get("policy_id")}
+    if decision == "add" and state in ("ADOPTING", "PR_OPEN"):
+        return enrollment_entry(stored, now)
+    fields = {"add": {"decision": "none", "snoozed_until": None, "adopt_state": "queued", "adopt_detail": None,
+                      "claimed_by": None, "lease_until": None, "attempts": 0},
+              "later": {"decision": "later", "snoozed_until": now + ENROLLMENT_SNOOZE_SECONDS},
+              "never": {"decision": "never", "snoozed_until": None},
+              "ask": {"decision": "none", "snoozed_until": None}}[decision]
+    updated = ledger.enrollment_update(repository, fields, now)
+    _ENROLLMENT_VIEW.update(at=None)
+    emit_event("ENROLLMENT_DECIDED", now=now, repository=repository, decision=decision)
+    return enrollment_entry(updated, now)
+
+
+def _require_runner(caller, what):
+    if not caller or caller.get("kind") != "runner":
+        raise TargetError(403, "RUNNER_REQUIRED", f"Only a runner credential {what}.",
+                          remedy="The owner issues one: scripts/policy-admin.py caller NAME --kind runner --label linux.")
+
+
+def init_project_id(name):
+    """The bootstrap project id for a repository name: lowercase letters, digits and single hyphens."""
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    return slug or "project"
+
+
+def claim_adoption(body, caller, now, ledger):
+    """POST /internal/enrollment/claim: a runner takes the oldest queued adoption in a repository it covers.
+
+    The runner checks out `base_sha`, fetches and verifies the bootstrap release `bootstrap_version`, runs
+    `python3 <release>/.agents/bootstrap/scripts/init-project.py <init_args> --output <checkout>`, and sends every
+    file the installer added or changed to POST /internal/enrollment/result."""
+    _require_runner(caller, "claims adoptions")
+    if not isinstance(body, dict) or body:
+        raise TargetError(400, "INVALID_REQUEST", "Send {}.")
+    if ledger is None:
+        raise TargetError(503, "REPORT_STORE_UNAVAILABLE", "This ACP deployment has no shared store.")
+    versions = release_versions()
+    if not versions:
+        raise UpstreamError(503, "RELEASES_UNAVAILABLE", "ACP has no recorded bootstrap release to install.",
+                            remedy="Record releases in client_releases.json and redeploy.")
+    ledger.enrollment_requeue_expired(now)
+    for row in ledger.enrollment_queued():
+        owner, name = row["repository"].split("/", 1)
+        if not caller_covers(caller, owner, name):
+            continue
+        try:
+            base = repo_api(owner, f"/repos/{owner}/{name}/commits/{quote(row['default_branch'], safe='')}")
+        except (OSError, ValueError, TargetError, UpstreamError):
+            continue                                         # left queued; the next claim tries again
+        base_sha = base.get("sha") if isinstance(base, dict) else None
+        if not (isinstance(base_sha, str) and re.fullmatch(r"[0-9a-f]{40}", base_sha)):
+            continue
+        lease = now + ADOPT_LEASE_SECONDS
+        if ledger.enrollment_claim(row["repository"], caller["id"], now, lease):
+            return {"adoption": {"repository": row["repository"], "default_branch": row["default_branch"],
+                                 "base_sha": base_sha, "bootstrap_version": versions[-1],
+                                 "init_args": ["--mode", "existing", "--name", name, "--id", init_project_id(name),
+                                               "--acp-repository", row["repository"]]},
+                    "lease_until": iso(lease)}
+    return {"adoption": None}
+
+
+def adoption_files(files):
+    """Validated [(path, mode, bytes)] from a runner's result, or a 400 naming the first problem."""
+    if not isinstance(files, list) or not 1 <= len(files) <= ADOPT_MAX_FILES:
+        raise TargetError(400, "INVALID_REQUEST", f"files lists 1 to {ADOPT_MAX_FILES} files.", field="files")
+    out, seen = [], set()
+    for item in files:
+        if not isinstance(item, dict) or set(item) != {"path", "mode", "content_base64"}:
+            raise TargetError(400, "INVALID_REQUEST", "Each file is {path, mode, content_base64}.", field="files")
+        path, mode = item["path"], item["mode"]
+        if not (isinstance(path, str) and ADOPT_PATH_RE.match(path)) or path in seen:
+            raise TargetError(400, "INVALID_REQUEST", f"{str(path)[:80]!r} is not a repository-relative file path.",
+                              field="files")
+        if mode not in ("100644", "100755"):
+            raise TargetError(400, "INVALID_REQUEST", "mode is 100644 or 100755.", field="files")
+        try:
+            content = base64.b64decode(item["content_base64"], validate=True)
+        except (TypeError, ValueError, binascii.Error):
+            raise TargetError(400, "INVALID_REQUEST", f"{path}: content_base64 is not base64.", field="files")
+        seen.add(path)
+        out.append((path, mode, content))
+    return out
+
+
+def open_adoption_pr(owner, name, branch, base_sha, version, files):
+    """Commit the files on top of base_sha to ADOPT_BRANCH and open (or reuse) its pull request: (number, url)."""
+    base = repo_api(owner, f"/repos/{owner}/{name}/git/commits/{base_sha}")
+    entries = []
+    for path, mode, content in files:
+        try:
+            entries.append({"path": path, "mode": mode, "type": "blob", "content": content.decode("utf-8")})
+        except UnicodeDecodeError:
+            blob = repo_write(owner, f"/repos/{owner}/{name}/git/blobs",
+                              {"content": base64.b64encode(content).decode(), "encoding": "base64"})
+            entries.append({"path": path, "mode": mode, "type": "blob", "sha": blob["sha"]})
+    tree = repo_write(owner, f"/repos/{owner}/{name}/git/trees", {"base_tree": base["tree"]["sha"], "tree": entries})
+    commit = repo_write(owner, f"/repos/{owner}/{name}/git/commits",
+                        {"message": f"Install formal-project-bootstrap {version}", "tree": tree["sha"],
+                         "parents": [base_sha]})
+    try:
+        repo_write(owner, f"/repos/{owner}/{name}/git/refs", {"ref": f"refs/heads/{ADOPT_BRANCH}", "sha": commit["sha"]})
+    except HTTPError as exc:
+        if exc.code != 422:                                  # 422: the branch exists from an earlier attempt
+            raise
+        repo_write(owner, f"/repos/{owner}/{name}/git/refs/heads/{ADOPT_BRANCH}",
+                   {"sha": commit["sha"], "force": True}, method="PATCH")
+    head = f"{owner}:{ADOPT_BRANCH}"
+    open_prs = repo_api(owner, f"/repos/{owner}/{name}/pulls?state=open&head={quote(head, safe='')}")
+    if isinstance(open_prs, list) and open_prs:
+        return open_prs[0]["number"], open_prs[0]["html_url"]
+    pull = repo_write(owner, f"/repos/{owner}/{name}/pulls", {
+        "title": f"Install formal-project-bootstrap {version}", "head": ADOPT_BRANCH, "base": branch,
+        "maintainer_can_modify": False,
+        "body": (f"Installs formal-project-bootstrap {version} with `init-project.py --mode existing`, as the owner "
+                 "asked from ACP. Files that already existed and conflict with the bootstrap are staged for "
+                 "reconciliation, not overwritten.\n\nOnce this merges the repository carries `.agents/acp/VERSION`, "
+                 "and ACP enrolls it the first time an agent there asks it about a protected action.")})
+    return pull["number"], pull["html_url"]
+
+
+def adoption_result(body, caller, now, ledger):
+    """POST /internal/enrollment/result: the runner sends the installer's files, or why it could not."""
+    _require_runner(caller, "reports adoptions")
+    repository = _enrollment_repository(body, {"repository", "base_sha", "bootstrap_version", "files", "failed"})
+    if ledger is None:
+        raise TargetError(503, "REPORT_STORE_UNAVAILABLE", "This ACP deployment has no shared store.")
+    stored = ledger.enrollment_get(repository)
+    if not stored or stored["adopt_state"] != "claimed" or stored["claimed_by"] != caller["id"]:
+        raise TargetError(409, "ADOPTION_NOT_CLAIMED", f"This runner does not hold an adoption of {repository}.",
+                          remedy="Report only the adoption your claim returned, before its lease runs out.")
+    repository = stored["repository"]
+    owner, name = repository.split("/", 1)
+    release = {"claimed_by": None, "lease_until": None}
+    if "failed" in body:
+        if set(body) != {"repository", "failed"} or not isinstance(body["failed"], str) or not body["failed"].strip():
+            raise TargetError(400, "INVALID_REQUEST", "A failure is {repository, failed: why}.", field="failed")
+        updated = ledger.enrollment_update(repository, {**release, "adopt_state": "failed",
+                                                        "adopt_detail": redact(body["failed"].strip())[:400]}, now)
+        _ENROLLMENT_VIEW.update(at=None)
+        return enrollment_entry(updated, now)
+    if set(body) != {"repository", "base_sha", "bootstrap_version", "files"}:
+        raise TargetError(400, "INVALID_REQUEST", "A result is {repository, base_sha, bootstrap_version, files}.")
+    if not (isinstance(body["base_sha"], str) and re.fullmatch(r"[0-9a-f]{40}", body["base_sha"])):
+        raise TargetError(400, "INVALID_REQUEST", "base_sha is the 40-hex commit the claim named.", field="base_sha")
+    if body["bootstrap_version"] not in release_versions():
+        raise TargetError(400, "INVALID_REQUEST", "bootstrap_version is a recorded release.", field="bootstrap_version")
+    files = adoption_files(body["files"])
+    try:
+        number, url = open_adoption_pr(owner, name, stored["default_branch"], body["base_sha"],
+                                       body["bootstrap_version"], files)
+    except HTTPError as exc:
+        why = (f"GitHub refused the write (HTTP {exc.code}): accept the ACP App's contents and pull-request write "
+               f"permissions in the {owner} installation, then choose Add again"
+               if exc.code in (403, 404) else f"GitHub refused the pull request (HTTP {exc.code})")
+        updated = ledger.enrollment_update(repository, {**release, "adopt_state": "failed", "adopt_detail": why}, now)
+        _ENROLLMENT_VIEW.update(at=None)
+        return enrollment_entry(updated, now)
+    updated = ledger.enrollment_update(repository, {**release, "adopt_state": "pr_open", "adopt_detail": None,
+                                                    "pr_number": number, "pr_url": url}, now)
+    _ENROLLMENT_VIEW.update(at=None)
+    emit_event("ADOPTION_PR_OPENED", now=now, repository=repository, pull_request=url)
+    return enrollment_entry(updated, now)
+
+
 def document_view(name, handler):
     """GET /internal/documents/<name>: the current signed document and its stored version (admin only)."""
     if not admin_authorized(handler):
@@ -350,7 +718,8 @@ def callers_registry():
 CI_RUNNER_LABELS = ("linux", "macos", "gpu")
 # A runner claims CI jobs and reports their results; it can do nothing else through ACP.
 RUNNER_ROUTES = frozenset({"/internal/ci-jobs/claim", "/internal/ci-jobs/state", "/internal/ci-report",
-                           "/internal/ci-results", "/internal/ci-logs"})
+                           "/internal/ci-results", "/internal/ci-logs", "/internal/enrollment/claim",
+                           "/internal/enrollment/result"})
 
 
 def refuse_runner(caller, route):
@@ -535,9 +904,9 @@ PROJECT_PERMISSIONS = ("organization_projects", "projects")
 # `ACP local gate` check run for a CI result (#150). The gateway writes nothing else to GitHub.
 APP_PERMISSIONS = {
     "metadata": "read",               # GET /repos/{o}/{n}: repository identity
-    "contents": "read",               # notice file, git refs, compare: ref-state evidence
+    "contents": "write",              # notice file, git refs, compare (read); the bootstrap adoption branch (write)
     "issues": "read",                 # issue items on a board
-    "pull_requests": "read",          # pull-request items on a board
+    "pull_requests": "write",         # pull-request items on a board (read); the bootstrap adoption PR (write)
     "organization_projects": "read",  # ProjectsV2 on an organization
     "actions": "read",                # workflow runs per day: posture evidence for metered builds
     "checks": "write",                # check runs on a branch head (read), and the ACP local gate result (write)
@@ -2040,6 +2409,8 @@ EVENT_SEVERITY = {
     "REMOTE_CHANGED": "NOTICE", "BRANCH_PROTECTION_CHANGED": "NOTICE",
     "POLICY_DIGEST_CHANGED": "NOTICE", "NOTICE_DIGEST_CHANGED": "NOTICE",
     "CREDENTIALS_ROTATED": "NOTICE", "POLICY_AUTO_ENROLLED": "NOTICE",
+    # enrollment offers
+    "REPOSITORY_DISCOVERED": "NOTICE", "ENROLLMENT_DECIDED": "INFO", "ADOPTION_PR_OPENED": "NOTICE",
 }
 SEVERITIES = ("INFO", "NOTICE", "WARNING", "HIGH", "CRITICAL")
 SEVERITY_RANK = {name: index for index, name in enumerate(SEVERITIES)}
@@ -2136,7 +2507,8 @@ NOTIFY_EVENTS = frozenset({"BOARD_READ_REFUSED", "NOTICE_REMOVED", "CONTROL_ARTI
                            "QUARANTINE_ENTERED", "LOCKED_ENTERED", "RECOVERY_AUTHORIZED",
                            "RECOVERY_VERIFICATION_FAILED", "RECOVERY_VERIFIED",
                            "MANAGED_POLICY_CHANGED", "MANAGED_POLICY_MISSING", "PROVIDER_CREDENTIAL_MISSING",
-                           "FORGED_AUTHORIZATION_ATTEMPT", "CREDENTIAL_EXTRACTION_ATTEMPT"})
+                           "FORGED_AUTHORIZATION_ATTEMPT", "CREDENTIAL_EXTRACTION_ATTEMPT",
+                           "REPOSITORY_DISCOVERED"})
 
 # Counters are kept by category, so an ordinary mistake never accumulates
 # toward a lockout alongside a forged authorization.
@@ -6814,6 +7186,10 @@ ENDPOINTS = {
     "GET /internal/coverage": "live Vercel projects matched to governed, metered repositories (?owner=&name= for one)",
     "GET /internal/documents/<policy|callers|budget>": "the current signed document and its stored version (admin)",
     "POST /internal/documents": "store the next version of a signed document; takes effect without a redeploy (admin)",
+    "GET /internal/enrollment": "every repository the GitHub App can see: governed, or what it needs from the owner (admin)",
+    "POST /internal/enrollment": "the owner's decision for one repository: add, later, never or ask (admin)",
+    "POST /internal/enrollment/claim": "a runner takes the oldest queued bootstrap adoption (runner)",
+    "POST /internal/enrollment/result": "a runner sends the installer's files, or why it could not (runner)",
     "POST /internal/budget/grant": "issue an owner grant past a budget or for production (administrative credential)",
     "POST /internal/subagent/release": "release a heavy_subagent lease when the subagent stops",
     "GET /internal/posture": "every governed repository's build behaviour and risky settings, ranked, with fixes",
@@ -7028,6 +7404,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                              "remedy": "Send Authorization: Bearer <ACP_GATEWAY_TOKEN>."})
             return
         if postgres_store.enabled() and not getattr(self, "_db_transaction_active", False):
+            if route == "/internal/enrollment" and admin_authorized(self) and \
+                    (first("refresh") in ("1", "true", "yes") or not enrollment_view_cached(time.time())):
+                # GitHub is read before the transaction, so a slow GitHub never holds a pool slot.
+                try:
+                    self._enrollment_listing = enrollment_listing()
+                except GatewayError as exc:
+                    self.reply(exc.status, exc.payload())
+                    return
             return self._with_database_transaction(self.do_GET)
         self.admin = admin_authorized(self)
         try:
@@ -7114,6 +7498,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return coverage_view(first("owner") or None, first("name") or None)
         if route.startswith("/internal/documents/"):
             return document_view(route.rsplit("/", 1)[1], self)
+        if route == "/internal/enrollment":
+            if not self.admin:
+                raise TargetError(403, "ADMIN_REQUIRED", "The enrollment list needs the administrative credential.",
+                                  remedy="Open Repositories in ACP Console, which sends the owner's credential.")
+            return enrollment_view(store_ledger(), getattr(self, "_enrollment_listing", None),
+                                   refresh=first("refresh") in ("1", "true", "yes"))
         if route == "/internal/posture":
             return posture_view()
         if route == "/internal/policy":
@@ -7178,7 +7568,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                      "/internal/ci-jobs/claim", "/internal/ci-jobs/enqueue", "/internal/ci-jobs/cancel",
                      "/internal/ci-jobs/state", "/internal/deploy",
                      "/internal/integrity/snapshot", "/internal/subagent/release", "/internal/budget/grant",
-                     "/internal/posture/refresh", "/internal/documents"):
+                     "/internal/posture/refresh", "/internal/documents", "/internal/enrollment/claim",
+                     "/internal/enrollment/result"):
             raise TargetError(405, "METHOD_NOT_ALLOWED", f"{route} is a POST.",
                               remedy="POST /internal/authorize with Content-Type: application/json and a body of "
                                      "{\"action\": ..., \"repository_claim\": {...}, \"context\": {...}}.")
@@ -7219,6 +7610,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             if route == "/internal/documents":
                 self.reply(200, store_document(self.json_body(maximum=DOCUMENT_MAX_BYTES), self))
+                return
+            if route == "/internal/enrollment":
+                self.reply(200, enrollment_decide(self.json_body(), self, store_ledger()))
+                return
+            if route == "/internal/enrollment/claim":
+                self.reply(200, claim_adoption(self.json_body(), caller_for(self), time.time(), store_ledger()))
+                return
+            if route == "/internal/enrollment/result":
+                self.reply(200, adoption_result(self.json_body(maximum=ADOPT_MAX_BODY), caller_for(self), time.time(),
+                                                store_ledger()))
                 return
             if route == "/internal/budget/grant":
                 if not admin_authorized(self):
