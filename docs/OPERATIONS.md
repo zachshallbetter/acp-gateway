@@ -189,7 +189,7 @@ for 60 seconds unless `?refresh=1`.
    `{repository, failed}` with why it couldn't.
 3. ACP commits the files on top of `base_sha` to `acp/bootstrap` with the App's own
    token (moving the branch an earlier attempt left) and opens its pull request, or
-   reuses the open one, and emits `ADOPTION_PR_OPENED`. The runner never holds a
+   reuses the open one, and emits `ADOPTION_PR_OPENED` (`pull_request: {number, url}`, as in the list). The runner never holds a
    write credential. Paths are repository-relative, never absolute, never `..`, never
    inside `.git`.
 

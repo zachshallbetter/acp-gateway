@@ -678,7 +678,7 @@ def adoption_result(body, caller, now, ledger):
     updated = ledger.enrollment_update(repository, {**release, "adopt_state": "pr_open", "adopt_detail": None,
                                                     "pr_number": number, "pr_url": url}, now)
     _ENROLLMENT_VIEW.update(at=None)
-    emit_event("ADOPTION_PR_OPENED", now=now, repository=repository, pull_request=url)
+    emit_event("ADOPTION_PR_OPENED", now=now, repository=repository, pull_request={"number": number, "url": url})
     return enrollment_entry(updated, now)
 
 

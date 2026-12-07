@@ -227,7 +227,8 @@ def test_the_installers_files_become_one_commit_and_a_pull_request():
     assert github.writes[2][2] == {"ref": "refs/heads/acp/bootstrap", "sha": "c" * 40}
     assert github.writes[3][2]["head"] == "acp/bootstrap" and github.writes[3][2]["base"] == "main"
     assert ("ADOPTION_PR_OPENED", {"now": NOW, "repository": f"{OWNER}/plain",
-                                   "pull_request": f"https://github.com/{OWNER}/x/pull/7"}) in events
+                                   "pull_request": {"number": 7,
+                                                    "url": f"https://github.com/{OWNER}/x/pull/7"}}) in events
 
 
 def test_an_earlier_attempts_branch_is_moved_and_its_open_pull_request_reused():
