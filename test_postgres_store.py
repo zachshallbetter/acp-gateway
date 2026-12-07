@@ -294,6 +294,88 @@ class PostgresStoreTests(unittest.TestCase):
         with postgres_store.transaction() as store:
             self.assertEqual(store.ledger_count(day, ["hosted_build"], owner=owner, name="repo"), 1)
 
+    @staticmethod
+    def _reservation(account, key, sha, now, micro_per_cpu=3500, project="prj_spend"):
+        return {"reservation_key": key, "account": account, "project_id": project, "resource_owner": "race-org",
+                "resource_name": "repo", "sha": sha, "target": "preview", "operation": "acp_deploy",
+                "rebuild": False, "request_id": key[:16], "caller_id": "lane-a", "state": "reserved",
+                "bound_minutes": 18, "bound_vcpus": 4, "bound_cpu_minutes": 72, "rate_micro_usd": micro_per_cpu,
+                "bound_micro_usd": 72 * micro_per_cpu, "grant_id": None,
+                "budget_day": time.strftime("%Y-%m-%d", time.gmtime(now)), "created_at": now}
+
+    def test_two_deploys_at_the_dollar_cap_reserve_once(self):
+        # #215: the account lock serializes reservations, so two requests that each fit alone cannot both commit.
+        import metering
+        now = time.time()
+        day = time.strftime("%Y-%m-%d", time.gmtime(now))
+        account = f"vercel:race_{uuid.uuid4().hex[:8]}"
+        limit = 72 * 3500 + 1                                               # room for one build, not two
+        barrier = threading.Barrier(2)
+
+        def reserve(index):
+            barrier.wait(timeout=5)
+            try:
+                with postgres_store.transaction() as store:
+                    store.spend_lock(account)
+                    if store.spend_reserved_micro_usd(account, day) + 72 * 3500 > limit:
+                        return "capped"
+                    key = metering.record_key("spend-race", account, index)
+                    store.spend_reserve(self._reservation(account, key, str(index) * 40, now))
+                return "reserved"
+            except postgres_store.StorageError:
+                return "refused"
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = sorted(executor.map(reserve, range(2)))
+        self.assertEqual(results.count("reserved"), 1, results)
+        with postgres_store.transaction() as store:
+            self.assertEqual(store.spend_reserved_micro_usd(account, day), 72 * 3500)
+
+    def test_a_reservation_moves_forward_settles_and_keeps_every_receipt(self):
+        import metering
+        now = time.time()
+        day = time.strftime("%Y-%m-%d", time.gmtime(now))
+        account = f"vercel:life_{uuid.uuid4().hex[:8]}"
+        key = metering.record_key("spend-life", account)
+        with postgres_store.transaction() as store:
+            store.spend_reserve(self._reservation(account, key, "d" * 40, now))
+            store.spend_mark(key, "submitted", now)
+            store.spend_attach(key, "dpl_life", now)
+            self.assertEqual([r["reservation_key"] for r in store.spend_open(account, 5)], [key])
+            store.spend_settle(key, {"source": "vercel", "billable_minutes": 19, "cpu_minutes": 38,
+                                     "micro_usd": 38 * 3500, "recorded_at": now + 60})
+            store.spend_settle(key, {"source": "vercel", "billable_minutes": 20, "cpu_minutes": 40,
+                                     "micro_usd": 40 * 3500, "recorded_at": now + 120})
+            self.assertEqual([r["cpu_minutes"] for r in store.spend_settlements(key)], [38, 40])
+            self.assertEqual(store.spend_reserved_micro_usd(account, day), 40 * 3500)
+            row = store.spend_reservation_get(key)
+            self.assertEqual((row["state"], row["deployment_id"], row["settlements"]), ("settled", "dpl_life", 2))
+        with self.assertRaises(postgres_store.StorageError):
+            with postgres_store.transaction() as store:
+                store.spend_mark(key, "released", now)                     # a settled build never un-happens
+        with self.assertRaises(Exception):
+            with postgres_store.transaction() as store:                    # the bound must be minutes x cores x rate
+                store.spend_reserve({**self._reservation(account, metering.record_key("bad", account), "e" * 40,
+                                                         now), "bound_micro_usd": 1})
+
+    def test_a_spend_grant_is_used_once_by_its_exact_build(self):
+        import metering
+        now = time.time()
+        account = f"vercel:grant_{uuid.uuid4().hex[:8]}"
+        grant_id = "sg-" + uuid.uuid4().hex[:16]
+        with postgres_store.transaction() as store:
+            issued = store.spend_grant_issue({
+                "grant_id": grant_id, "account": account, "project_id": "prj_spend", "resource_owner": "race-org",
+                "resource_name": "repo", "sha": "f" * 40, "target": "preview", "max_micro_usd": 72 * 3500,
+                "issued_at": now, "expires_at": now + 600, "issued_by": "owner", "reason": "synthetic spend grant"})
+            self.assertTrue(issued["created"])
+            take = lambda acct, sha, key: store.spend_grant_take(acct, "prj_spend", "race-org", "repo", sha,
+                                                                 "preview", 72 * 3500, key, now)
+            self.assertIsNone(take("vercel:other_team", "f" * 40, "1" * 64))
+            self.assertIsNone(take(account, "e" * 40, "2" * 64))
+            self.assertEqual(take(account, "f" * 40, "3" * 64), grant_id)
+            self.assertIsNone(take(account, "f" * 40, "4" * 64))
+
     def test_grant_uses_and_lease_release(self):
         now = time.time()
         grant_id = "g-" + uuid.uuid4().hex[:16]
@@ -345,16 +427,16 @@ class PostgresStoreTests(unittest.TestCase):
     def test_runtime_accepts_only_additive_newer_migrations(self):
         with psycopg.connect(DSN) as connection:
             connection.execute("INSERT INTO schema_migrations (version, checksum, applied_at, additive) "
-                               "VALUES (18, %s, CURRENT_TIMESTAMP, true)", ("a" * 64,))
+                               "VALUES (19, %s, CURRENT_TIMESTAMP, true)", ("a" * 64,))
         try:
             postgres_store.validate_schema()             # a newer, additive migration: still runs
             with psycopg.connect(DSN) as connection:
-                connection.execute("UPDATE schema_migrations SET additive = false WHERE version = 18")
+                connection.execute("UPDATE schema_migrations SET additive = false WHERE version = 19")
             with self.assertRaises(postgres_store.StorageError):
                 postgres_store.validate_schema()         # not additive: refuses
         finally:
             with psycopg.connect(DSN) as connection:
-                connection.execute("DELETE FROM schema_migrations WHERE version = 18")
+                connection.execute("DELETE FROM schema_migrations WHERE version = 19")
         postgres_store.validate_schema()
 
     def test_applied_migration_records_whether_it_is_additive(self):
@@ -631,7 +713,7 @@ class PostgresStoreTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
-        self.assertEqual([version for version, *_ in migration_files()], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17])
+        self.assertEqual([version for version, *_ in migration_files()], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18])
         postgres_store.validate_schema()
 
 

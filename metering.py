@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from datetime import datetime, timezone
 
@@ -415,11 +416,19 @@ def validated_limits(raw):
 # project budgets and borrowing cap, for Vercel its own read credential, and the owner's price for one
 # build (`build_price_cents`, US cents), which prices refused builds and changes no decision. Burst and
 # spacing stay deployment-wide and per project. An account the map leaves out takes the deployment's limits.
+# A Vercel account may also carry a dollar cap on the builds ACP starts (#215): `usd_cents_per_day`, the most
+# the account's ACP deploys may reserve in one UTC day; `cpu_minute_micro_usd`, the owner's price of one build
+# CPU minute in millionths of a dollar; and `post_build_minutes`, what Vercel bills after the build step. The
+# cap needs all three. With a rate, a refused deploy is priced from its bound, not from build_price_cents.
 ACCOUNT_KEY_RE = re.compile(r"(vercel|railway):[A-Za-z0-9_-]{1,64}")
 ACCOUNT_LIMIT_KEYS = ("per_provider_per_day", "per_provider_concurrent", "per_project_per_day",
                       "project_floor", "project_ceiling", "borrow_max_per_day")
 ACCOUNT_PAYERS = ("owner", "client")
+ACCOUNT_FIELDS = ("label", "payer", "credential", "hosted_build", "build_price_cents", "usd_cents_per_day",
+                  "cpu_minute_micro_usd", "post_build_minutes")
 MAX_BUILD_PRICE_CENTS = 100000
+SPEND_FIELD_RANGES = {"usd_cents_per_day": 10_000_000, "cpu_minute_micro_usd": 10_000_000,
+                      "post_build_minutes": 120}
 CREDENTIAL_RE = {"vercel": re.compile(r"ACP_VERCEL_TOKEN_[A-Z0-9_]{1,40}")}
 
 
@@ -436,9 +445,8 @@ def validated_accounts(raw):
         if not match:
             raise ValueError(f"accounts key {key!r} must be vercel:<team id> or railway:<workspace id>")
         provider = match.group(1)
-        if not isinstance(block, dict) or set(block) - {"label", "payer", "credential", "hosted_build", "build_price_cents"}:
-            raise ValueError(f"accounts.{key} may carry only label, payer, credential, hosted_build, "
-                             "build_price_cents")
+        if not isinstance(block, dict) or set(block) - set(ACCOUNT_FIELDS):
+            raise ValueError(f"accounts.{key} may carry only {', '.join(ACCOUNT_FIELDS)}")
         label = block.get("label")
         if not isinstance(label, str) or not re.fullmatch(r"[A-Za-z0-9 ._-]{1,64}", label):
             raise ValueError(f"accounts.{key}.label must be 1..64 plain characters")
@@ -457,6 +465,19 @@ def validated_accounts(raw):
         if price is not None and (not isinstance(price, int) or isinstance(price, bool)
                                   or not 0 <= price <= MAX_BUILD_PRICE_CENTS):
             raise ValueError(f"accounts.{key}.build_price_cents must be an integer 0..{MAX_BUILD_PRICE_CENTS} or null")
+        spend = {}
+        for field, top in SPEND_FIELD_RANGES.items():
+            value = block.get(field)
+            if value is not None and (not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= top):
+                raise ValueError(f"accounts.{key}.{field} must be an integer 0..{top} or null")
+            if value is not None:
+                spend[field] = value
+        if spend and provider != "vercel":
+            raise ValueError(f"accounts.{key}: the dollar cap covers Vercel builds ACP starts, so only a vercel "
+                             "account carries usd_cents_per_day, cpu_minute_micro_usd or post_build_minutes")
+        if "usd_cents_per_day" in spend and set(SPEND_FIELD_RANGES) - set(spend):
+            raise ValueError(f"accounts.{key}.usd_cents_per_day needs cpu_minute_micro_usd and post_build_minutes, "
+                             "or ACP cannot bound a build in dollars")
         limits = block.get("hosted_build") or {}
         if not isinstance(limits, dict) or set(limits) - set(ACCOUNT_LIMIT_KEYS):
             raise ValueError(f"accounts.{key}.hosted_build may carry only {', '.join(ACCOUNT_LIMIT_KEYS)}")
@@ -469,8 +490,92 @@ def validated_accounts(raw):
         out[key] = {"provider": provider, "label": label, "payer": block["payer"],
                     **({"credential": credential} if credential else {}),
                     **({"build_price_cents": price} if price is not None else {}),
+                    **spend,
                     "hosted_build": {name: limits[name] for name in sorted(limits)}}
     return out
+
+
+# ------------------------------------------------------------------ dollar cap on ACP deploys (#215)
+
+# A command whose run time a `timeout` wrapper bounds: one command after it, no shell operators, no expansion.
+# Anything else (`timeout 10m a && b`, `$(...)`, a pipe) could run past the wrapper, so it is not a bound.
+TIMEOUT_COMMAND_RE = re.compile(r"timeout ([1-9][0-9]{0,5})([smh]?) [^;&|`$()<>\n\r\\]+")
+TIMEOUT_UNIT_SECONDS = {"": 1, "s": 1, "m": 60, "h": 3600}
+MICRO_USD_PER_CENT = 10_000
+
+
+def spend_cap(accounts, account):
+    """The account's cap block {usd_cents_per_day, cpu_minute_micro_usd, post_build_minutes}, or None: no cap."""
+    block = (accounts or {}).get(account) or {}
+    return block if account and block.get("usd_cents_per_day") is not None else None
+
+
+def command_minutes(command):
+    """Minutes a build command can run, from its `timeout` wrapper (Vercel: a number and an optional s, m or h;
+    no unit is seconds). An empty command runs nothing. None: the command has no bound ACP can rely on."""
+    if command == "":
+        return 0
+    match = TIMEOUT_COMMAND_RE.fullmatch((command or "").strip())
+    if not match:
+        return None
+    return math.ceil(int(match.group(1)) * TIMEOUT_UNIT_SECONDS[match.group(2)] / 60)
+
+
+def spend_bound(project, config, machine, cap):
+    """The most one ACP deploy of `project` can cost, or why it cannot be bounded.
+
+    Minutes are the install and build commands' timeouts plus the account's post-build allowance; the commit's
+    vercel.json overrides the project's commands, as Vercel does. vCPUs are the cores of the project's last
+    build, which must have run on a fixed machine, with the project still set to fixed selection. Returns
+    {"bound": {...}} or {"refused": (detail, remedy)}."""
+    name = project.get("name") or project.get("id")
+    if project.get("build_machine_selection") != "fixed":
+        return {"refused": (f"Vercel project {name} is not set to a fixed build machine "
+                            f"({project.get('build_machine_selection') or 'the team default'}), so a build's cores "
+                            "and cost have no upper bound.",
+                            "The owner sets Project Settings > Build and Deployment > Build Machine to a fixed "
+                            "machine; ACP then deploys it under the dollar cap.")}
+    cores = (machine or {}).get("cores")
+    if not machine or machine.get("selection") != "fixed" or not isinstance(cores, int) or cores <= 0:
+        return {"refused": (f"No recent build of Vercel project {name} shows a fixed machine and its cores, so ACP "
+                            "cannot bound what a build costs.",
+                            "The owner checks the project's build machine in Vercel; once a build on a fixed "
+                            "machine is on record, ask again.")}
+    config = config if isinstance(config, dict) else {}
+    commands = {}
+    for field, setting in (("install", "installCommand"), ("build", "buildCommand")):
+        command = config[setting] if setting in config else project.get(f"{field}_command")
+        minutes = command_minutes(command) if isinstance(command, str) or command is None else None
+        if minutes is None:
+            source = "vercel.json" if setting in config else "the project settings"
+            return {"refused": (f"The {field} command of Vercel project {name} ({source}) has no timeout wrapper, "
+                                "so a build can bill without limit.",
+                                f"Set {setting} to `timeout <N>m <command>` (one command, no &&, pipes or $), in "
+                                "vercel.json or Project Settings, commit it, then ask again with the new commit.")}
+        commands[field] = minutes
+    minutes = commands["install"] + commands["build"] + cap["post_build_minutes"]
+    cpu = minutes * cores
+    return {"bound": {"minutes": minutes, "vcpus": cores, "cpu_minutes": cpu,
+                      "rate_micro_usd": cap["cpu_minute_micro_usd"], "micro_usd": cpu * cap["cpu_minute_micro_usd"]}}
+
+
+def cents(micro_usd):
+    """Whole US cents, rounded up: a bound is never shown below what it holds."""
+    return -(-micro_usd // MICRO_USD_PER_CENT)
+
+
+def reservation_key(account, project, sha, target, operation, rebuild):
+    return record_key("spend", account, project, sha, target, operation, "rebuild" if rebuild else "build")
+
+
+def reservation_spend(row):
+    """What a reservation counts against its day: the bound while it is open, the latest settlement once settled
+    (a correction adds a settlement and the newest one counts), nothing once Vercel shows no build started."""
+    if row["state"] in ("reserved", "submitted"):
+        return row["bound_micro_usd"]
+    if row["state"] == "released":
+        return 0
+    return row["settled_micro_usd"]
 
 
 def account_credentials(accounts):
@@ -1336,17 +1441,28 @@ def _record(ledger, keys, action, grant, claim, context, caller, now, request_id
 
 # Budget refusals answer AUTH_REQUIRED (an owner grant clears them) but stop the build like a DENY does.
 # Pacing, pending CI, missing evidence and OWNER_REQUIRED hand-offs are waits or holds, not refusals.
-BUDGET_REFUSALS = frozenset({"BUDGET_EXCEEDED", "SERVICE_LIMIT_REACHED", "SERVICE_OVER_LIMIT"})
+BUDGET_REFUSALS = frozenset({"BUDGET_EXCEEDED", "SERVICE_LIMIT_REACHED", "SERVICE_OVER_LIMIT", "SPEND_CAP_REACHED"})
 
 
 def is_refusal(outcome):
     return outcome.decision == "DENY" or (outcome.decision == "AUTH_REQUIRED" and outcome.reason in BUDGET_REFUSALS)
 
 
-def record_refusal(ledger, outcome, action, claim, context, caller, evidence, now, request_id, accounts=None):
-    """Record a refused repository action and the builds it would have started (#205), each with its billing
-    account's `build_price_cents` at the time, when the account sets one (#207). Not a budget record: it is
-    never counted, and a retry after a grant is decided as if it were not there."""
+def _refusal_price(accounts, account, project, bounds):
+    """A refused build's price in cents: its bound when ACP computed one and the account sets a CPU-minute rate
+    (#215), else the account's flat build_price_cents (#207), else None (unpriced)."""
+    block = (accounts or {}).get(account) or {}
+    bound = (bounds or {}).get(project)
+    if bound is not None and block.get("cpu_minute_micro_usd") is not None:
+        return cents(bound["micro_usd"])
+    return block.get("build_price_cents")
+
+
+def record_refusal(ledger, outcome, action, claim, context, caller, evidence, now, request_id, accounts=None,
+                   bounds=None):
+    """Record a refused repository action and the builds it would have started (#205), each priced as
+    _refusal_price says. Not a budget record: it is never counted, and a retry after a grant is decided as if
+    it were not there. `bounds` is {project id: spend bound} for an ACP deploy whose builds ACP bounded."""
     if ledger is None or action not in REPO_ACTIONS or not is_refusal(outcome):
         return
     builds = sorted({(b["provider"], project_id(b), b.get("project"), b.get("account"))
@@ -1362,8 +1478,8 @@ def record_refusal(ledger, outcome, action, claim, context, caller, evidence, no
         "resource_owner": owner, "resource_name": name, "ref": context.get("ref"), "sha": sha,
         "trigger": context.get("trigger"), "caller_kind": caller["kind"], "caller_id": caller["id"],
         "builds": [{"provider": p, "project_id": pid, "project": proj, "account": acct,
-                    **({"price_cents": price} if (price := ((accounts or {}).get(acct) or {})
-                                                   .get("build_price_cents")) is not None else {})}
+                    **({"price_cents": price} if (price := _refusal_price(accounts, acct, pid, bounds)) is not None
+                       else {})}
                    for p, pid, proj, acct in builds],
         "budget_day": day, "first_request_id": request_id, "created_at": now})
 
@@ -1455,6 +1571,10 @@ def evaluate_local(action, claim, context, caller, limits, ledger, now, request_
                    lease_id=key, lease_expires_in=LEASE_SECONDS)
 
 
+# A reservation moves forward only. A lost create stays submitted, held at its full bound, until it reconciles.
+RESERVATION_MOVES = frozenset({("reserved", "submitted"), ("reserved", "released"), ("submitted", "released")})
+
+
 class MemoryLedger:
     """The ledger contract, in process. The file backend has no shared ledger and does not use this;
     tests and single-process tools do."""
@@ -1462,6 +1582,7 @@ class MemoryLedger:
     def __init__(self):
         self.rows, self.grants, self.leases, self.ci_reports, self.ci_jobs = {}, {}, {}, {}, {}
         self.ci_logs, self.refusals, self.enrollment = {}, {}, {}
+        self.reservations, self.settlements, self.spend_grants = {}, [], {}
 
     def ledger_get(self, key):
         return self.rows.get(key)
@@ -1740,3 +1861,73 @@ class MemoryLedger:
     def refusal_day(self, day):
         return sorted((r for r in self.refusals.values() if r["budget_day"] == day),
                       key=lambda r: (r["created_at"], r["record_key"]))
+
+    # ------------------------------------------------------------ dollar cap (#215)
+
+    def spend_lock(self, account):
+        """One process: nothing to serialize. PostgreSQL takes a transaction lock on the account."""
+
+    def spend_reservation_get(self, key):
+        row = self.reservations.get(key)
+        return None if row is None else self._with_settlement(row)
+
+    def _with_settlement(self, row):
+        latest = [s for s in self.settlements if s["reservation_key"] == row["reservation_key"]]
+        return {**row, "settled_micro_usd": latest[-1]["micro_usd"] if latest else None,
+                "settlements": len(latest)}
+
+    def spend_reserve(self, row):
+        if row["reservation_key"] in self.reservations:          # as the database's primary key does
+            raise ValueError("reservation already exists")
+        self.reservations[row["reservation_key"]] = {**row, "deployment_id": None, "updated_at": row["created_at"]}
+
+    def spend_reserved_micro_usd(self, account, day):
+        return sum(reservation_spend(self._with_settlement(r)) for r in self.reservations.values()
+                   if r["account"] == account and r["budget_day"] == day)
+
+    def spend_mark(self, key, state, now, deployment_id=None):
+        row = self.reservations[key]
+        if (row["state"], state) not in RESERVATION_MOVES:
+            raise ValueError(f"reservation cannot move from {row['state']} to {state}")
+        row.update(state=state, updated_at=now, deployment_id=deployment_id or row["deployment_id"])
+
+    def spend_attach(self, key, deployment_id, now):
+        row = self.reservations[key]
+        if row["state"] != "submitted" or row["deployment_id"] not in (None, deployment_id):
+            raise ValueError("only a submitted reservation with no deployment takes one")
+        row.update(deployment_id=deployment_id, updated_at=now)
+
+    def spend_settle(self, key, settlement):
+        row = self.reservations[key]
+        if row["state"] not in ("submitted", "settled"):
+            raise ValueError("only a submitted or settled reservation is settled")
+        self.settlements.append({**settlement, "reservation_key": key})
+        row.update(state="settled", updated_at=settlement["recorded_at"])
+
+    def spend_open(self, account, limit):
+        rows = sorted((r for r in self.reservations.values() if r["account"] == account and r["state"] == "submitted"
+                       and r["deployment_id"]), key=lambda r: (r["created_at"], r["reservation_key"]))
+        return [dict(r) for r in rows[:limit]]
+
+    def spend_day(self, day):
+        return [self._with_settlement(r) for r in sorted(self.reservations.values(),
+                                                         key=lambda r: (r["created_at"], r["reservation_key"]))
+                if r["budget_day"] == day]
+
+    def spend_settlements(self, key):
+        return [dict(s) for s in self.settlements if s["reservation_key"] == key]
+
+    def spend_grant_issue(self, row):
+        created = row["grant_id"] not in self.spend_grants
+        self.spend_grants.setdefault(row["grant_id"], {**row, "used_by": None})
+        return {**self.spend_grants[row["grant_id"]], "created": created}
+
+    def spend_grant_take(self, account, project, owner, name, sha, target, micro_usd, key, now):
+        for grant_id in sorted(self.spend_grants):
+            g = self.spend_grants[grant_id]
+            if g["used_by"] is None and g["expires_at"] > now and g["account"] == account and \
+                    g["project_id"] == project and g["resource_owner"] == owner and g["resource_name"] == name \
+                    and g["sha"] == sha and g["target"] == target and g["max_micro_usd"] >= micro_usd:
+                g["used_by"] = key
+                return grant_id
+        return None

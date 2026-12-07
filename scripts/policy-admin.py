@@ -13,6 +13,8 @@
     .venv/bin/python scripts/policy-admin.py budget-policy [--limits FILE] [--accounts FILE] [--client-minimum V] [--apply]
     .venv/bin/python scripts/policy-admin.py budget-grant --action A [--repo OWNER/NAME] --uses N
                      --expires 2h --reason TEXT [--apply]
+    .venv/bin/python scripts/policy-admin.py spend-grant --account vercel:TEAM --repo OWNER/NAME --project PRJ
+                     --sha SHA --target preview|production --max-usd-cents N --reason TEXT [--expires 2h] [--apply]
     .venv/bin/python scripts/policy-admin.py caller CALLER_ID --kind lane|coordinator --repo OWNER/NAME|OWNER/*
                      [--repo ...] [--apply]
 
@@ -64,6 +66,10 @@ budget-policy signs the deployment-wide limits and stores them in ACP as the bud
 budget-grant lets an action through past a budget or for production: a bounded number of uses
           for a bounded time, for one repository or deployment-wide. It needs the admin credential
           and takes effect at once; no deployment is needed.
+
+spend-grant lets one ACP deploy through past its Vercel account's dollar cap: one account, project,
+          commit and target, up to the amount given, used once. A SPEND_CAP_REACHED refusal prints
+          the exact command.
 
 caller    issues a per-caller credential for a lane or a coordinator: a new token goes into the
           Keychain under ACP_GATEWAY_TOKEN_<CALLER_ID>, and only its SHA-256 goes into the signed
@@ -908,6 +914,26 @@ def cmd_budget_grant(args) -> int:
     return 0
 
 
+def cmd_spend_grant(args) -> int:
+    owner, _, name = args.repo.partition("/")
+    body = {"account": args.account, "owner": owner, "name": name, "project_id": args.project, "sha": args.sha,
+            "target": args.target, "max_usd_cents": args.max_usd_cents,
+            "expires_minutes": _duration_minutes(args.expires), "reason": args.reason,
+            "request_id": hashlib.sha256(f"{args.account}|{args.repo}|{args.project}|{args.sha}|{args.target}|"
+                                         f"{args.max_usd_cents}|{args.reason}|{int(time.time()) // 600}"
+                                         .encode()).hexdigest()[:32]}
+    print(f"spend grant on {args.account}: {args.repo} {args.project} at {args.sha[:12]} ({args.target}), "
+          f"up to {args.max_usd_cents} cents, one build, {args.expires}")
+    if not args.apply:
+        print("dry run: pass --apply to issue it")
+        return 0
+    result = gateway_call("/internal/budget/spend-grant", keychain("ACP_GATEWAY_TOKEN"),
+                          keychain("ACP_POLICY_ADMIN_TOKEN"), body)
+    state = "already issued" if result.get("existing") else "issued"
+    print(f"{state} {result['grant_id']}{' (used)' if result.get('used') else ''}, expires {result['expires_at']}")
+    return 0
+
+
 def cmd_caller(args) -> int:
     import secrets
     rp = load_register_policy()
@@ -1059,6 +1085,16 @@ def main() -> int:
     bgrant.add_argument("--expires", default="2h")
     bgrant.add_argument("--reason", required=True)
     bgrant.add_argument("--apply", action="store_true")
+    sgrant = sub.add_parser("spend-grant", help="let one ACP deploy through past its account's dollar cap")
+    sgrant.add_argument("--account", required=True, metavar="vercel:TEAM_ID")
+    sgrant.add_argument("--repo", required=True, metavar="OWNER/NAME")
+    sgrant.add_argument("--project", required=True, metavar="PROJECT_ID")
+    sgrant.add_argument("--sha", required=True)
+    sgrant.add_argument("--target", required=True, choices=["preview", "production"])
+    sgrant.add_argument("--max-usd-cents", required=True, type=int)
+    sgrant.add_argument("--expires", default="2h")
+    sgrant.add_argument("--reason", required=True)
+    sgrant.add_argument("--apply", action="store_true")
     enroll = sub.add_parser("enroll", help="register repositories and meter the providers that build them")
     enroll.add_argument("repositories", nargs="+", metavar="OWNER/NAME")
     enroll.add_argument("--vercel", action="append", default=[], metavar="PROJECT_ID")
@@ -1093,7 +1129,7 @@ def main() -> int:
     return {"register": cmd_register, "grant": cmd_grant, "repin": cmd_repin,
             "unregister": cmd_unregister, "meter": cmd_meter, "protect": cmd_protect,
             "require-ci": cmd_require_ci, "recover": cmd_recover, "budget-policy": cmd_budget_policy,
-            "budget-grant": cmd_budget_grant, "caller": cmd_caller, "enroll": cmd_enroll,
+            "budget-grant": cmd_budget_grant, "spend-grant": cmd_spend_grant, "caller": cmd_caller, "enroll": cmd_enroll,
             "coverage": cmd_coverage}[args.command](args)
 
 

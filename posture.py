@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import html
 
+from metering import command_minutes
+
 SEVERITY_ORDER = {"high": 0, "medium": 1, "low": 2}
 
 PRODUCTION_ONLY_IGNORE = 'if [ "$VERCEL_ENV" = "production" ]; then exit 1; else exit 0; fi'
@@ -61,6 +63,16 @@ def findings(snapshot, ledger_rows=None, day=None):
                 "low", "VERCEL_MACHINE_UNVERIFIED", repo, f"vercel:{name}",
                 "No recent build shows which machine this project really uses; only the setting was read.",
                 "Nothing to change. The next build's record confirms the machine.", owner_only=False))
+        unbounded = [setting for field, setting in (("install", "installCommand"), ("build", "buildCommand"))
+                     if command_minutes(config[setting] if setting in config else project.get(f"{field}_command"))
+                     is None]
+        if unbounded:
+            out.append(_finding(
+                "medium", "VERCEL_BUILD_UNBOUNDED", repo, f"vercel:{name}",
+                f"{' and '.join(unbounded)} {'has' if len(unbounded) == 1 else 'have'} no timeout wrapper, so a build "
+                "can bill without limit. Under an account's dollar cap ACP refuses to deploy it (SPEND_UNBOUNDED).",
+                "In vercel.json set " + ", ".join(f'"{s}": "timeout <N>m <command>"' for s in unbounded) +
+                " (one command each, no &&, pipes or $), and commit it.", owner_only=False))
         if project.get("elastic_concurrency"):
             out.append(_finding(
                 "medium", "VERCEL_ELASTIC_CONCURRENCY", repo, f"vercel:{name}",

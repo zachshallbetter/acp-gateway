@@ -173,11 +173,59 @@ its own limits:
   knows the workspace.
 - `payer` (`owner` or `client`) and `label` are recorded and reported. Neither changes a decision.
 - `build_price_cents` (0..100000, or left out) is the owner's price for one hosted build on the
-  account, in US cents. It prices refused builds (see Refusals) and changes no decision.
+  account, in US cents. It prices refused builds (see Refusals) and changes no decision. An
+  account with `cpu_minute_micro_usd` prices refused ACP deploys from their bound instead; once
+  every account carries a rate, `build_price_cents` is removed.
+- `usd_cents_per_day`, `cpu_minute_micro_usd` and `post_build_minutes` turn on the dollar cap
+  for a Vercel account (see Dollar cap). The cap needs all three.
 
 Each counted ledger row records its account (migration 0015). Set accounts with
 `scripts/policy-admin.py budget-policy --accounts accounts.json --apply`; what a flag leaves
 out (`--limits`, `--accounts`) stays as stored.
+
+## Dollar cap
+
+Run counts limit throughput; they do not limit what a build costs. A Vercel account whose block
+sets `usd_cents_per_day` also caps, in US cents per UTC day, what the builds ACP starts through
+`POST /internal/deploy` may cost (#215). It covers that path only: pushes still build nothing
+from git, and other triggers keep their run counts.
+
+```json
+"vercel:team_…": {"label": "Owner", "payer": "owner", "usd_cents_per_day": 500,
+                  "cpu_minute_micro_usd": 3500, "post_build_minutes": 3}
+```
+
+- `cpu_minute_micro_usd` (0..10000000) is the owner's price of one build CPU minute, in
+  millionths of a dollar, from the Vercel bill. `post_build_minutes` (0..120) is what Vercel
+  bills after the build step, which no timeout covers. Both are signed with the budget policy.
+- **Bound.** Before any decision, ACP bounds each build the deploy would start: the install and
+  build commands' `timeout` wrappers plus `post_build_minutes`, times the cores of the project's
+  last build, times the rate. The commit's `vercel.json` overrides the project's commands, as
+  Vercel does. A command counts as bounded only as `timeout <N>[s|m|h] <one command>`, with no
+  `&&`, `;`, pipes, `$` or backticks. A project not set to a fixed machine, with no recent
+  fixed-machine build on record, or with a command no timeout bounds, is refused
+  (`SPEND_UNBOUNDED`, DENY) before anything is counted or sent. Posture flags unwrapped
+  commands first (`VERCEL_BUILD_UNBOUNDED`).
+- **Reservation.** In the decision's transaction, under a lock on the account, ACP adds the
+  account's day (open reservations at their bound, settled ones at what Vercel billed) and every
+  new build's bound. Past the cap the request is refused (`SPEND_CAP_REACHED`, AUTH_REQUIRED)
+  and the decision rolls back: nothing is counted or built. A fan-out is decided whole, so it
+  never starts some of its builds.
+- **Retries.** One reservation per account, project, commit, target, operation and rebuild
+  flag. It is marked submitted before ACP calls Vercel. A create whose answer is lost stays
+  submitted at its full bound and is never sent again: asking again looks for the deployment on
+  Vercel (`DEPLOY_UNRECONCILED` until it appears). A create Vercel refuses outright (a 4xx other
+  than 408 and 429) is released, and asking again is a new attempt.
+- **Settlement.** Each deploy request first settles the account's finished builds from Vercel's
+  `duration.cpuTimeForBilling`. A finished build Vercel reports no CPU minutes for is settled at
+  its bound. A correction adds a settlement and keeps the earlier ones; the newest counts.
+  Minutes, CPU minutes and micro-dollars are stored apart (migration 0018).
+- **Grants.** `scripts/policy-admin.py spend-grant --account vercel:TEAM --repo OWNER/NAME
+  --project PRJ --sha SHA --target preview|production --max-usd-cents N --reason TEXT --apply`
+  lets one build past the cap: that account, project, commit and target, up to that amount,
+  used once. A `SPEND_CAP_REACHED` refusal prints the command. The build still counts as spend.
+- `GET /internal/budget` adds `spend` per account: the cap, `used_usd_cents` (rounded up),
+  and how many reservations are open, settled, released and granted.
 
 ## Priority
 
@@ -259,8 +307,8 @@ production merge or manual CI run goes to `refusal_ledger` instead (migration 00
 provider projects the evidence said would build (`would_build`) and their billing accounts.
 Nothing there is counted against a budget or blocks a retry after a grant.
 
-- Recorded: every DENY, plus the budget refusals `BUDGET_EXCEEDED`, `SERVICE_LIMIT_REACHED` and
-  `SERVICE_OVER_LIMIT`. Left out, because they wait or hand off rather than refuse: pacing, pending
+- Recorded: every DENY, plus the budget refusals `BUDGET_EXCEEDED`, `SERVICE_LIMIT_REACHED`,
+  `SERVICE_OVER_LIMIT` and `SPEND_CAP_REACHED`. Left out, because they wait or hand off rather than refuse: pacing, pending
   CI, unreadable evidence and `OWNER_REQUIRED`.
 - One row per action, repository, commit (or ref), reason and day. Asking again for the same
   refused commit raises `attempts`.
@@ -268,8 +316,9 @@ Nothing there is counted against a budget or blocks a retry after a grant.
   `builds_avoided` by provider, and `later_allowed`. A build is avoided once per repository,
   commit and project, whatever the action or reason. A commit that a counted record shows was
   allowed after all (for example under a grant) is `later_allowed`, not avoided.
-- Each recorded build carries `price_cents`, its account's `build_price_cents` at the time of the
-  refusal, when the account sets one. `refused.cost_avoided` sums those prices over the builds
+- Each recorded build carries `price_cents`: for an ACP deploy ACP bounded, on an account with
+  `cpu_minute_micro_usd`, its bound; otherwise its account's `build_price_cents` at the time of
+  the refusal, when the account sets one. Either is an estimate of cost avoided, never a saving. `refused.cost_avoided` sums those prices over the builds
   avoided (`usd_cents`) and counts the avoided builds recorded without a price
   (`unpriced_builds`). ACP never guesses a price: the figure is only as complete as the prices
   the owner set.

@@ -512,7 +512,8 @@ def test_posture_ranks_findings_and_gives_exact_fixes():
     codes = [f["code"] for f in found]
     for code in ("VERCEL_DEPLOYS_EVERY_PUSH", "VERCEL_LARGE_OR_ELASTIC_MACHINE", "VERCEL_ELASTIC_CONCURRENCY",
                  "UNRECORDED_BUILDS", "RAILWAY_NO_HARD_LIMIT", "RAILWAY_DEPLOYS_ON_PUSH", "GHA_PUSH_ANY_BRANCH",
-                 "GHA_NO_TIMEOUT", "GHA_NO_CONCURRENCY", "GHA_SPEND_UNREADABLE", "VERCEL_SPEND_CAP_UNVERIFIED"):
+                 "GHA_NO_TIMEOUT", "GHA_NO_CONCURRENCY", "GHA_SPEND_UNREADABLE", "VERCEL_SPEND_CAP_UNVERIFIED",
+                 "VERCEL_BUILD_UNBOUNDED"):
         assert code in codes, (code, codes)
     assert [f["severity"] for f in found] == sorted((f["severity"] for f in found),
                                                     key=posture.SEVERITY_ORDER.__getitem__)
@@ -523,6 +524,48 @@ def test_posture_ranks_findings_and_gives_exact_fixes():
     assert providers_ignore_semantics(ignore["fix"])
     page = posture.render_html(posture.report([snapshot], [], DAY, {"budget_policy_id": "acp-budgets", "version": 1}))
     assert "<script" not in page and "ACP build posture" in page
+
+
+def test_posture_flags_a_build_no_timeout_bounds_until_vercel_json_wraps_it():
+    project = {"name": "widget", "install_command": "timeout 5m npm ci", "build_command": "next build",
+               "vercel_json": {}}
+    snapshot = {"repository": "Example-Org/Widget", "vercel": [project], "railway": None,
+                "github_actions": {"spend": {"readable": True}}}
+    [found] = [f for f in posture.findings(snapshot, [], DAY) if f["code"] == "VERCEL_BUILD_UNBOUNDED"]
+    assert "buildCommand has no timeout" in found["problem"] and found["who"] == "agent"
+    project["vercel_json"] = {"buildCommand": "timeout 15m next build"}
+    assert not [f for f in posture.findings(snapshot, [], DAY) if f["code"] == "VERCEL_BUILD_UNBOUNDED"]
+
+
+def test_billing_is_read_in_whole_minutes_and_none_until_reported():
+    detail = {"id": "dpl_1", "url": "w.vercel.app", "readyState": "READY",
+              "duration": {"timeForBilling": 1140000, "cpuTimeForBilling": 2280001},
+              "resourceConfig": {"buildMachine": {"cores": 2}}}
+    with creds():
+        bill = providers.vercel_deployment_billing("dpl_1", fetch=lambda *a, **k: detail)
+        running = providers.vercel_deployment_billing("dpl_1", fetch=lambda *a, **k: {
+            "id": "dpl_1", "url": "w.vercel.app", "readyState": "BUILDING"})
+        try:
+            providers.vercel_deployment_billing("dpl_1", fetch=lambda *a, **k: {
+                **detail, "duration": {"cpuTimeForBilling": -1}})
+        except providers.ProviderError as exc:
+            assert exc.kind == "DIVERGED"
+        else:
+            raise AssertionError("a negative duration is not billing evidence")
+    assert bill == {"deployment_id": "dpl_1", "state": "READY", "billable_minutes": 19, "cpu_minutes": 39, "cores": 2}
+    assert running["cpu_minutes"] is None and running["billable_minutes"] is None
+
+
+def test_a_reservation_looks_for_its_deployment_only_since_it_was_made():
+    urls = []
+
+    def fetch(provider, url, token, body=None):
+        urls.append(url)
+        return {"deployments": []}
+    with creds():
+        providers.vercel_find_deployment("prj_widget", SHA, "preview", fetch=fetch, since=NOW)
+        providers.vercel_find_deployment("prj_widget", SHA, "preview", fetch=fetch)
+    assert f"since={int(NOW * 1000)}" in urls[0] and "since=" not in urls[1]
 
 
 def providers_ignore_semantics(fix):

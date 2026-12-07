@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 import base64
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -240,6 +241,10 @@ def vercel_project(project_id, now=None, fetch=_fetch, team_id=None, fresh=False
                 "ignore_command": _need("vercel", raw, "commandForIgnoringBuildStep", str, "project",
                                         optional=True),
                 "root_directory": _need("vercel", raw, "rootDirectory", str, "project", optional=True),
+                # The commands a build runs, as the project sets them; a vercel.json at the commit overrides
+                # either. None is the framework's default, which no timeout bounds (#215).
+                "build_command": _need("vercel", raw, "buildCommand", str, "project", optional=True),
+                "install_command": _need("vercel", raw, "installCommand", str, "project", optional=True),
                 "build_machine_type": machine, "build_machine_selection": selection,
                 "elastic_concurrency": _need("vercel", resource, "elasticConcurrencyEnabled", bool,
                                              "project.resourceConfig", optional=True)}
@@ -289,13 +294,16 @@ def _deployment_view(raw, where):
             "state": state, "inspector_url": _need("vercel", raw, "inspectorUrl", str, where, optional=True)}
 
 
-def vercel_find_deployment(project_id, sha, target, team_id=None, fetch=_fetch):
+def vercel_find_deployment(project_id, sha, target, team_id=None, fetch=_fetch, since=None):
     """The newest live deployment of `project_id` built from `sha` for `target` (production|preview), or None.
 
     It is how ACP stays idempotent per (project, commit, target) without a store of its own: Vercel is the
-    record of what was deployed. Never cached."""
-    raw = fetch("vercel", _vercel_url("/v6/deployments", team_id, projectId=project_id, target=target, sha=sha,
-                                      limit=20), _vercel_token(team_id))
+    record of what was deployed. `since` (epoch seconds) looks only at deployments created from then on: a
+    spend reservation asks it whether its own create reached Vercel. Never cached."""
+    query = {"projectId": project_id, "target": target, "sha": sha, "limit": 20}
+    if since is not None:
+        query["since"] = int(since * 1000)
+    raw = fetch("vercel", _vercel_url("/v6/deployments", team_id, **query), _vercel_token(team_id))
     for row in _need("vercel", raw, "deployments", list, "deployments"):
         if _deployment_sha(row, "deployments[]") != sha:
             continue            # the filter is Vercel's; the commit is checked here as well
@@ -370,6 +378,26 @@ def vercel_last_build_machine(project_id, now=None, fetch=_fetch, team_id=None):
             "purchase_type": _need("vercel", machine, "purchaseType", str, "buildMachine", optional=True),
             "selection": selection,
             "selection_source": _need("vercel", machine, "selectionSource", str, "buildMachine", optional=True)}
+
+
+def vercel_deployment_billing(deployment_id, team_id=None, fetch=_fetch):
+    """What Vercel bills for one deployment's build (GET /v13/deployments/{id}): its state, billable minutes and
+    CPU minutes, each None until Vercel reports it, and the cores it built on. Never cached: it settles a spend
+    reservation (#215). Vercel reports duration.timeForBilling and duration.cpuTimeForBilling in milliseconds."""
+    raw = fetch("vercel", _vercel_url("/v13/deployments/" + quote(deployment_id, safe=""), team_id),
+                _vercel_token(team_id))
+    view = _deployment_view(raw, "deployment")
+    duration = _need("vercel", raw, "duration", dict, "deployment", optional=True) or {}
+    billing = _need("vercel", duration, "timeForBilling", (int, float), "deployment.duration", optional=True)
+    cpu = _need("vercel", duration, "cpuTimeForBilling", (int, float), "deployment.duration", optional=True)
+    if (billing is not None and billing < 0) or (cpu is not None and cpu < 0):
+        raise ProviderError("vercel", "DIVERGED", "deployment.duration is negative")
+    resource = _need("vercel", raw, "resourceConfig", dict, "deployment", optional=True) or {}
+    machine = _need("vercel", resource, "buildMachine", dict, "deployment.resourceConfig", optional=True) or {}
+    return {"deployment_id": view["deployment_id"], "state": view["state"],
+            "billable_minutes": None if billing is None else math.ceil(billing / 60000),
+            "cpu_minutes": None if cpu is None else math.ceil(cpu / 60000),
+            "cores": _need("vercel", machine, "cores", int, "buildMachine", optional=True)}
 
 
 VERCEL_STATES = frozenset({"BUILDING", "CANCELED", "DELETED", "ERROR", "INITIALIZING", "QUEUED", "READY"})

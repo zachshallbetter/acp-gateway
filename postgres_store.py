@@ -17,6 +17,7 @@ import threading
 
 import certifi
 from db_migrations import applied_history, classify
+from metering import RESERVATION_MOVES, reservation_spend
 
 
 class StorageError(RuntimeError):
@@ -936,6 +937,118 @@ class PostgresStore:
             "ORDER BY created_at, record_key LIMIT %s", (day, MAX_STATE_ROWS)).fetchall()
         return [{**row, "budget_day": row["budget_day"].isoformat(), "created_at": _epoch(row["created_at"]),
                  "last_at": _epoch(row["last_at"])} for row in rows]
+
+    # ---------------------------------------------------------- dollar cap on ACP deploys (#215)
+
+    _RESERVATION_COLUMNS = ("reservation_key", "account", "project_id", "resource_owner", "resource_name", "sha",
+                            "target", "operation", "rebuild", "request_id", "caller_id", "state", "bound_minutes",
+                            "bound_vcpus", "bound_cpu_minutes", "rate_micro_usd", "bound_micro_usd", "grant_id",
+                            "budget_day", "created_at")
+    _RESERVATION_VIEW = (
+        "SELECT r.*, s.micro_usd AS settled_micro_usd, "
+        "(SELECT count(*) FROM spend_settlements c WHERE c.reservation_key = r.reservation_key) AS settlements "
+        "FROM spend_reservations r LEFT JOIN LATERAL (SELECT micro_usd FROM spend_settlements x "
+        "WHERE x.reservation_key = r.reservation_key ORDER BY settlement_id DESC LIMIT 1) s ON true ")
+
+    @staticmethod
+    def _reservation(row):
+        return {**row, "budget_day": row["budget_day"].isoformat(), "created_at": _epoch(row["created_at"]),
+                "updated_at": _epoch(row["updated_at"])}
+
+    def spend_lock(self, account):
+        """Serialize reservations on one account until the transaction ends, so two requests at the cap cannot
+        both see room for their build."""
+        self.connection.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 215))", (account,))
+
+    def spend_reservation_get(self, key):
+        row = self.connection.execute(self._RESERVATION_VIEW + "WHERE r.reservation_key=%s", (key,)).fetchone()
+        return None if row is None else self._reservation(row)
+
+    def spend_reserve(self, row):
+        values = [row[c] for c in self._RESERVATION_COLUMNS]
+        at = _timestamp(row["created_at"])
+        values[-1] = at
+        cursor = self.connection.execute(
+            "INSERT INTO spend_reservations (" + ", ".join(self._RESERVATION_COLUMNS) + ", updated_at) VALUES ("
+            + ", ".join(["%s"] * len(values)) + ", %s) ON CONFLICT (reservation_key) DO NOTHING", values + [at])
+        if cursor.rowcount != 1:
+            raise StorageError("spend reservation was recorded concurrently")
+
+    def spend_reserved_micro_usd(self, account, day):
+        rows = self.connection.execute(self._RESERVATION_VIEW + "WHERE r.account=%s AND r.budget_day=%s",
+                                       (account, day)).fetchall()
+        return sum(reservation_spend(dict(row)) for row in rows)
+
+    def spend_mark(self, key, state, now, deployment_id=None):
+        sources = sorted(a for a, b in RESERVATION_MOVES if b == state)
+        cursor = self.connection.execute(
+            "UPDATE spend_reservations SET state=%s, updated_at=%s, deployment_id=COALESCE(%s, deployment_id) "
+            "WHERE reservation_key=%s AND state = ANY(%s)", (state, _timestamp(now), deployment_id, key, sources))
+        if cursor.rowcount != 1:
+            raise StorageError(f"spend reservation cannot move to {state}")
+
+    def spend_attach(self, key, deployment_id, now):
+        cursor = self.connection.execute(
+            "UPDATE spend_reservations SET deployment_id=%s, updated_at=%s WHERE reservation_key=%s "
+            "AND state='submitted' AND (deployment_id IS NULL OR deployment_id=%s)",
+            (deployment_id, _timestamp(now), key, deployment_id))
+        if cursor.rowcount != 1:
+            raise StorageError("only a submitted reservation with no deployment takes one")
+
+    def spend_settle(self, key, settlement):
+        cursor = self.connection.execute(
+            "UPDATE spend_reservations SET state='settled', updated_at=GREATEST(updated_at, %s) "
+            "WHERE reservation_key=%s AND state IN ('submitted', 'settled')",
+            (_timestamp(settlement["recorded_at"]), key))
+        if cursor.rowcount != 1:
+            raise StorageError("only a submitted or settled reservation is settled")
+        self.connection.execute(
+            "INSERT INTO spend_settlements (reservation_key, source, billable_minutes, cpu_minutes, micro_usd, "
+            "recorded_at) VALUES (%s,%s,%s,%s,%s,%s)",
+            (key, settlement["source"], settlement["billable_minutes"], settlement["cpu_minutes"],
+             settlement["micro_usd"], _timestamp(settlement["recorded_at"])))
+
+    def spend_open(self, account, limit):
+        rows = self.connection.execute(
+            "SELECT * FROM spend_reservations WHERE account=%s AND state='submitted' AND deployment_id IS NOT NULL "
+            "ORDER BY created_at, reservation_key LIMIT %s", (account, limit)).fetchall()
+        return [self._reservation(row) for row in rows]
+
+    def spend_day(self, day):
+        rows = self.connection.execute(self._RESERVATION_VIEW + "WHERE r.budget_day=%s "
+                                       "ORDER BY r.created_at, r.reservation_key LIMIT %s",
+                                       (day, MAX_STATE_ROWS)).fetchall()
+        return [self._reservation(row) for row in rows]
+
+    def spend_settlements(self, key):
+        rows = self.connection.execute(
+            "SELECT reservation_key, source, billable_minutes, cpu_minutes, micro_usd, recorded_at "
+            "FROM spend_settlements WHERE reservation_key=%s ORDER BY settlement_id", (key,)).fetchall()
+        return [{**row, "recorded_at": _epoch(row["recorded_at"])} for row in rows]
+
+    _SPEND_GRANT_COLUMNS = ("grant_id", "account", "project_id", "resource_owner", "resource_name", "sha", "target",
+                            "max_micro_usd", "issued_at", "expires_at", "issued_by", "reason")
+
+    def spend_grant_issue(self, row):
+        values = [row[c] for c in self._SPEND_GRANT_COLUMNS]
+        for column in ("issued_at", "expires_at"):
+            values[self._SPEND_GRANT_COLUMNS.index(column)] = _timestamp(row[column])
+        created = self.connection.execute(
+            "INSERT INTO spend_grants (" + ", ".join(self._SPEND_GRANT_COLUMNS) + ") VALUES ("
+            + ", ".join(["%s"] * len(values)) + ") ON CONFLICT (grant_id) DO NOTHING RETURNING grant_id",
+            values).fetchone() is not None
+        stored = self.connection.execute("SELECT * FROM spend_grants WHERE grant_id=%s", (row["grant_id"],)).fetchone()
+        return {**stored, "issued_at": _epoch(stored["issued_at"]), "expires_at": _epoch(stored["expires_at"]),
+                "created": created}
+
+    def spend_grant_take(self, account, project, owner, name, sha, target, micro_usd, key, now):
+        row = self.connection.execute(
+            "UPDATE spend_grants SET used_by=%s WHERE grant_id = (SELECT grant_id FROM spend_grants WHERE "
+            "used_by IS NULL AND expires_at > %s AND account=%s AND project_id=%s AND resource_owner=%s AND "
+            "resource_name=%s AND sha=%s AND target=%s AND max_micro_usd >= %s ORDER BY grant_id LIMIT 1 FOR UPDATE) "
+            "RETURNING grant_id",
+            (key, _timestamp(now), account, project, owner, name, sha, target, micro_usd)).fetchone()
+        return row["grant_id"] if row else None
 
     # ---------------------------------------------------------- local gate reports
 

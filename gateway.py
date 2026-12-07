@@ -3429,8 +3429,9 @@ def _from_memo(memo, kind, live):
 
 
 def authorize(request, verifier=None, admin=False, now=None, caller=None, provider_evidence=None,
-              ledger=DEFAULT_LEDGER, internal_deploy=False):
-    """Evaluate one authorization request and return the decision.
+              ledger=DEFAULT_LEDGER, internal_deploy=False, spend_bounds=None):
+    """Evaluate one authorization request and return the decision. `spend_bounds` prices an ACP deploy's refused
+    builds from their bounds (#215).
 
     The caller receives a decision, not the policy: the rules stay here, so an
     agent has nothing to reinterpret and nothing to leak. Repository state that
@@ -4104,12 +4105,13 @@ def authorize(request, verifier=None, admin=False, now=None, caller=None, provid
                     if after:
                         metering.name_after_wait(refused, after, action, claim, context, "CI")
                 metering.record_refusal(ledger, refused, action, claim, context, caller, seen, now,
-                                        trace["request_id"], (budget_policy()["limits"] or {}).get("accounts"))
+                                        trace["request_id"], (budget_policy()["limits"] or {}).get("accounts"),
+                                        spend_bounds)
                 return metered_finish(refused)
         outcome = metering.evaluate_repo(action, policy, claim, context, caller, budget_policy()["limits"], seen,
                                          ledger, now, trace["request_id"])
         metering.record_refusal(ledger, outcome, action, claim, context, caller, seen, now, trace["request_id"],
-                                (budget_policy()["limits"] or {}).get("accounts"))
+                                (budget_policy()["limits"] or {}).get("accounts"), spend_bounds)
         return metered_finish(outcome)
 
     if action == "database.migrate":
@@ -5949,6 +5951,19 @@ def budget_view(now=None):
                 borrowed = entry.setdefault("borrowed_by_project", {})
                 borrowed[project] = borrowed.get(project, 0) + 1
         view["used"] = per_action
+        spend = {}
+        for row in ledger.spend_day(day):
+            entry = spend.setdefault(row["account"], {
+                "cap_usd_cents": ((budget["limits"] or {}).get("accounts") or {}).get(row["account"], {})
+                .get("usd_cents_per_day"), "used_micro_usd": 0, "open": 0, "settled": 0, "released": 0,
+                "granted": 0})
+            entry["used_micro_usd"] += metering.reservation_spend(row)
+            entry["open" if row["state"] in ("reserved", "submitted") else row["state"]] += 1
+            entry["granted"] += 1 if row.get("grant_id") else 0
+        for entry in spend.values():
+            # Micro-dollars are what is held; cents are shown rounded up, never below what is held.
+            entry["used_usd_cents"] = metering.cents(entry["used_micro_usd"])
+        view["spend"] = spend
     return view
 
 
@@ -6663,9 +6678,6 @@ def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
                             remedy="Retry in a minute. If it persists, the owner checks ACP_VERCEL_TOKEN.")
     found = [{"project": p["name"], "project_id": p["id"], "existing": True, **live[p["id"]]}
              for p in projects if live[p["id"]]]
-    if len(found) == len(projects):
-        return {"decision": "ALLOW", "reason": "ALREADY_DEPLOYED", "target": target, "sha": sha,
-                "deployments": found}
     request = {"agent_id": body.get("agent_id") or caller["id"],
                "actor_id": body.get("actor_id") or "acp-caller:" + caller["id"],
                "session_id": body.get("session_id") or "deploy-" + sha[:12],
@@ -6674,7 +6686,26 @@ def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
                                     "remote_url": f"https://github.com/{owner}/{name}.git", "head_sha": sha},
                "context": {"trigger": "acp_deploy", "ref": ref, "new_sha": sha, "reason": reason,
                            "provider": "vercel"}}
+    accounts = (budget_policy()["limits"] or {}).get("accounts")
+    try:
+        account = providers.vercel_account(team)
+    except providers.ProviderError as exc:
+        raise UpstreamError(502, "PROVIDER_RESPONSE_DIVERGED", f"The policy's Vercel team id is unusable ({exc.detail}).",
+                            remedy="The owner corrects metered.providers.vercel.team_id in the policy.")
+    cap = metering.spend_cap(accounts, account)
+    spend = None
+    if cap:
+        spend = _spend_prepare(owner, name, sha, target, rebuild, projects, live, team, account, cap, caller, now,
+                               transaction, ledger)
+        if spend.get("answer"):
+            return {**spend["answer"], "target": target, "sha": sha, "deployments": found}
+        found += spend["submitted"]
+    if len(found) == len(projects):
+        return {"decision": "ALLOW", "reason": "ALREADY_SUBMITTED" if (spend or {}).get("submitted")
+                else "ALREADY_DEPLOYED", "target": target, "sha": sha, "deployments": found}
+    bounds = {pid: item["bound"] for pid, item in (spend or {}).get("items", {}).items()}
     memo = prefetch_authorize_evidence(json.dumps(request).encode()) if postgres_store.enabled() else {}
+    capped = None
     for attempt in range(SERIALIZATION_ATTEMPTS):
         # A conflict with a concurrent request rolls the whole decision back, so asking again is safe; the
         # authorize route retries the same way.
@@ -6682,29 +6713,291 @@ def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
             with transaction():
                 decision = authorize(request, verifier=_from_memo(memo, "verify", github_evidence), now=now,
                                      caller=caller, provider_evidence=_from_memo(memo, "provider", provider_evidence),
-                                     ledger=ledger, internal_deploy=True)
+                                     ledger=ledger, internal_deploy=True, spend_bounds=bounds)
+                if spend and decision.get("decision") == "ALLOW":
+                    _spend_reserve(spend, owner, name, sha, target, rebuild, account, cap, caller, now, ledger,
+                                   decision.get("request_id") or os.urandom(8).hex())
+            break
+        except _SpendCapReached as exc:
+            # Raised inside the transaction, so the decision's counted rows rolled back with it.
+            capped = exc
             break
         except postgres_store.StorageError as exc:
             if not postgres_store.serialization_failure(exc) or attempt + 1 == SERIALIZATION_ATTEMPTS:
                 raise
             time.sleep(0.05 * (attempt + 1))
+    if capped is not None:
+        answer = _spend_refusal(capped, owner, name, sha, target, request, caller, account, accounts, bounds,
+                                projects, now, transaction, ledger)
+        return {**answer, "target": target, "sha": sha, "deployments": found}
     if decision.get("decision") != "ALLOW":
         return {**decision, "target": target, "sha": sha, "deployments": found}
     deployments = list(found)
+    done = {d["project_id"] for d in found}
     for project in projects:
-        if live[project["id"]]:
+        if project["id"] in done:
             continue
+        key = ((spend or {}).get("items", {}).get(project["id"]) or {}).get("key")
+        if key:
+            # Submitted before the call: a create whose answer is lost stays held at its full bound and is never
+            # sent twice; asking again looks for it on Vercel instead.
+            with transaction():
+                ledger.spend_mark(key, "submitted", now)
         try:
             made = providers.vercel_create_deployment(project, sha, branch, target, team)
         except providers.ProviderError as exc:
+            if key and _create_rejected(exc):
+                with transaction():
+                    ledger.spend_mark(key, "released", now)
             raise UpstreamError(502, "DEPLOY_NOT_CREATED",
                                 f"ACP counted this build but Vercel did not create the deployment for "
-                                f"{project['name']} ({exc.kind}: {exc.detail}).",
+                                f"{project['name']} ({exc.kind}: {exc.detail})." +
+                                (" Its spend stays reserved until ACP sees whether Vercel started it."
+                                 if key and not _create_rejected(exc) else ""),
                                 remedy="Check the project in Vercel. Asking again reuses a deployment that did start "
                                        "and creates only what is missing.",
                                 deployments=deployments)
-        deployments.append({"project": project["name"], "project_id": project["id"], "existing": False, **made})
+        if key:
+            with transaction():
+                ledger.spend_attach(key, made["deployment_id"], now)
+        deployments.append({"project": project["name"], "project_id": project["id"], "existing": False, **made,
+                            **({"spend_reserved_usd_cents": metering.cents(bounds[project["id"]]["micro_usd"])}
+                               if key else {})})
     return {**decision, "target": target, "sha": sha, "deployments": deployments}
+
+
+# ------------------------------------------------------------------ dollar cap on ACP deploys (#215)
+
+SPEND_RECONCILE_LIMIT = 5          # settled per deploy request; the rest stay held at their bounds until the next
+SPEND_MAX_ATTEMPTS = 20            # closed reservations of one commit and target before ACP stops building it
+FINAL_DEPLOYMENT_STATES = frozenset({"READY", "ERROR", "CANCELED", "DELETED"})
+
+
+class _SpendCapReached(Exception):
+    """Raised inside the decision's transaction so its counted rows roll back with it."""
+
+    def __init__(self, project, used, bound, limit):
+        super().__init__(project["id"])
+        self.project, self.used, self.bound, self.limit = project, used, bound, limit
+
+
+def _create_rejected(exc):
+    """Vercel answered the create with a definite refusal, so no build started. A timeout, a lost connection, a
+    5xx, 408 or 429 may have started one, and the reservation stays held."""
+    match = re.fullmatch(r"HTTP (4\d\d)", exc.detail or "")
+    return bool(match) and match.group(1) not in ("408", "429")
+
+
+def reconcile_spend(account, team, now, transaction, ledger, limit=SPEND_RECONCILE_LIMIT):
+    """Settle the account's submitted reservations whose builds Vercel finished, from Vercel's billed CPU minutes.
+    A finished build Vercel reports no CPU minutes for is settled at its bound. One Vercel can't read stays held."""
+    with transaction():
+        rows = ledger.spend_open(account, limit)
+    settled = 0
+    for row in rows:
+        try:
+            bill = providers.vercel_deployment_billing(row["deployment_id"], team)
+        except providers.ProviderError:
+            continue                    # still held at its full bound; the next request tries again
+        if bill["state"] not in FINAL_DEPLOYMENT_STATES:
+            continue
+        measured = bill["cpu_minutes"] is not None
+        cpu = bill["cpu_minutes"] if measured else row["bound_cpu_minutes"]
+        with transaction():
+            ledger.spend_settle(row["reservation_key"], {
+                "source": "vercel" if measured else "bound", "billable_minutes": bill["billable_minutes"],
+                "cpu_minutes": cpu, "micro_usd": cpu * row["rate_micro_usd"], "recorded_at": now})
+        settled += 1
+    return settled
+
+
+def _spend_prepare(owner, name, sha, target, rebuild, projects, live, team, account, cap, caller, now, transaction,
+                   ledger):
+    """Before any decision: settle what finished, bound each build this deploy would start, and find the
+    reservations an identical earlier request left. Returns {"answer"} to stop, else the plan."""
+    if ledger is None:
+        return {"answer": {"decision": "REVERIFY_REQUIRED", "reason": "BUDGET_LEDGER_UNAVAILABLE",
+                           "detail": "The dollar cap needs the shared PostgreSQL ledger.",
+                           "remedy": "Send this to the ACP endpoint that runs on PostgreSQL."}}
+    reconcile_spend(account, team, now, transaction, ledger)
+    items, submitted = {}, []
+    for project in projects:
+        key, prior = None, None
+        for attempt in range(SPEND_MAX_ATTEMPTS):
+            key = metering.reservation_key(account, project["id"], sha, target, "acp_deploy", rebuild) if attempt == 0 \
+                else metering.record_key("spend-attempt", account, project["id"], sha, target, rebuild, attempt)
+            with transaction():
+                prior = ledger.spend_reservation_get(key)
+            if prior is None or prior["state"] in ("reserved", "submitted"):
+                break
+        else:
+            return {"answer": {"decision": "DENY", "reason": "SPEND_ATTEMPTS_EXHAUSTED",
+                               "detail": f"{SPEND_MAX_ATTEMPTS} builds of {project['name']} at this commit and target "
+                                         "already finished or were refused by Vercel.",
+                               "remedy": "Fix the build and deploy a new commit."}}
+        if live[project["id"]]:
+            if prior and prior["state"] == "submitted" and not prior["deployment_id"]:
+                # The deployment a lost answer hid: it is on Vercel, so the reservation settles from it.
+                with transaction():
+                    ledger.spend_attach(key, live[project["id"]]["deployment_id"], now)
+            continue
+        if prior and prior["state"] == "submitted":
+            # An identical request already sent this build. Vercel says whether it exists; nothing is sent again.
+            try:
+                seen = providers.vercel_find_deployment(project["id"], sha, target, team,
+                                                        since=prior["created_at"] - 60)
+            except providers.ProviderError as exc:
+                raise UpstreamError(502, "PROVIDER_EVIDENCE_UNAVAILABLE", f"ACP could not read Vercel ({exc.kind}).",
+                                    remedy="Retry in a minute; the earlier build stays reserved meanwhile.")
+            if seen and not prior["deployment_id"]:
+                with transaction():
+                    ledger.spend_attach(key, seen["deployment_id"], now)
+            if seen or prior["deployment_id"]:
+                submitted.append({"project": project["name"], "project_id": project["id"], "existing": True,
+                                  **(seen or {"deployment_id": prior["deployment_id"], "url": None, "state": None,
+                                              "inspector_url": None})})
+                continue
+            return {"answer": {"decision": "REVERIFY_REQUIRED", "reason": "DEPLOY_UNRECONCILED",
+                               "detail": f"An earlier request sent the build of {project['name']} to Vercel and its "
+                                         "answer was lost. Vercel does not list it yet, so ACP holds its spend and "
+                                         "sends nothing again.",
+                               "remedy": "Ask again in a few minutes. If Vercel never shows it, the owner checks the "
+                                         "project's deployments.", "retry_after": 120}}
+        try:
+            path = (project["root_directory"].strip("/") + "/vercel.json") if project.get("root_directory") \
+                else "vercel.json"
+            config = providers.github_json_file(owner, name, path, sha, lambda o: owner_token(o)[0])
+            machine = providers.vercel_last_build_machine(project["id"], now, team_id=team)
+        except providers.ProviderError as exc:
+            raise UpstreamError(502, "PROVIDER_EVIDENCE_UNAVAILABLE",
+                                f"ACP could not read what bounds this build ({exc.provider} {exc.kind}).",
+                                remedy="Retry in a minute. No build was started.")
+        bounded = metering.spend_bound(project, config, machine, cap)
+        if "refused" in bounded:
+            detail, remedy = bounded["refused"]
+            return {"answer": {"decision": "DENY", "reason": "SPEND_UNBOUNDED", "detail": detail, "remedy": remedy},
+                    "unbounded": project}
+        items[project["id"]] = {"project": project, "bound": bounded["bound"], "key": key,
+                                "held": prior is not None}
+    return {"items": items, "submitted": submitted}
+
+
+def _spend_reserve(spend, owner, name, sha, target, rebuild, account, cap, caller, now, ledger, request_id):
+    """Inside the decision's transaction: hold each new build's bound against the account's day, or raise
+    _SpendCapReached (which rolls the decision back) unless an owner's spend grant names this exact build."""
+    ledger.spend_lock(account)
+    day = metering.budget_day(now)
+    limit = cap["usd_cents_per_day"] * metering.MICRO_USD_PER_CENT
+    # The whole fan-out is decided before anything is written: each build either fits under the cap on top of
+    # those before it, or takes the owner grant that names it. A grant-covered build still counts as spend.
+    used, grants = ledger.spend_reserved_micro_usd(account, day), {}
+    new = [pid for pid in sorted(spend["items"]) if not spend["items"][pid]["held"]]
+    for pid in new:
+        item, bound = spend["items"][pid], spend["items"][pid]["bound"]
+        if used + bound["micro_usd"] > limit:
+            grants[pid] = ledger.spend_grant_take(account, pid, owner.lower(), name.lower(), sha, target,
+                                                  bound["micro_usd"], item["key"], now)
+            if grants[pid] is None:
+                raise _SpendCapReached(item["project"], used, bound, limit)
+        used += bound["micro_usd"]
+    for pid in new:
+        item, bound, grant = spend["items"][pid], spend["items"][pid]["bound"], grants.get(pid)
+        ledger.spend_reserve({
+            "reservation_key": item["key"], "account": account, "project_id": pid,
+            "resource_owner": owner.lower(), "resource_name": name.lower(), "sha": sha, "target": target,
+            "operation": "acp_deploy", "rebuild": rebuild, "request_id": request_id, "caller_id": caller["id"],
+            "state": "reserved", "bound_minutes": bound["minutes"], "bound_vcpus": bound["vcpus"],
+            "bound_cpu_minutes": bound["cpu_minutes"], "rate_micro_usd": bound["rate_micro_usd"],
+            "bound_micro_usd": bound["micro_usd"], "grant_id": grant, "budget_day": day, "created_at": now})
+
+
+def _spend_refusal(capped, owner, name, sha, target, request, caller, account, accounts, bounds, projects, now,
+                   transaction, ledger):
+    project, bound = capped.project, capped.bound
+    outcome = metering.Outcome(
+        "AUTH_REQUIRED", "SPEND_CAP_REACHED",
+        f"Building {project['name']} could cost up to ${metering.cents(bound['micro_usd']) / 100:.2f} "
+        f"({bound['minutes']} min x {bound['vcpus']} vCPU), and {account} has "
+        f"${metering.cents(capped.used) / 100:.2f} of today's ${capped.limit // metering.MICRO_USD_PER_CENT / 100:.2f} "
+        "cap already reserved or spent. Nothing was built or counted.",
+        "Wait for tomorrow's cap (UTC), or ask the owner for a spend grant for this exact build: "
+        + _admin_command(f"spend-grant --account {account} --repo {owner}/{name} --project {project['id']} "
+                         f"--sha {sha} --target {target} --max-usd-cents {metering.cents(bound['micro_usd'])} "
+                         "--reason '<why>' --apply"))
+    evidence = {"builds": [{"provider": "vercel", "project": p["name"], "project_id": p["id"], "would_build": True,
+                            "account": account} for p in projects if p["id"] in bounds]}
+    with transaction():
+        metering.record_refusal(ledger, outcome, "hosted_build", request["repository_claim"], request["context"],
+                                caller, evidence, now, os.urandom(8).hex(), accounts, bounds)
+    return {"decision": outcome.decision, "reason": outcome.reason, "detail": outcome.detail,
+            "remedy": outcome.remedy, "spend": {"account": account, "used_usd_cents": metering.cents(capped.used),
+                                               "cap_usd_cents": capped.limit // metering.MICRO_USD_PER_CENT,
+                                               "bound_usd_cents": metering.cents(bound["micro_usd"]),
+                                               "bound": bound}}
+
+
+SPEND_GRANT_FIELDS = frozenset({"account", "owner", "name", "project_id", "sha", "target", "max_usd_cents",
+                                "expires_minutes", "reason", "request_id"})
+
+
+def issue_spend_grant(body, now=None):
+    """An owner's grant past the dollar cap for one build: one account, project, commit and target, used once."""
+    now = time.time() if now is None else now
+    if not isinstance(body, dict) or set(body) != SPEND_GRANT_FIELDS:
+        raise TargetError(400, "INVALID_REQUEST", "A spend grant is {" + ", ".join(sorted(SPEND_GRANT_FIELDS)) + "}.",
+                          remedy="Send exactly those fields.")
+    account, owner, name = body["account"], body["owner"], body["name"]
+    if not isinstance(account, str) or not re.fullmatch(r"vercel:[A-Za-z0-9_-]{1,64}", account):
+        raise TargetError(400, "INVALID_REQUEST", "account is vercel:<team id>.", field="account")
+    if not isinstance(owner, str) or not isinstance(name, str) or not REPO_PATTERN_RE.match(f"{owner}/{name}") \
+            or name == "*":
+        raise TargetError(400, "INVALID_REQUEST", "owner and name name one repository.", field="name")
+    project, sha, target = body["project_id"], body["sha"], body["target"]
+    if not isinstance(project, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", project):
+        raise TargetError(400, "INVALID_REQUEST", "project_id is the Vercel project id.", field="project_id")
+    if not isinstance(sha, str) or not metering.FULL_SHA.match(sha):
+        raise TargetError(400, "INVALID_REQUEST", "sha is the full commit id.", field="sha")
+    if target not in DEPLOY_TARGETS:
+        raise TargetError(400, "INVALID_REQUEST", "target is preview or production.", field="target")
+    most, minutes, reason = body["max_usd_cents"], body["expires_minutes"], body["reason"]
+    if not isinstance(most, int) or isinstance(most, bool) or not 1 <= most <= 10_000_000:
+        raise TargetError(400, "INVALID_REQUEST", "max_usd_cents is 1..10000000.", field="max_usd_cents")
+    if not isinstance(minutes, int) or isinstance(minutes, bool) or not 5 <= minutes <= 1440:
+        raise TargetError(400, "INVALID_REQUEST", "expires_minutes is 5..1440.", field="expires_minutes")
+    if not isinstance(reason, str) or not 8 <= len(reason.strip()) <= 512:
+        raise TargetError(400, "INVALID_REQUEST", "reason is 8..512 characters.", field="reason")
+    request_id = body["request_id"]
+    if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9._-]{8,64}", request_id):
+        raise TargetError(400, "INVALID_REQUEST", "request_id is 8..64 characters of [A-Za-z0-9._-].",
+                          field="request_id")
+    registry = policy_registry()
+    governed = None if registry["error"] else match_policy(registry, {"owner": owner, "name": name})
+    vercel = (((governed or {}).get("policy") or {}).get("metered") or {}).get("providers", {}).get("vercel") or {}
+    if not governed or governed["state"] != "ACTIVE" or project not in (vercel.get("project_ids") or []):
+        raise TargetError(404, "PROJECT_NOT_METERED", f"No active policy for {owner}/{name} meters Vercel project "
+                          f"{project}, so this grant could never apply.", field="project_id",
+                          remedy="Check the repository and project id the refusal named.")
+    if providers.vercel_account(vercel.get("team_id")) != account:
+        raise TargetError(400, "ACCOUNT_MISMATCH", f"{owner}/{name} builds on "
+                          f"{providers.vercel_account(vercel.get('team_id'))}, not {account}; a grant never crosses "
+                          "accounts.", field="account")
+    ledger = store_ledger()
+    if ledger is None:
+        raise TargetError(503, "BUDGET_LEDGER_UNAVAILABLE", "Spend grants need the shared PostgreSQL ledger.")
+    grant_id = "sg-" + metering.record_key("spend-grant", account, project, owner.lower(), name.lower(), sha, target,
+                                           request_id)[:16]
+    stored = ledger.spend_grant_issue({
+        "grant_id": grant_id, "account": account, "project_id": project, "resource_owner": owner.lower(),
+        "resource_name": name.lower(), "sha": sha, "target": target,
+        "max_micro_usd": most * metering.MICRO_USD_PER_CENT, "issued_at": now, "expires_at": now + minutes * 60,
+        "issued_by": "owner", "reason": reason.strip()})
+    if stored["created"]:
+        emit_event("SPEND_GRANT_ISSUED", now=now, action="hosted_build", resource_id=f"{owner}/{name}".lower(),
+                   detail=f"up to {most} cents for {project} at {sha[:12]} ({target}): {reason.strip()}")
+    return {"grant_id": grant_id, "account": account, "repository": f"{owner}/{name}", "project_id": project,
+            "sha": sha, "target": target, "max_usd_cents": stored["max_micro_usd"] // metering.MICRO_USD_PER_CENT,
+            "used": stored["used_by"] is not None, "expires_at": iso(float(stored["expires_at"])),
+            "existing": not stored["created"]}
 
 
 def claim_ci_job(body, caller, now, ledger):
@@ -7191,6 +7484,7 @@ ENDPOINTS = {
     "POST /internal/enrollment/claim": "a runner takes the oldest queued bootstrap adoption (runner)",
     "POST /internal/enrollment/result": "a runner sends the installer's files, or why it could not (runner)",
     "POST /internal/budget/grant": "issue an owner grant past a budget or for production (administrative credential)",
+    "POST /internal/budget/spend-grant": "issue an owner grant past the dollar cap for one exact build (administrative credential)",
     "POST /internal/subagent/release": "release a heavy_subagent lease when the subagent stops",
     "GET /internal/posture": "every governed repository's build behaviour and risky settings, ranked, with fixes",
     "POST /internal/posture/refresh": "re-read providers read-only (owner or coordinator credential)",
@@ -7568,6 +7862,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                      "/internal/ci-jobs/claim", "/internal/ci-jobs/enqueue", "/internal/ci-jobs/cancel",
                      "/internal/ci-jobs/state", "/internal/deploy",
                      "/internal/integrity/snapshot", "/internal/subagent/release", "/internal/budget/grant",
+                     "/internal/budget/spend-grant",
                      "/internal/posture/refresh", "/internal/documents", "/internal/enrollment/claim",
                      "/internal/enrollment/result"):
             raise TargetError(405, "METHOD_NOT_ALLOWED", f"{route} is a POST.",
@@ -7620,6 +7915,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if route == "/internal/enrollment/result":
                 self.reply(200, adoption_result(self.json_body(maximum=ADOPT_MAX_BODY), caller_for(self), time.time(),
                                                 store_ledger()))
+                return
+            if route == "/internal/budget/spend-grant":
+                if not admin_authorized(self):
+                    raise TargetError(403, "ADMIN_REQUIRED", "Spend grants need the administrative credential.",
+                                      remedy="The owner runs scripts/policy-admin.py spend-grant ... --apply.")
+                self.reply(200, issue_spend_grant(self.json_body()))
                 return
             if route == "/internal/budget/grant":
                 if not admin_authorized(self):
