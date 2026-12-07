@@ -22,7 +22,7 @@ from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 import metering
 import postgres_store
@@ -206,6 +206,112 @@ def store_document(body, handler):
     _DOCUMENTS.pop(name, None)
     emit_event("SIGNED_DOCUMENT_STORED", document=name, version=stored["version"], digest=digest)
     return {"name": name, "version": stored["version"], "digest": digest, "source": f"db:{name}@v{stored['version']}"}
+
+
+# ---------------------------------------------------------------- automatic enrollment
+
+# A repository carrying the ACP client is enrolled the first time it asks ACP about a protected action.
+ENROLL_MARKER = ".agents/acp/VERSION"
+ENROLL_METERED_ACTIONS = ("hosted_build", "manual_ci", "production_merge")
+ENROLL_NEGATIVE_TTL = 600            # seconds a repository that could not be enrolled is not looked at again
+_ENROLL_SKIPPED = {}
+
+
+def auto_enroll_enabled():
+    return os.getenv("ACP_AUTO_ENROLL", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def auto_enroll(owner, name, now=None):
+    """Enroll one ungoverned repository on ACP's own authority, or say why not: (policy text, None) or (None, why).
+    The text returned is the stored policy document that now governs it.
+
+    It writes only what `policy-admin.py enroll` would for a new repository -- version 1 of a default
+    policy, the metered actions on, and the Vercel projects git-linked to it -- and only when every one of
+    these holds: the GitHub App is installed on the owner, GitHub reports the repository as neither archived
+    nor a fork, it carries ENROLL_MARKER on its default branch, and the stored policy document names no
+    policy for it or with its id. It never changes an existing policy. Enrolling only adds protections, so
+    a repository that does not qualify, or any read that fails, leaves it ungoverned (fail closed).
+    """
+    now = time.time() if now is None else now
+    slug = f"{owner}/{name}".lower()
+    if not auto_enroll_enabled():
+        return None, "ACP_AUTO_ENROLL is off"
+    if not (postgres_store.enabled() and postgres_store.active() and os.getenv("ACP_POLICY_SIGNING_KEY", "")):
+        return None, "this deployment cannot store a signed policy"
+    if now - _ENROLL_SKIPPED.get(slug, {}).get("at", -ENROLL_NEGATIVE_TTL) < ENROLL_NEGATIVE_TTL:
+        return None, _ENROLL_SKIPPED[slug]["why"]
+
+    def skip(why):
+        _ENROLL_SKIPPED[slug] = {"at": now, "why": why}
+        return None, why
+
+    if owner_installation(owner) is None:
+        return skip(f"the ACP GitHub App is not installed on {owner}")
+    try:
+        repo = repo_api(owner, f"/repos/{owner}/{name}")
+    except (OSError, ValueError, TargetError, UpstreamError) as exc:     # HTTPError and URLError are OSErrors
+        return skip(f"GitHub did not return {owner}/{name}: {str(exc)[:120]}")
+    fields = (repo.get("owner") or {}).get("login"), repo.get("name"), repo.get("default_branch")
+    if not all(isinstance(value, str) and value for value in fields) or \
+            f"{fields[0]}/{fields[1]}".lower() != slug:
+        return skip(f"GitHub's answer for {owner}/{name} did not name that repository and its default branch")
+    if repo.get("archived") is not False or repo.get("fork") is not False:
+        return skip(f"{fields[0]}/{fields[1]} is {'archived' if repo.get('archived') else 'a fork'}")
+    owner, name, branch = fields
+    try:
+        repo_api(owner, f"/repos/{owner}/{name}/contents/{ENROLL_MARKER}?ref={quote(branch, safe='')}")
+    except HTTPError as exc:
+        return skip(f"{owner}/{name} has no {ENROLL_MARKER} on {branch}" if exc.code == 404 else
+                    f"GitHub did not return {ENROLL_MARKER} for {owner}/{name}: HTTP {exc.code}")
+    except (OSError, ValueError, TargetError, UpstreamError) as exc:
+        return skip(f"GitHub did not return {ENROLL_MARKER} for {owner}/{name}: {str(exc)[:120]}")
+    providers_block = {}
+    try:
+        linked = [(team["id"], project["id"]) for team in providers.vercel_teams(now)
+                  for project in providers.vercel_team_projects(team["id"], now)
+                  if (project.get("linked_repository") or "").lower() == slug]
+    except providers.ProviderError as exc:
+        return skip(f"Vercel projects could not be read: {exc.detail}")
+    if linked:
+        team = max(sorted({t for t, _ in linked}), key=lambda t: sum(1 for x, _ in linked if x == t))
+        providers_block["vercel"] = {"project_ids": sorted(p for t, p in linked if t == team)[:10], "team_id": team}
+
+    row = postgres_store.latest_document("policy")
+    current = row["document"] if row else os.getenv(DOCUMENT_SEEDS["policy"], "").strip()
+    version = row["version"] if row else 0
+    document = json.loads(current) if current else []
+    if isinstance(document, dict) and "policies" not in document:
+        document = [document]                                # a single policy object, as load_policies allows
+    entries = document["policies"] if isinstance(document, dict) else document
+    policy_id = f"{owner}-{name}".lower()
+    for entry in entries:
+        repository = entry.get("repository") or {}
+        if f"{repository.get('owner')}/{repository.get('name')}".lower() == slug:
+            return current, None                             # stored already (another host, or this one's cache is stale)
+        if entry.get("policy_id") == policy_id:
+            return skip(f"policy id {policy_id} is already taken by another repository")
+    policy = {"policy_id": policy_id, "version": 1, "status": "active",
+              "repository": {"owner": owner, "name": name,
+                             "canonical_remote": f"https://github.com/{owner}/{name}.git"},
+              "protected_actions": sorted({*DEFAULT_PROTECTED_ACTIONS, *ENROLL_METERED_ACTIONS}),
+              "metered": {"production_branches": [branch], "providers": providers_block}}
+    policy["signature"] = policy_signature(policy_digest(policy))
+    policy["signing_key_id"] = signing_key_id()
+    entries = [*entries, policy]
+    updated = {**document, "policies": entries} if isinstance(document, dict) else entries
+    text = json.dumps(updated, separators=(",", ":"), sort_keys=True)
+    error = document_errors("policy", text) or document_rollback("policy", text)
+    if error:
+        return skip(f"the enrolled document would not load: {error[:160]}")
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    stored = postgres_store.current().document_insert("policy", version, digest, text, "acp-auto-enroll")
+    if stored is None:
+        return None, "another policy version was stored first; the next request tries again"
+    postgres_store.current().after_commit(lambda: _DOCUMENTS.pop("policy", None))
+    emit_event("POLICY_AUTO_ENROLLED", now=now, repository=f"{owner}/{name}", policy_id=policy_id,
+               document="policy", version=stored["version"], digest=digest,
+               providers=sorted(providers_block))
+    return text, None
 
 
 def document_view(name, handler):
@@ -1933,7 +2039,7 @@ EVENT_SEVERITY = {
     "SESSION_STARTED": "INFO", "SESSION_RESUMED": "INFO", "PROTECTED_EFFECT_PENDING": "INFO",
     "REMOTE_CHANGED": "NOTICE", "BRANCH_PROTECTION_CHANGED": "NOTICE",
     "POLICY_DIGEST_CHANGED": "NOTICE", "NOTICE_DIGEST_CHANGED": "NOTICE",
-    "CREDENTIALS_ROTATED": "NOTICE",
+    "CREDENTIALS_ROTATED": "NOTICE", "POLICY_AUTO_ENROLLED": "NOTICE",
 }
 SEVERITIES = ("INFO", "NOTICE", "WARNING", "HIGH", "CRITICAL")
 SEVERITY_RANK = {name: index for index, name in enumerate(SEVERITIES)}
@@ -1992,8 +2098,9 @@ REMEDIES = {
                                        "authorization naming this exact ref.",
     "POLICY_INVALID": "The owner re-signs the policy (scripts/policy-admin.py); GET /internal/policy names the "
                       "invalid one. Keep working locally or on a branch meanwhile.",
-    "POLICY_NOT_FOUND": "Keep the work local or on a branch. The owner registers the repository with "
-                        "python3 scripts/policy-admin.py register OWNER/NAME --apply.",
+    "POLICY_NOT_FOUND": "Keep the work local or on a branch. ACP enrolls a repository by itself once the "
+                        "ACP GitHub App is installed on its owner and it carries .agents/acp/VERSION on its "
+                        "default branch; the detail says which is missing.",
     "POLICY_INACTIVE": "Keep the work local or on a branch until the owner reactivates the policy.",
     "REPOSITORY_MISMATCH": "Run from a clone of the governed repository itself, not a fork or a rename.",
     "REMOTE_MISMATCH": "Point origin at the repository's canonical remote (git remote set-url origin <url>) "
@@ -2977,13 +3084,17 @@ def authorize(request, verifier=None, admin=False, now=None, caller=None, provid
             {"kind": "shared", "id": "shared", "repos": None}
     if ledger is DEFAULT_LEDGER:
         ledger = store_ledger()
-    record = None
+    record, not_enrolled = None, None
     try:
         registry = policy_registry()
     except Exception as exc:                                 # cannot happen via the API above; fail closed anyway
         registry = {"policies": {}, "error": str(exc)[:200], "source": "unknown"}
     if registry["error"] is None:
         record = match_policy(registry, claim)
+        if record is None and claim.get("owner") and claim.get("name"):
+            enrolled, not_enrolled = auto_enroll(claim["owner"], claim["name"], now)
+            if enrolled is not None:
+                record = match_policy(load_policies(enrolled, "auto-enroll"), claim)
     policy = (record or {}).get("policy") or {}
 
     def finish(decision, reason, detail=None, **extra):
@@ -3360,7 +3471,8 @@ def authorize(request, verifier=None, admin=False, now=None, caller=None, provid
                       "The policy configuration could not be loaded, so protected actions are refused.")
     if record is None:
         return finish("DENY", "POLICY_NOT_FOUND",
-                      "No active ACP policy governs this repository, so protected actions are refused.")
+                      "No active ACP policy governs this repository, so protected actions are refused."
+                      + (f" ACP did not enroll it: {not_enrolled}." if not_enrolled else ""))
     if record["state"] == "INVALID":
         return finish("DENY", "POLICY_INVALID", f"The governing policy did not verify: {record['error']}.")
     if record["state"] != "ACTIVE":

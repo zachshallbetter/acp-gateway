@@ -21,6 +21,7 @@ database once a deployment has one; the matching variables only seed it. See
 | `ACP_CLIENT_RELEASES_FILE` | no | Path to the released-bootstrap-client list. Defaults to the bundled `client_releases.json`. |
 | `ACP_POLICY` | for policy | The policy document as literal JSON. Seeds the shared database until its first stored version; the source on file storage. |
 | `ACP_POLICY_FILE` | for policy | Path to the same, if you prefer a mounted file. Takes precedence over the database and `ACP_POLICY`. |
+| `ACP_AUTO_ENROLL` | no | `0` stops ACP enrolling a repository that carries `.agents/acp/VERSION` on its first request (default on; see [OPERATIONS.md](OPERATIONS.md#enrolling-a-repository)). |
 | `ACP_DOCUMENT_TTL_SECONDS` | no | How long a host keeps the signed documents it read from the database (default 15, at most 300). |
 | `ACP_POLICY_SIGNING_KEY` | recommended | HMAC-SHA256 key for policy signatures. Set it and every policy must carry a valid `signature`. |
 | `ACP_REQUIRE_PRODUCTION_CONTROLS` | no | `1`/`true`/`yes` makes startup fail unless the production controls are set. On file storage: policy signing, capability signing, `ACP_SECURITY_STATE_FILE`, `ACP_AUDIT_LOG` and audit hash chaining. On PostgreSQL: policy signing, capability signing, a database URL and audit hash chaining; PostgreSQL storage enforces these whether or not this is set. |

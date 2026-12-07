@@ -4,7 +4,7 @@ Every test that needs provider evidence injects a fake verifier. Nothing here
 touches the network, GitHub, or a real credential -- which is itself part of the
 point: the policy must be evaluable when GitHub is not there at all.
 """
-import hashlib, hmac, http.client, json, os, sys, threading
+import contextlib, hashlib, hmac, http.client, json, os, sys, threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -672,8 +672,11 @@ class _DocumentStore:
         versions = self.rows.setdefault(name, [])
         if len(versions) != expected:
             return None
-        versions.append({"version": expected + 1, "document": text, "digest": digest})
+        versions.append({"version": expected + 1, "document": text, "digest": digest, "written_by": written_by})
         return versions[-1]
+
+    def after_commit(self, callback):
+        callback()
 
 
 def test_an_older_signed_document_cannot_replace_a_newer_one():
@@ -707,6 +710,127 @@ def test_an_older_signed_document_cannot_replace_a_newer_one():
             except gateway.TargetError as exc:
                 assert exc.status == 409 and exc.code == "DOCUMENT_ROLLBACK", exc
         assert put("callers", 2, callers(3, "a"))["version"] == 3, "a newer version is still accepted"
+
+
+NEW_REPO = "New-Site"
+
+
+def enrolling(store, repo=None, marker=True, installed=True, projects=(), **environ):
+    """A Postgres-backed deployment whose GitHub App sees NEW_REPO, which may carry the ACP client."""
+    repo = {"owner": {"login": OWNER}, "name": NEW_REPO, "full_name": f"{OWNER}/{NEW_REPO}",
+            "default_branch": "trunk", "archived": False, "fork": False, **(repo or {})}
+
+    def github(owner, path):
+        if path == f"/repos/{OWNER}/{NEW_REPO}":
+            return repo
+        if path.startswith(f"/repos/{OWNER}/{NEW_REPO}/contents/.agents/acp/VERSION?ref=trunk") and marker:
+            if marker == "error":
+                raise gateway.HTTPError(path, 502, "Bad Gateway", {}, None)
+            return {"type": "file"}
+        raise gateway.HTTPError(path, 404, "Not Found", {}, None)
+
+    gateway._ENROLL_SKIPPED.clear()
+    store.events = []
+    # The database is patched in only while auto_enroll runs: the rest of authorize keeps its in-memory state.
+    database = [patch.object(gateway.postgres_store, "enabled", return_value=True),
+                patch.object(gateway.postgres_store, "active", return_value=True),
+                patch.object(gateway.postgres_store, "current", return_value=store),
+                patch.object(gateway.postgres_store, "latest_document", side_effect=store.latest),
+                patch.object(gateway, "emit_event", side_effect=lambda event, **fields: store.events.append(event))]
+    real = gateway.auto_enroll
+
+    def with_database(*args, **kwargs):
+        with contextlib.ExitStack() as inner:
+            for cm in database:
+                inner.enter_context(cm)
+            return real(*args, **kwargs)
+
+    stack = contextlib.ExitStack()
+    for cm in (env(**environ), patch.object(gateway, "auto_enroll", side_effect=with_database),
+               patch.object(gateway, "owner_installation", return_value={"login": OWNER} if installed else None),
+               patch.object(gateway, "repo_api", side_effect=github),
+               patch.object(gateway.providers, "vercel_teams", return_value=[{"id": "team_A", "slug": "a"}]),
+               patch.object(gateway.providers, "vercel_team_projects",
+                            return_value=[{"id": pid, "name": pid, "linked_repository": f"{OWNER}/{NEW_REPO}"}
+                                          for pid in projects])):
+        stack.enter_context(cm)
+    return stack
+
+
+def deploy_new_repo():
+    return gateway.authorize(request("production.deploy", repository_claim={"owner": OWNER, "name": NEW_REPO}),
+                             verifier=verifier())
+
+
+def test_a_repository_carrying_the_acp_client_is_enrolled_on_its_first_request():
+    fresh()
+    store = _DocumentStore()
+    with enrolling(store, projects=["prj_2", "prj_1"]):
+        out = deploy_new_repo()
+        again = deploy_new_repo()
+        stored = store.latest("policy")
+        loaded = gateway.load_policies(stored["document"], "test")["policies"]
+    assert out["reason"] != "POLICY_NOT_FOUND" and out["policy_id"] == "example-org-new-site", out
+    assert out["policy_version"] == 1, out
+    assert again["policy_id"] == "example-org-new-site", again
+    assert len(store.rows["policy"]) == 1 and stored["written_by"] == "acp-auto-enroll", store.rows
+    record = loaded["example-org-new-site"]
+    assert record["state"] == "ACTIVE", record
+    enrolled = record["policy"]
+    assert enrolled["repository"]["canonical_remote"] == f"https://github.com/{OWNER}/{NEW_REPO}.git"
+    assert set(enrolled["protected_actions"]) == {*gateway.DEFAULT_PROTECTED_ACTIONS, *gateway.ENROLL_METERED_ACTIONS}
+    assert enrolled["metered"] == {"production_branches": ["trunk"],
+                                   "providers": {"vercel": {"project_ids": ["prj_1", "prj_2"], "team_id": "team_A"}}}
+    assert "notice-enforcer" in loaded, "the policies already in force are kept"
+    assert store.events.count("POLICY_AUTO_ENROLLED") == 1, store.events
+
+
+def test_a_repository_that_does_not_qualify_stays_ungoverned_and_says_why():
+    cases = ((dict(marker=False), "has no .agents/acp/VERSION on trunk"),
+             (dict(installed=False), "App is not installed"),
+             (dict(repo={"archived": True}), "is archived"),
+             (dict(repo={"fork": True}), "is a fork"),
+             (dict(marker="error"), "did not return .agents/acp/VERSION for Example-Org/New-Site: HTTP 502"),
+             (dict(repo={"name": "Other"}), "did not name that repository"),
+             (dict(ACP_AUTO_ENROLL="0"), "ACP_AUTO_ENROLL is off"))
+    for options, why in cases:
+        fresh()
+        store = _DocumentStore()
+        with enrolling(store, **options):
+            out = deploy_new_repo()
+        assert out["decision"] == "DENY" and out["reason"] == "POLICY_NOT_FOUND", (options, out)
+        assert why in out["detail"], (options, out["detail"])
+        assert store.rows == {}, (options, store.rows)
+
+
+def test_auto_enrollment_never_replaces_a_stored_policy():
+    fresh()
+    store = _DocumentStore()
+    taken = signed(policy(policy_id="example-org-new-site"))          # the id, for another repository
+    store.document_insert("policy", 0, "d", json.dumps([taken]), "owner")
+    with enrolling(store):
+        out = deploy_new_repo()
+    assert out["reason"] == "POLICY_NOT_FOUND" and "already taken by another repository" in out["detail"], out
+    assert len(store.rows["policy"]) == 1
+    fresh()
+    governing = signed(policy(policy_id="owner-made", repository={"owner": OWNER, "name": NEW_REPO,
+                                                                  "canonical_remote": REMOTE}))
+    store = _DocumentStore()
+    store.document_insert("policy", 0, "d", json.dumps([governing]), "owner")
+    with enrolling(store):
+        out = deploy_new_repo()                                       # this host's cache has not seen it yet
+    assert out["policy_id"] == "owner-made", out
+    assert len(store.rows["policy"]) == 1, "the stored policy is used, not replaced"
+
+
+def test_a_repository_whose_vercel_projects_cannot_be_read_is_not_enrolled_half_metered():
+    fresh()
+    store = _DocumentStore()
+    with enrolling(store), patch.object(gateway.providers, "vercel_teams",
+                                        side_effect=gateway.providers.ProviderError("vercel", "unavailable", "timeout")):
+        out = deploy_new_repo()
+    assert out["reason"] == "POLICY_NOT_FOUND" and "Vercel projects could not be read" in out["detail"], out
+    assert store.rows == {}
 
 
 def test_a_recovery_authorization_cannot_reach_another_ref_or_sha():

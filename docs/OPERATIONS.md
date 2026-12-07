@@ -84,7 +84,22 @@ action is refused with `POLICY_NOT_FOUND` inside `ACP_POLICY_SCOPE`, and
 answered `ALLOW` / `OUT_OF_POLICY_SCOPE` (`policy_effect: NOT_GOVERNED`)
 outside it.
 
-The operator enrolls repositories with one command:
+ACP enrolls a repository by itself the first time an agent there asks it about a
+protected action, when all of these hold: the ACP GitHub App is installed on the
+repository's owner, GitHub reports the repository as neither archived nor a
+fork, and it carries `.agents/acp/VERSION` (the bootstrap's ACP client) on its
+default branch. It stores version 1 of the same policy `enroll` writes: the
+default protected actions plus `hosted_build`, `manual_ci` and
+`production_merge`, the default branch as the production branch, and the Vercel
+projects git-linked to the repository. The policy is signed with the
+deployment's key and written as the next version of the policy document by
+`acp-auto-enroll`, with a `POLICY_AUTO_ENROLLED` event. Automatic enrollment
+never changes a stored policy. A repository that doesn't qualify, or whose
+GitHub or Vercel reads fail, stays ungoverned: the `POLICY_NOT_FOUND` detail
+says why, and ACP doesn't look at it again for ten minutes. Set
+`ACP_AUTO_ENROLL=0` to turn it off.
+
+The operator can also enroll repositories with one command:
 
 ```bash
 python3 scripts/policy-admin.py enroll OWNER/NAME [OWNER/NAME ...]           # dry run
