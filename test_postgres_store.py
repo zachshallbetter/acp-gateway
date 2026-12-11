@@ -56,6 +56,32 @@ class PostgresStoreTests(unittest.TestCase):
     def tearDownClass(cls):
         postgres_store.close_pool()
 
+    def test_dns_grant_exact_value_and_durable_single_use(self):
+        context = {"dns_provider": "vercel", "dns_team_id": "team_Test123",
+                   "dns_domain": "example.com", "dns_name": "@", "dns_type": "TXT",
+                   "dns_value": "fixture", "dns_ttl": "300"}
+        claim = {"owner": "synthetic", "name": "dns"}
+        now = time.time()
+        with postgres_store.transaction():
+            keys = gateway.security_keys(claim, "dns-fixture")
+            _, token = gateway.build_capability("authorization", {"actor_id": "dns-fixture"}, claim,
+                {"policy_id": "test", "version": 1}, "dns.record.create", context, now, keys)
+        body = {"capability_token": token, "action": "dns.record.create", "context": context}
+        with postgres_store.transaction():
+            mismatch = {**body, "context": {**context, "dns_value": "different"}}
+            self.assertEqual(gateway.consume_dns_capability(mismatch)["reason"], "AUTHORIZED_ACTION_MISMATCH")
+        def attempt():
+            try:
+                with postgres_store.transaction():
+                    return gateway.consume_dns_capability(body)["valid"]
+            except postgres_store.StorageError:
+                return False
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(lambda _: attempt(), range(2))), [False, True])
+        postgres_store.close_pool()
+        with postgres_store.transaction():
+            self.assertEqual(gateway.consume_dns_capability(body)["reason"], "CONSUMED")
+
     def test_migrations_are_repeatable_and_checksum_drift_is_refused(self):
         with psycopg.connect(DSN, row_factory=dict_row) as connection:
             self.assertEqual(apply_migrations(connection), [])

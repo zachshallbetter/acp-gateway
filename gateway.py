@@ -25,6 +25,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 import metering
+import dns_authorization
 import postgres_store
 import posture
 import providers
@@ -1454,7 +1455,7 @@ DEFAULT_PROTECTED_ACTIONS = ("git.remote.update", "git.protected_ref.update", "g
                              "policy.modify", "credential.modify")
 
 # Actions the gateway handles when a policy lists them. One not listed is ACTION_NOT_IN_POLICY, not unknown.
-SUPPORTED_POLICY_ACTIONS = frozenset(DEFAULT_PROTECTED_ACTIONS) | {"database.migrate"}
+SUPPORTED_POLICY_ACTIONS = frozenset(DEFAULT_PROTECTED_ACTIONS) | {"database.migrate"} | dns_authorization.ACTIONS
 
 # Refusals only the owner can clear. The answer says so and is marked not retryable.
 OWNER_ONLY_REASONS = frozenset({"ACTION_NOT_IN_POLICY", "POLICY_NOT_FOUND", "POLICY_INVALID", "POLICY_INACTIVE",
@@ -1614,6 +1615,8 @@ def validated_policy(raw):
             raise ValueError(f"{policy_id}: required_ci.sources must list run and/or reported")
     normalised = {"policy_id": policy_id, "version": version, "status": status, "repository": repo,
                   "protected_actions": sorted(set(actions)), "recovery_authorizations": recovery}
+    if "dns_scopes" in raw:
+        normalised["dns_scopes"] = dns_authorization.scopes(raw["dns_scopes"])
     if required_ci is not None:
         normalised["required_ci"] = {"gates": list(required_ci["gates"]), "sources": sorted(set(required_ci["sources"]))}
     if declared:
@@ -2347,6 +2350,31 @@ def verify_capability(token, now=None):
             "authorization_state": state}
 
 
+def consume_dns_capability(body, now=None):
+    """Spend one DNS grant against the exact pending operation before provider I/O."""
+    if not isinstance(body, dict) or set(body) != {"capability_token", "action", "context"}:
+        raise TargetError(400, "INVALID_REQUEST", "Send capability_token, action and context only.")
+    try:
+        expected = dns_authorization.context(body["action"], body["context"])
+    except (ValueError, TypeError, KeyError):
+        raise TargetError(400, "INVALID_REQUEST", "Invalid exact DNS operation context.") from None
+    if not postgres_store.enabled():
+        raise TargetError(503, "DNS_DURABLE_STORE_REQUIRED", "DNS grants require the PostgreSQL consumption ledger.")
+    now = time.time() if now is None else now
+    with state_lock():
+        checked = verify_capability(body["capability_token"], now)
+        if not checked["valid"]:
+            return {"valid": False, "reason": checked["reason"]}
+        capability = checked["capability"]
+        if (capability.get("operation") != body["action"] or capability.get("scope") != expected
+                or capability.get("single_use") is not True):
+            return {"valid": False, "reason": "AUTHORIZED_ACTION_MISMATCH"}
+        owner, _, name = capability["resource"].partition("/")
+        keys = security_keys({"owner": owner, "name": name}, capability.get("actor"))
+        consume_capability(keys, now, capability["jti"], capability.get("expires_at_epoch"))
+        return {"valid": True, "reason": "CAPABILITY_CONSUMED", "authorized_action": {"action": body["action"], **expected}}
+
+
 def build_capability(kind, parsed, claim, policy, action, scope, now, keys, ttl=None, authorization_id=None):
     expires = now + (ttl or capability_ttl())
     body = {"jti": os.urandom(12).hex(), "kind": kind,
@@ -2357,7 +2385,7 @@ def build_capability(kind, parsed, claim, policy, action, scope, now, keys, ttl=
             "policy_id": policy.get("policy_id"), "policy_version": policy.get("version"),
             "security_version": security_version(keys),
             "issued_at": iso(now), "expires_at": iso(expires), "expires_at_epoch": int(expires),
-            "single_use": kind == "recovery", "authorization_id": authorization_id}
+            "single_use": kind == "recovery" or action in dns_authorization.ACTIONS, "authorization_id": authorization_id}
     return body, issue_capability(body)
 
 
@@ -3064,8 +3092,9 @@ CONTEXT_FIELDS = {"ref", "old_sha", "new_sha", "force", "non_fast_forward",
 # shape error, caught here rather than as a type error deep in the evaluation.
 NON_STRING_FIELDS = {"context.force", "context.non_fast_forward", "context.signals",
                      "context.admission", "context.priority"} | NON_STRING_ENVELOPE
-CONTEXT_FIELDS = CONTEXT_FIELDS | metering.CONTEXT_FIELDS
+CONTEXT_FIELDS = CONTEXT_FIELDS | metering.CONTEXT_FIELDS | dns_authorization.FIELDS
 FIELD_LIMITS.update(metering.CONTEXT_LIMITS)
+FIELD_LIMITS["context.dns_value"] = 4096
 
 
 def _strict_object(value, allowed, label, nested=()):
@@ -3137,6 +3166,11 @@ def parse_authorization_request(body):
 
     claim = _strict_object(body.get("repository_claim") or workspace.get("repository_claim"),
                            CLAIM_FIELDS, "repository_claim")
+    if action in dns_authorization.ACTIONS:
+        try:
+            dns_authorization.context(action, body.get("context"))
+        except ValueError as exc:
+            raise TargetError(400, "INVALID_REQUEST", str(exc)) from None
     context = _strict_object(body.get("context"), CONTEXT_FIELDS, "context")
     if action == "database.migrate":
         required = ("source_database", "target_database", "work_item", "environment", "ref", "new_sha")
@@ -3178,6 +3212,11 @@ def parse_authorization_request(body):
                                       ("force", "force"), ("non_fast_forward", "non_fast_forward")):
         if context.get(context_key) is None and operation.get(envelope_key) is not None:
             context[context_key] = operation[envelope_key]
+    if action in dns_authorization.ACTIONS:
+        try:
+            dns_authorization.context(action, context)
+        except ValueError as exc:
+            raise TargetError(400, "INVALID_REQUEST", str(exc), remedy="Send the exact approved DNS target and record fields.") from None
     # These reach GitHub API paths, so they are held to what GitHub itself allows.
     for field in ("owner", "name"):
         if claim.get(field) is not None and not GITHUB_NAME_RE.fullmatch(str(claim[field])):
@@ -3526,6 +3565,7 @@ def authorize(request, verifier=None, admin=False, now=None, caller=None, provid
                                            ("source_database", "target_database", "work_item",
                                             "environment", "ref", "new_sha")}}
                       if action == "database.migrate" else {}),
+                   **({"action_context": dns_authorization.context(action, context)} if action in dns_authorization.ACTIONS else {}),
                    **({"admission": {name: (context.get("admission") or {}).get(name)
                                      for name in ("project", "label", "command", "cache", "attribution")},
                        "admission_state": extra.get("admission_state")}
@@ -3989,6 +4029,11 @@ def authorize(request, verifier=None, admin=False, now=None, caller=None, provid
                           expected_ref=context["ref"], expected_revision=context["new_sha"],
                           observed_ref=observed_ref.get("name"), observed_revision=observed_ref.get("sha"))
 
+    if action in dns_authorization.ACTIONS and not dns_authorization.permitted(policy, context):
+        return finish("DENY", "DNS_TARGET_NOT_IN_POLICY",
+                      "The signed policy does not permit this exact DNS provider, team and domain.",
+                      remedy="The owner must register the exact target in dns_scopes; no wildcard or inherited domain access is granted.")
+
     # 8. Verified. Ref-level rules still apply.
     fast_forward = None
     if action == "git.protected_ref.update":
@@ -4114,7 +4159,9 @@ def authorize(request, verifier=None, admin=False, now=None, caller=None, provid
                                 (budget_policy()["limits"] or {}).get("accounts"), spend_bounds)
         return metered_finish(outcome)
 
-    if action == "database.migrate":
+    if action in dns_authorization.ACTIONS:
+        scope_of = dns_authorization.context(action, context)
+    elif action == "database.migrate":
         scope_of = {name: context[name] for name in
                     ("source_database", "target_database", "work_item", "environment", "ref", "new_sha")}
     else:
@@ -7445,6 +7492,7 @@ ENDPOINTS = {
     "GET /internal/client-status": "?version=&sha256= is this formal-project-bootstrap client a known, current release",
     "GET /internal/policies/<policy_id>": "the same, for one policy",
     "POST /internal/authorize": "authorization decision for one action against the governing policy",
+    "POST /internal/dns/consume": "spend one DNS capability for the exact pending provider mutation",
     "POST /internal/verify-capability": "check a capability at the protected boundary",
     "POST /internal/recovery/complete": "report the outcome of an authorized recovery operation",
     "POST /internal/recover": "administrative containment and recovery (administrative credential)",
@@ -7858,7 +7906,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return integrity_view(owner, name)
             raise TargetError(404, "NOT_FOUND", f"No route {route}.", endpoints=ENDPOINTS)
         if route in ("/internal/authorize", "/internal/recover", "/internal/recovery/complete",
-                     "/internal/verify-capability", "/internal/report", "/internal/ci-report",
+                     "/internal/dns/consume", "/internal/verify-capability", "/internal/report", "/internal/ci-report",
                      "/internal/ci-jobs/claim", "/internal/ci-jobs/enqueue", "/internal/ci-jobs/cancel",
                      "/internal/ci-jobs/state", "/internal/deploy",
                      "/internal/integrity/snapshot", "/internal/subagent/release", "/internal/budget/grant",
@@ -7963,6 +8011,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if route == "/internal/integrity/snapshot":
                 self.reply(200, integrity_snapshot(self.json_body(snapshot=True),
                                                    verifier=github_evidence, caller=caller_for(self)))
+                return
+            if route == "/internal/dns/consume":
+                self.reply(200, consume_dns_capability(self.json_body()))
                 return
             if route == "/internal/verify-capability":
                 body = self.json_body()

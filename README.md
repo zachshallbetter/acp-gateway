@@ -192,3 +192,5 @@ public issue.
 MIT; see [LICENSE](LICENSE). Contributions are welcome under the same license;
 see [CONTRIBUTING.md](CONTRIBUTING.md). To cite the project, use
 [CITATION.cff](CITATION.cff).
+
+DNS staging supports exact Vercel team/domain scopes and one-use record grants; see [authorization](docs/AUTHORIZATION.md#scoped-dns-staging). Run `.venv/bin/python test_dns_authorization.py` with the development checks.

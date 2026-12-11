@@ -405,3 +405,30 @@ id and version, the repository claim, action, ref and SHAs, verification state,
 decision and reason. Credentials are never logged, and a scrub pass over every
 response and every audit line replaces any configured secret value that somehow
 reached it.
+
+
+## Scoped DNS staging
+
+`dns.zone.enable` and `dns.record.create` are protected actions. A signed policy must list
+both the action and an exact `dns_scopes` entry containing `provider: vercel`, `team_id`
+and `domain`. Subdomains, sibling domains and other teams do not inherit permission.
+Existing policies without this field retain their prior meaning and signatures.
+
+Requests carry `dns_provider`, `dns_team_id`, `dns_domain`; record creation also requires
+`dns_name` (`@` for apex), `dns_type`, `dns_value`, `dns_ttl` (decimal strings), and
+`dns_mx_priority` for MX only. Supported types are A, AAAA, CNAME, MX and TXT. Zone
+enablement accepts no record fields. Delegation, nameserver changes, record deletion
+and replacement are excluded. Values must be exact, bounded and free of control characters.
+
+An ALLOW signs the exact operation and values into a short-lived, single-use capability.
+Before provider I/O, POST `{capability_token, action, context}` to `/internal/dns/consume`.
+Proceed once only if `valid: true` and `authorized_action` equals the pending mutation.
+Consumption uses the existing PostgreSQL atomic ledger; file-only deployments refuse
+with `DNS_DURABLE_STORE_REQUIRED`. Never retry an ambiguous provider write: inspect
+live records first, then obtain a fresh grant if another mutation is necessary.
+
+`DNS_TARGET_NOT_IN_POLICY` means the owner must register the exact target. The owner's
+`policy-admin.py dns-scope OWNER/NAME --team-id TEAM --domain DOMAIN [--domain DOMAIN]`
+prepares and validates the signed change; `--apply` stores it. This command does not
+change DNS. Preserve Cloudflare delegation while staging, then query the assigned Vercel
+nameservers directly to verify website and service records before considering a cutover.

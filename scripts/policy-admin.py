@@ -10,6 +10,7 @@
     .venv/bin/python scripts/policy-admin.py meter OWNER/NAME [--vercel PRJ ... [--vercel-team TEAM]] [--railway-project ID
                      [--railway-service ID ...]] [--production-branch B] [--protect ACTION] [--apply]
     .venv/bin/python scripts/policy-admin.py protect OWNER/NAME ACTION [--apply]
+    .venv/bin/python scripts/policy-admin.py dns-scope OWNER/NAME --team-id TEAM --domain DOMAIN [--apply]
     .venv/bin/python scripts/policy-admin.py budget-policy [--limits FILE] [--accounts FILE] [--client-minimum V] [--apply]
     .venv/bin/python scripts/policy-admin.py budget-grant --action A [--repo OWNER/NAME] --uses N
                      --expires 2h --reason TEXT [--apply]
@@ -595,6 +596,44 @@ def cmd_protect(args) -> int:
     return 0
 
 
+def cmd_dns_scope(args) -> int:
+    """Add exact DNS targets without granting delegation, deletion or other teams."""
+    rp = load_register_policy()
+    import dns_authorization
+    targets = dns_authorization.scopes([
+        {"provider": "vercel", "team_id": args.team_id, "domain": domain} for domain in args.domain])
+    owner, _, name = args.repository.partition("/")
+    if not owner or not name or "/" in name:
+        raise SystemExit("error: repository must be OWNER/NAME")
+    key = keychain("ACP_POLICY_SIGNING_KEY")
+    version, document = production_policy()
+    policies = list(document["policies"] if isinstance(document, dict) else document)
+    policy = find_policy(policies, owner, name)
+    if policy is None:
+        raise SystemExit("error: register the repository policy first")
+    previous = list(policy.get("dns_scopes") or [])
+    merged = dns_authorization.scopes(previous + [t for t in targets if t not in previous])
+    actions = sorted(set(policy.get("protected_actions") or rp.gateway.DEFAULT_PROTECTED_ACTIONS)
+                     | dns_authorization.ACTIONS)
+    if policy.get("dns_scopes") == merged and sorted(policy.get("protected_actions", [])) == actions:
+        print("nothing to change")
+        return 0
+    candidate = {k: v for k, v in policy.items() if k not in ("signature", "signing_key_id")}
+    candidate.update(dns_scopes=merged, protected_actions=actions, version=int(policy["version"]) + 1)
+    signed = rp.sign(candidate, key, KEY_ID)
+    remaining = [signed if p is policy else p for p in policies]
+    updated = {**document, "policies": remaining} if isinstance(document, dict) else remaining
+    if any(r["state"] != "ACTIVE" for r in rp.validate(updated, key, KEY_ID).values()):
+        raise SystemExit("error: updated policy document does not validate; nothing changed")
+    print(f"DNS scopes for {args.repository}: {json.dumps(merged, sort_keys=True)}")
+    report_change(policy, signed)
+    if not args.apply:
+        print("dry run: pass --apply to write it")
+        return 0
+    write_document(version, updated)
+    return 0
+
+
 def cmd_require_ci(args) -> int:
     """Set (or remove) the CI a production merge must pass on the merged tree: gate names from the repository's
     .agents/project/ci.json, and which results count (run by an internal runner, reported by an agent, or both)."""
@@ -1058,6 +1097,11 @@ def main() -> int:
     meter.add_argument("--merges-per-day", type=int, metavar="N",
                        help="production merges a day for this repository (0..500)")
     meter.add_argument("--apply", action="store_true")
+    dns = sub.add_parser("dns-scope", help="add exact Vercel team/domain scopes for zone enablement and record creation")
+    dns.add_argument("repository", metavar="OWNER/NAME")
+    dns.add_argument("--team-id", required=True)
+    dns.add_argument("--domain", action="append", required=True)
+    dns.add_argument("--apply", action="store_true")
     protect = sub.add_parser("protect", help="add one protected action; the metered block is kept")
     protect.add_argument("repository", metavar="OWNER/NAME")
     protect.add_argument("action", metavar="ACTION", help="for example database.migrate")
@@ -1128,7 +1172,7 @@ def main() -> int:
         raise SystemExit("error: run this from an acp-gateway checkout")
     return {"register": cmd_register, "grant": cmd_grant, "repin": cmd_repin,
             "unregister": cmd_unregister, "meter": cmd_meter, "protect": cmd_protect,
-            "require-ci": cmd_require_ci, "recover": cmd_recover, "budget-policy": cmd_budget_policy,
+            "dns-scope": cmd_dns_scope, "require-ci": cmd_require_ci, "recover": cmd_recover, "budget-policy": cmd_budget_policy,
             "budget-grant": cmd_budget_grant, "spend-grant": cmd_spend_grant, "caller": cmd_caller, "enroll": cmd_enroll,
             "coverage": cmd_coverage}[args.command](args)
 

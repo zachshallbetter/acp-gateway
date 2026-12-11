@@ -56,6 +56,24 @@ def existing():
                     "protected_actions": ["git.remote.update"]})]
 
 
+class DNSAdminTests(unittest.TestCase):
+    def test_exact_scopes_apply_once_and_preserve_existing_policy(self):
+        fake = FakeStore(existing())
+        args = argparse.Namespace(repository="o/a", team_id="team_Test123", domain=["example.com"], apply=False)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(admin, "keychain", return_value=KEY), \
+             patch.multiple(admin, **fake.patches()), \
+             patch.object(admin, "POLICY_FILE", Path(tmp) / "policy.json"), redirect_stdout(io.StringIO()):
+            self.assertEqual(admin.cmd_dns_scope(args), 0)
+            self.assertEqual(fake.writes, [])
+            args.apply = True
+            self.assertEqual(admin.cmd_dns_scope(args), 0)
+            self.assertEqual(fake.patched[0]["repository"], existing()[0]["repository"])
+            self.assertIn("git.remote.update", fake.patched[0]["protected_actions"])
+            self.assertEqual(fake.patched[0]["dns_scopes"], [{"provider": "vercel", "team_id": "team_Test123", "domain": "example.com"}])
+            self.assertEqual(admin.cmd_dns_scope(args), 0)
+            self.assertEqual(len(fake.writes), 1)
+
+
 class RegisterTests(unittest.TestCase):
     def run_register(self, document, *repositories, apply=False, key=KEY):
         fake = FakeStore(document)
