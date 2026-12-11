@@ -254,6 +254,11 @@ change ACP itself and are authorized only by the separate
 gateway bearer every agent holds does not double as permission to rewrite the
 policy that binds it.
 
+For a scoped `credential.modify` request, send `context.ref` and
+`context.new_sha`. Include `context.old_sha` when applicable. The allow
+response returns the action and those exact fields in `authorized_action`.
+The client refuses an allow response if any supplied field is missing or differs.
+
 ## Caller identity
 
 The shared bearer cannot tell a lane from a coordinator.

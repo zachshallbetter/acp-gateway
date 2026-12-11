@@ -971,6 +971,21 @@ def test_policy_modification_requires_administrative_authorization():
         assert allowed["decision"] == "ALLOW" and allowed["reason"] == "ADMINISTRATIVELY_AUTHORIZED", allowed
 
 
+def test_admin_credential_change_returns_the_exact_request_scope():
+    fresh()
+    scope = {"ref": "refs/heads/verify/preview", "old_sha": "a" * 40, "new_sha": "b" * 40}
+    with env():
+        for requested in (scope, {k: v for k, v in scope.items() if k != "old_sha"}):
+            out = gateway.authorize(request("credential.modify", context=requested), admin=True)
+            assert out["decision"] == "ALLOW", out
+            assert out["authorized_action"] == {"action": "credential.modify", **requested}, out
+        for required in ("ref", "new_sha"):
+            incomplete = {k: v for k, v in scope.items() if k != required}
+            out = gateway.authorize(request("credential.modify", context=incomplete), admin=True)
+            assert out["decision"] == "DENY" and out["reason"] == "MISSING_REF_CONTEXT", out
+            assert "authorized_action" not in out, out
+
+
 def test_the_admin_credential_is_not_the_gateway_bearer():
     fresh()
     with env(ACP_POLICY_ADMIN_TOKEN="admin-token-long-enough"), Served() as served:

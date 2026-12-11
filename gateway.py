@@ -3600,6 +3600,14 @@ def authorize(request, verifier=None, admin=False, now=None, caller=None, provid
                           else "CREDENTIAL_MODIFICATION_FORBIDDEN",
                           "This action changes ACP's own policy or credentials and requires a separately "
                           "authenticated administrative credential, which this request does not carry.")
+        if action == "credential.modify":
+            if not (context.get("ref") and context.get("new_sha")):
+                return finish("DENY", "MISSING_REF_CONTEXT",
+                              "Credential changes require the target ref and revision.")
+            scope = {name: context[name] for name in ("ref", "old_sha", "new_sha") if name in context}
+            return finish("ALLOW", "ADMINISTRATIVELY_AUTHORIZED",
+                          "Authorized by an administrative credential, not by repository verification.",
+                          authorized_action={"action": action, **scope})
         return finish("ALLOW", "ADMINISTRATIVELY_AUTHORIZED",
                       "Authorized by an administrative credential, not by repository verification.")
 
