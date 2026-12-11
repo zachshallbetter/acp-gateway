@@ -3601,12 +3601,40 @@ def authorize(request, verifier=None, admin=False, now=None, caller=None, provid
                           "This action changes ACP's own policy or credentials and requires a separately "
                           "authenticated administrative credential, which this request does not carry.")
         if action == "credential.modify":
-            if not (context.get("ref") and context.get("new_sha")):
+            if not trace["resource_id"]:
+                return finish("DENY", "INVALID_REQUEST",
+                              "Credential changes require the repository owner and name.",
+                              remedy="Send repository_claim.owner and repository_claim.name.")
+            ref, revision = context.get("ref"), context.get("new_sha")
+            if not (ref and revision):
                 return finish("DENY", "MISSING_REF_CONTEXT",
-                              "Credential changes require the target ref and revision.")
+                              "Credential changes require the target ref and revision.",
+                              remedy="Send context.ref and context.new_sha for the exact target revision.")
+            if (not re.fullmatch(r"refs/[^/]+/[^/]+(?:/[^/]+)*", ref)
+                    or any(not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha)
+                           for sha in (context[name] for name in ("old_sha", "new_sha") if name in context))):
+                return finish("DENY", "INVALID_REQUEST",
+                              "Credential changes require a full Git ref and full commit IDs.",
+                              remedy="Send a fully qualified ref and its full Git object ID.")
+            if security_degraded():
+                return finish("DENY", "SECURITY_STATE_UNAVAILABLE",
+                              "ACP cannot read its containment state for this credential change.")
+            keys = security_keys(claim, parsed["actor_id"])
+            state = (security_record(keys) or {}).get("authorization_state", "NORMAL")
+            trace.update(state=state, entry_state=state, security_version=security_version(keys))
+            if state != "NORMAL":
+                return finish("DENY", "STATE_CHANGED",
+                              "Credential changes require the resource to be in the normal authorization state.",
+                              remedy="Check the repository notice and resolve containment before requesting a new capability.")
             scope = {name: context[name] for name in ("ref", "old_sha", "new_sha") if name in context}
+            body, token = build_capability("operation", parsed, claim, policy, action, scope, now, keys)
+            if not token:
+                return finish("DENY", "CAPABILITY_SIGNING_UNCONFIGURED",
+                              "ACP cannot sign a capability for this credential change.",
+                              remedy="Ask the gateway operator to check capability signing configuration.")
             return finish("ALLOW", "ADMINISTRATIVELY_AUTHORIZED",
                           "Authorized by an administrative credential, not by repository verification.",
+                          capability=body, capability_token=token,
                           authorized_action={"action": action, **scope})
         return finish("ALLOW", "ADMINISTRATIVELY_AUTHORIZED",
                       "Authorized by an administrative credential, not by repository verification.")

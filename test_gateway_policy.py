@@ -974,16 +974,65 @@ def test_policy_modification_requires_administrative_authorization():
 def test_admin_credential_change_returns_the_exact_request_scope():
     fresh()
     scope = {"ref": "refs/heads/verify/preview", "old_sha": "a" * 40, "new_sha": "b" * 40}
-    with env():
+    with env(ACP_CAPABILITY_TTL="60"):
         for requested in (scope, {k: v for k, v in scope.items() if k != "old_sha"}):
-            out = gateway.authorize(request("credential.modify", context=requested), admin=True)
+            out = gateway.authorize(request("credential.modify", context=requested), admin=True, now=1000)
             assert out["decision"] == "ALLOW", out
             assert out["authorized_action"] == {"action": "credential.modify", **requested}, out
+            token = out["capability_token"]
+            checked = gateway.verify_capability(token, now=1059)
+            assert checked["valid"] is True, checked
+            capability = checked["capability"]
+            assert capability["kind"] == "operation"
+            assert capability["operation"] == "credential.modify"
+            assert capability["resource"] == f"{OWNER}/{REPO}".lower()
+            assert capability["scope"] == requested
+            assert gateway.verify_capability(token, now=1060)["reason"] == "EXPIRED"
         for required in ("ref", "new_sha"):
             incomplete = {k: v for k, v in scope.items() if k != required}
             out = gateway.authorize(request("credential.modify", context=incomplete), admin=True)
             assert out["decision"] == "DENY" and out["reason"] == "MISSING_REF_CONTEXT", out
             assert "authorized_action" not in out, out
+        for overrides in ({"repository_claim": claim(name=None)},
+                          {"context": {**scope, "ref": "main"}},
+                          {"context": {**scope, "new_sha": "deadbeef"}}):
+            out = gateway.authorize(request("credential.modify", context=scope) | overrides, admin=True)
+            assert out["decision"] == "DENY" and out["reason"] == "INVALID_REQUEST", out
+            assert "capability_token" not in out, out
+
+
+def test_admin_credential_change_requires_signing_and_normal_security_state():
+    fresh()
+    req = request("credential.modify", context={"ref": "refs/heads/main", "new_sha": "b" * 40})
+    with env(), patch.object(gateway, "capability_key", return_value=""):
+        out = gateway.authorize(req, admin=True)
+        assert out["decision"] == "DENY" and out["reason"] == "CAPABILITY_SIGNING_UNCONFIGURED", out
+        assert "authorized_action" not in out and "capability_token" not in out, out
+    with env():
+        keys = gateway.security_keys(req["repository_claim"], req["actor_id"])
+        gateway.write_security(keys, 1000, authorization_state="LOCKED")
+        out = gateway.authorize(req, admin=True, now=1001)
+        assert out["decision"] == "DENY" and out["authorization_state"] == "LOCKED", out
+        assert "authorized_action" not in out and "capability_token" not in out, out
+
+
+def test_admin_credential_capability_over_http():
+    fresh()
+    scope = {"ref": "refs/heads/main", "new_sha": "b" * 40}
+    req = request("credential.modify", context=scope)
+    with env(ACP_POLICY_ADMIN_TOKEN="admin-token-long-enough"), Served() as served:
+        for admin in (None, "test-token-long-enough-to-scrub"):
+            status, out = served.post(req, admin=admin)
+            assert status == 200 and out["decision"] == "DENY", out
+            assert "capability_token" not in out, out
+        status, out = served.post(req, admin="admin-token-long-enough")
+        assert status == 200 and out["decision"] == "ALLOW", out
+        status, checked = served.post({"capability_token": out["capability_token"]},
+                                      path="/internal/verify-capability")
+        assert status == 200 and checked["valid"] is True, checked
+        assert checked["capability"]["scope"] == scope, checked
+        status, checked = served.post({"capability_token": "invalid"}, path="/internal/verify-capability")
+        assert status == 200 and checked["valid"] is False, checked
 
 
 def test_the_admin_credential_is_not_the_gateway_bearer():
