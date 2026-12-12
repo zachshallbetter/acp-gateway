@@ -6766,14 +6766,23 @@ def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
                               f"{repo.get('owner')}/{repo.get('name')}, not {owner}/{name}, so ACP will not build "
                               "this repository there.", remedy="Link the project to this repository in Vercel, or "
                               "unlink it, then ask again.")
-        if target == "preview" and not project.get("has_production") and not live[project["id"]]:
-            # Vercel makes a project's first deployment a production one, and the create API has no way to ask for
-            # Preview instead (#226). Refused before anything is decided or counted.
-            raise TargetError(409, "PREVIEW_WOULD_BE_PRODUCTION", f"Vercel project {project['name']} has no "
-                              "production deployment, and Vercel makes a project's first deployment a production "
-                              "one, so this preview cannot stay in Preview. Nothing was built or counted.",
-                              remedy="The project needs a production deployment before ACP can build a preview "
-                                     "there; that first deployment is a production change the owner decides.")
+        if target == "preview" and not project.get("has_deployment") and not live[project["id"]]:
+            # Vercel makes a project's first deployment a production one unless it names a custom environment
+            # (#226). The first preview goes to the project's one custom environment; previews follow from there.
+            try:
+                environments = providers.vercel_custom_environments(project["id"], team)
+            except providers.ProviderError as exc:
+                raise UpstreamError(502, "PROVIDER_EVIDENCE_UNAVAILABLE", f"ACP could not read Vercel ({exc.kind}).",
+                                    remedy="Retry in a minute. Nothing was built or counted.")
+            if len(environments) != 1:
+                raise TargetError(409, "PREVIEW_WOULD_BE_PRODUCTION", f"Vercel project {project['name']} has no "
+                                  "deployment yet, and Vercel makes a project's first deployment a production one "
+                                  "unless it goes to a custom environment. The project has "
+                                  f"{len(environments) or 'no'} custom environments, so ACP cannot choose one. "
+                                  "Nothing was built or counted.",
+                                  remedy="The owner gives the project exactly one custom environment, with the "
+                                         "variables the first build needs; ACP builds the first deployment there.")
+            project["deploy_target"] = "custom:" + environments[0]["id"]
     request = {"agent_id": body.get("agent_id") or caller["id"],
                "actor_id": body.get("actor_id") or "acp-caller:" + caller["id"],
                "session_id": body.get("session_id") or "deploy-" + sha[:12],
@@ -6840,8 +6849,8 @@ def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
             with transaction():
                 ledger.spend_mark(key, "submitted", now)
         try:
-            made = providers.vercel_create_deployment(project, sha, branch, target, team,
-                                                      source={"owner": owner, "name": name})
+            made = providers.vercel_create_deployment(project, sha, branch, project.get("deploy_target", target),
+                                                      team, source={"owner": owner, "name": name})
         except providers.DeploymentOutOfScope as exc:
             # Vercel built something, but not what was approved. It stays reserved against the cap, is never
             # retried and is never reported as the approved deployment; the owner decides what happens to it.
@@ -6955,7 +6964,7 @@ def _spend_prepare(owner, name, sha, target, rebuild, projects, live, team, acco
         if prior and prior["state"] == "submitted":
             # An identical request already sent this build. Vercel says whether it exists; nothing is sent again.
             try:
-                seen = providers.vercel_find_deployment(project["id"], sha, target, team,
+                seen = providers.vercel_find_deployment(project["id"], sha, project.get("deploy_target", target), team,
                                                         since=prior["created_at"] - 60)
             except providers.ProviderError as exc:
                 raise UpstreamError(502, "PROVIDER_EVIDENCE_UNAVAILABLE", f"ACP could not read Vercel ({exc.kind}).",
@@ -6971,7 +6980,10 @@ def _spend_prepare(owner, name, sha, target, rebuild, projects, live, team, acco
                     raise UpstreamError(502, "PROVIDER_EVIDENCE_UNAVAILABLE",
                                         f"ACP could not read Vercel ({exc.kind}).",
                                         remedy="Retry in a minute; the earlier build stays reserved meanwhile.")
-                why = providers.deployment_in_scope(seen, project["id"], target)
+                why = providers.deployment_in_scope(seen, project["id"], project.get("deploy_target", target))
+                if why and target == "preview" and seen.get("project_id") == project["id"] and \
+                        (seen.get("environment") or "").startswith("custom:"):
+                    why = None      # the project's first preview, which went to its custom environment
                 if why:
                     return {"answer": {"decision": "DENY", "reason": "DEPLOY_OUT_OF_SCOPE",
                                        "detail": f"An earlier request's build of {project['name']}, "

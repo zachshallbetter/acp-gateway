@@ -29,7 +29,7 @@ def project(pid="prj_widget", **overrides):
            "repository": {"owner": OWNER, "name": REPO, "production_branch": "main", "repo_id": "123"},
            "build_machine_selection": "fixed", "build_machine_type": "standard",
            "install_command": "timeout 5m npm ci", "build_command": "timeout 10m next build",
-           "has_production": True}
+           "has_deployment": True}
     out.update(overrides)
     return out
 
@@ -82,6 +82,8 @@ def deploy(payload, vercel, ledger, caller=LANE, projects=None, config=None, mac
             patch.object(providers, "vercel_find_deployment", vercel.find), \
             patch.object(providers, "vercel_create_deployment", vercel.create), \
             patch.object(providers, "vercel_deployment", vercel.get), \
+            patch.object(providers, "vercel_custom_environments",
+                         lambda pid, team_id=None: [{"id": "env_rehearsal", "slug": "rehearsal"}]), \
             patch.object(providers, "vercel_deployment_billing", vercel.billing), \
             patch.object(providers, "github_json_file", lambda *a, **k: config), \
             patch.object(providers, "vercel_last_build_machine", lambda *a, **k: machine), \
@@ -260,6 +262,16 @@ def test_a_build_in_the_wrong_environment_stays_held_and_blocks_a_retry():
         again = deploy(body(), vercel, ledger)
     assert again["decision"] == "DENY" and again["reason"] == "DEPLOY_OUT_OF_SCOPE", again
     assert vercel.created == [] and ledger.spend_reserved_micro_usd(ACCOUNT, DAY) == BOUND_MICRO
+
+
+def test_asking_again_after_a_first_build_in_the_custom_environment_reuses_it():
+    with capped():
+        fresh()
+        ledger, vercel = metering.MemoryLedger(), Vercel()
+        first = deploy(body(), vercel, ledger, projects={"prj_widget": project(has_deployment=False)})
+        again = deploy(body(), vercel, ledger, projects={"prj_widget": project()})    # now it has one
+    assert first["decision"] == "ALLOW" and vercel.made["dpl_1"]["environment"] == "custom:env_rehearsal", first
+    assert again["reason"] == "ALREADY_SUBMITTED" and vercel.created == ["prj_widget"], again
 
 
 def test_a_rebuild_retry_reuses_its_submitted_reservation():

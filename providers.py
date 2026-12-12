@@ -238,8 +238,9 @@ def vercel_project(project_id, now=None, fetch=_fetch, team_id=None, fresh=False
             raise ProviderError("vercel", "DIVERGED", "project.resourceConfig.buildMachineSelection is unknown")
         targets = _need("vercel", raw, "targets", dict, "project", optional=True) or {}
         return {"id": raw["id"], "name": raw["name"], "repository": repo,
-                # Vercel makes a project's first deployment a production one, whatever the request says (#226).
-                "has_production": bool(targets.get("production")),
+                # Vercel makes a project's first deployment a production one unless it names a custom
+                # environment (#226). Any current deployment, in any environment, means that first one is made.
+                "has_deployment": any(targets.values()),
                 "create_deployments": create,
                 "ignore_command": _need("vercel", raw, "commandForIgnoringBuildStep", str, "project",
                                         optional=True),
@@ -294,11 +295,17 @@ def _deployment_view(raw, where):
     environment = raw.get("target")
     if environment not in (None, "production", "staging") and not isinstance(environment, str):
         raise ProviderError("vercel", "DIVERGED", f"{where}.target is not a string")
+    custom = raw.get("customEnvironment")
+    if custom is not None:
+        # A deployment in a custom environment still reports target "production"; the environment it names is
+        # where it went.
+        environment = "custom:" + _need("vercel", custom, "id", str, where + ".customEnvironment")
     return {"deployment_id": _need("vercel", raw, "id", str, where, optional=True) or
             _need("vercel", raw, "uid", str, where),
             "url": url if url.startswith("https://") else "https://" + url,
             "state": state, "inspector_url": _need("vercel", raw, "inspectorUrl", str, where, optional=True),
-            # Vercel's target: null is a Preview deployment, "production" a production one (#226).
+            # Vercel's target: null is a Preview deployment, "production" a production one, and a named custom
+            # environment is "custom:<env id>" (#226).
             "environment": "preview" if environment is None else environment,
             "project_id": _need("vercel", raw, "projectId", str, where, optional=True)}
 
@@ -322,6 +329,15 @@ def deployment_in_scope(made, project_id, target):
     return None
 
 
+def vercel_custom_environments(project_id, team_id=None, fetch=_fetch):
+    """The project's custom environments as [{"id", "slug"}] (GET /v9/projects/{id}/custom-environments)."""
+    raw = fetch("vercel", _vercel_url(f"/v9/projects/{quote(project_id, safe='')}/custom-environments", team_id),
+                _vercel_token(team_id))
+    return [{"id": _need("vercel", env, "id", str, "environments[]"),
+             "slug": _need("vercel", env, "slug", str, "environments[]")}
+            for env in _need("vercel", raw, "environments", list, "custom-environments")]
+
+
 def vercel_deployment(deployment_id, team_id=None, fetch=_fetch):
     """One deployment as ACP reports it, with its project and environment (GET /v13/deployments/{id})."""
     raw = fetch("vercel", _vercel_url("/v13/deployments/" + quote(deployment_id, safe=""), team_id),
@@ -330,12 +346,15 @@ def vercel_deployment(deployment_id, team_id=None, fetch=_fetch):
 
 
 def vercel_find_deployment(project_id, sha, target, team_id=None, fetch=_fetch, since=None):
-    """The newest live deployment of `project_id` built from `sha` for `target` (production|preview), or None.
+    """The newest live deployment of `project_id` built from `sha` for `target` (production|preview|custom:<env
+    id>), or None.
 
     It is how ACP stays idempotent per (project, commit, target) without a store of its own: Vercel is the
     record of what was deployed. `since` (epoch seconds) looks only at deployments created from then on: a
     spend reservation asks it whether its own create reached Vercel. Never cached."""
-    query = {"projectId": project_id, "target": target, "sha": sha, "limit": 20}
+    query = {"projectId": project_id, "sha": sha, "limit": 20}
+    if not target.startswith("custom:"):
+        query["target"] = target
     if since is not None:
         query["since"] = int(since * 1000)
     raw = fetch("vercel", _vercel_url("/v6/deployments", team_id, **query), _vercel_token(team_id))
@@ -352,12 +371,12 @@ def vercel_find_deployment(project_id, sha, target, team_id=None, fetch=_fetch, 
 
 def vercel_create_deployment(project, sha, branch, target, team_id=None, fetch=_fetch, source=None):
     """Create a deployment of `project` at `sha` on `branch` (POST /v13/deployments) and return it once Vercel's
-    answer shows it is that project in `target` (production|preview).
+    answer shows it is that project in `target` (production|preview|custom:<env id>).
 
     The source is the project's linked GitHub repository, or for a project with no link, `source`: the governed
     repository as {"owner", "name"}. A preview leaves `target` out, which the API documents as Preview; Vercel
-    still makes a project's first deployment a production one, so the caller refuses a preview of a project that
-    has none (#226), and the answer is checked here whatever was asked."""
+    still makes a project's first deployment a production one, so the caller sends a project's first preview to
+    its custom environment instead (#226), and the answer is checked here whatever was asked."""
     repo = project.get("repository")
     if repo:
         if not repo.get("repo_id"):
@@ -370,6 +389,8 @@ def vercel_create_deployment(project, sha, branch, target, team_id=None, fetch=_
     body = {"name": project["name"], "project": project["id"], "gitSource": git_source}
     if target == "production":
         body["target"] = "production"
+    elif target.startswith("custom:"):
+        body["customEnvironmentSlugOrId"] = target[len("custom:"):]
     raw = fetch("vercel", _vercel_url("/v13/deployments", team_id, skipAutoDetectionConfirmation="1"),
                 _vercel_token(team_id), body=body)
     made = _deployment_view(raw, "deployment")

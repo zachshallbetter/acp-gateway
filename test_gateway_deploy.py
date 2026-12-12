@@ -14,9 +14,9 @@ import providers  # noqa: E402
 from test_gateway_metering import (COORDINATOR, LANE, NOW, OWNER, REPO, SHA, env, evidence, fresh,  # noqa: E402
                                    policy, request, verifier)
 
-PROJECT = {"id": "prj_widget", "name": "widget", "has_production": True,
+PROJECT = {"id": "prj_widget", "name": "widget", "has_deployment": True,
            "repository": {"owner": OWNER, "name": REPO, "production_branch": "main", "repo_id": "123"}}
-REHEARSAL = {"id": "prj_rehearsal", "name": "widget-rehearsal", "has_production": False, "repository": None}
+REHEARSAL = {"id": "prj_rehearsal", "name": "widget-rehearsal", "has_deployment": False, "repository": None}
 MADE = {"deployment_id": "dpl_new", "url": "https://widget-abc.vercel.app", "state": "QUEUED",
         "inspector_url": None}
 
@@ -45,11 +45,12 @@ class Vercel:
         return dict(MADE)
 
 
-def deploy(payload, caller, vercel, provide=None, ledger=None, projects=None):
+def deploy(payload, caller, vercel, provide=None, ledger=None, projects=None, environments=()):
     ledger = ledger if ledger is not None else metering.MemoryLedger()
     projects = projects or {"prj_widget": PROJECT}
     with patch.object(providers, "vercel_project",
                       lambda pid, now=None, team_id=None, fresh=False: dict(projects[pid])), \
+            patch.object(providers, "vercel_custom_environments", lambda pid, team_id=None: list(environments)), \
             patch.object(providers, "vercel_find_deployment", vercel.find), \
             patch.object(providers, "vercel_create_deployment", vercel.create), \
             patch.object(gateway, "github_evidence", verifier()), \
@@ -283,7 +284,7 @@ def rehearsal_bound():
         "project_ids": ["prj_widget"], "preview_project_ids": ["prj_rehearsal"]}}}))
 
 
-BOTH = {"prj_widget": PROJECT, "prj_rehearsal": {**REHEARSAL, "has_production": True}}
+BOTH = {"prj_widget": PROJECT, "prj_rehearsal": {**REHEARSAL, "has_deployment": True}}
 
 
 def test_a_preview_naming_the_preview_only_project_builds_exactly_that_one():
@@ -322,15 +323,28 @@ def test_production_on_a_preview_only_project_and_unbound_projects_are_refused()
     assert vercel.created == []
 
 
-def test_a_preview_on_a_project_with_no_production_deployment_is_refused_before_counting():
+def test_the_first_preview_of_an_undeployed_project_goes_to_its_custom_environment():
     with rehearsal_bound():
         fresh()
-        vercel, ledger = Vercel(), metering.MemoryLedger()
-        exc = refused(lambda: deploy(body(project="prj_rehearsal"), LANE, vercel, ledger=ledger,
-                                     projects={"prj_widget": PROJECT, "prj_rehearsal": REHEARSAL}),
-                      409, "PREVIEW_WOULD_BE_PRODUCTION")
-    assert vercel.created == [] and ledger.ledger_count(metering.budget_day(NOW), ["hosted_build"]) == 0
-    assert "first deployment" in exc.detail
+        vercel = Vercel()
+        out, _ = deploy(body(project="prj_rehearsal"), LANE, vercel,
+                        projects={"prj_widget": PROJECT, "prj_rehearsal": REHEARSAL},
+                        environments=[{"id": "env_rehearsal", "slug": "rehearsal"}])
+    assert out["decision"] == "ALLOW", out
+    assert [(c["project"], c["target"]) for c in vercel.created] == [("prj_rehearsal", "custom:env_rehearsal")]
+
+
+def test_an_undeployed_project_without_exactly_one_custom_environment_is_refused_before_counting():
+    for environments in ([], [{"id": "env_a", "slug": "a"}, {"id": "env_b", "slug": "b"}]):
+        with rehearsal_bound():
+            fresh()
+            vercel, ledger = Vercel(), metering.MemoryLedger()
+            exc = refused(lambda: deploy(body(project="prj_rehearsal"), LANE, vercel, ledger=ledger,
+                                         projects={"prj_widget": PROJECT, "prj_rehearsal": REHEARSAL},
+                                         environments=environments),
+                          409, "PREVIEW_WOULD_BE_PRODUCTION")
+        assert vercel.created == [] and ledger.ledger_count(metering.budget_day(NOW), ["hosted_build"]) == 0
+        assert "custom environment" in exc.detail
 
 
 def test_a_project_linked_to_another_repository_is_not_built():
@@ -393,14 +407,55 @@ def test_finding_a_deployment_skips_one_in_the_wrong_environment():
     assert found["deployment_id"] == "dpl_p"
 
 
-def test_the_project_reports_whether_it_has_a_production_deployment():
+def test_the_project_reports_whether_it_has_any_deployment():
     raw = {"id": "prj_widget", "name": "widget"}
     with patch.dict("os.environ", {"ACP_VERCEL_TOKEN": "v-token"}):
         providers._CACHE.clear()
         empty = providers.vercel_project("prj_widget", NOW, fetch=lambda *a, **k: raw, fresh=True)
         live = providers.vercel_project("prj_widget", NOW, fetch=lambda *a, **k: {
             **raw, "targets": {"production": {"id": "dpl_1"}}}, fresh=True)
-    assert empty["has_production"] is False and live["has_production"] is True
+        custom = providers.vercel_project("prj_widget", NOW, fetch=lambda *a, **k: {
+            **raw, "targets": {"env_rehearsal": {"id": "dpl_2"}}}, fresh=True)
+    assert empty["has_deployment"] is False and live["has_deployment"] is True and custom["has_deployment"] is True
+
+
+def test_a_custom_environment_deployment_is_named_by_its_environment_not_its_target():
+    sent = []
+
+    def fetch(provider, url, token, body=None):
+        sent.append(body)
+        # Observed 2026-12-12: a first deployment into a custom environment reports target "production".
+        return {"id": "dpl_c", "url": "w.vercel.app", "readyState": "QUEUED", "projectId": "prj_widget",
+                "target": "production", "customEnvironment": {"id": "env_rehearsal", "slug": "rehearsal"}}
+    with patch.dict("os.environ", {"ACP_VERCEL_TOKEN": "v-token"}):
+        made = providers.vercel_create_deployment(PROJECT, SHA, "feature", "custom:env_rehearsal", fetch=fetch)
+        try:
+            providers.vercel_create_deployment(PROJECT, SHA, "feature", "preview", fetch=fetch)
+        except providers.DeploymentOutOfScope:
+            pass
+        else:
+            raise AssertionError("accepted a custom-environment deployment as a preview")
+        try:
+            providers.vercel_create_deployment(PROJECT, SHA, "main", "production", fetch=fetch)
+        except providers.DeploymentOutOfScope:
+            pass
+        else:
+            raise AssertionError("accepted a custom-environment deployment as production")
+    assert made["environment"] == "custom:env_rehearsal"
+    assert sent[0]["customEnvironmentSlugOrId"] == "env_rehearsal" and "target" not in sent[0]
+
+
+def test_the_custom_environments_are_read_by_id_and_slug():
+    with patch.dict("os.environ", {"ACP_VERCEL_TOKEN": "v-token"}):
+        envs = providers.vercel_custom_environments("prj_widget", fetch=lambda *a, **k: {
+            "accountLimit": {"total": 1}, "environments": [{"id": "env_1", "slug": "rehearsal", "type": "preview"}]})
+        try:
+            providers.vercel_custom_environments("prj_widget", fetch=lambda *a, **k: {"environments": [{"id": 1}]})
+        except providers.ProviderError as exc:
+            assert exc.kind == "DIVERGED"
+        else:
+            raise AssertionError("accepted an environment without a string id")
+    assert envs == [{"id": "env_1", "slug": "rehearsal"}]
 
 
 def test_the_policy_binds_preview_only_projects_apart_from_deploy_projects():

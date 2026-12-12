@@ -499,9 +499,12 @@ builds only for a preview that names it, and a production request naming it is r
 (`PREVIEW_ONLY_PROJECT`). An unlinked project builds from the governed repository; a project linked to
 another repository is refused (`PROJECT_LINK_MISMATCH`).
 
-Vercel makes a project's first deployment a production one whatever the request asks, so ACP refuses a
-preview of a project that has no production deployment before deciding or counting it
-(`PREVIEW_WOULD_BE_PRODUCTION`, #226). That first deployment is a production change for the owner. Every
-deployment Vercel returns is then checked against the approved project and environment (`target` null is
-Preview); one that differs is answered `DEPLOY_OUT_OF_SCOPE`, is never reported as the deployment, is not
+Vercel makes a project's first deployment a production one unless the request names a custom environment
+(#226; tested 2026-12-12: the deployment lands in the custom environment, the project gets no production alias,
+and the next request with no target is a real Preview). So the first preview of a project with no deployment is
+built in the project's one custom environment, which the owner creates with the variables that build needs; a
+project with none or several is refused before anything is decided or counted (`PREVIEW_WOULD_BE_PRODUCTION`).
+Every deployment Vercel returns is then checked against the approved project and environment (`target` null is
+Preview; a custom-environment deployment reports `target: production` and is known by its `customEnvironment`);
+one that differs is answered `DEPLOY_OUT_OF_SCOPE`, is never reported as the deployment, is not
 retried, and under a dollar cap stays held against the day until Vercel bills it.
