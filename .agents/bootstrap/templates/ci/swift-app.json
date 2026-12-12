@@ -1,0 +1,40 @@
+{
+  "formatVersion": 1,
+  "template": "swift-app",
+  "toolchain": {
+    "files": [
+      "*.xcodeproj/project.pbxproj",
+      "Package.resolved"
+    ],
+    "versions": {
+      "xcode": "26"
+    }
+  },
+  "gates": [
+    {
+      "name": "fast",
+      "command": "xcodebuild build-for-testing -quiet -scheme App -destination 'platform=macOS'",
+      "when": [
+        "pull_request"
+      ],
+      "runner": "macos",
+      "timeoutMinutes": 20,
+      "requires": [
+        "xcode"
+      ]
+    },
+    {
+      "name": "full",
+      "command": "xcodebuild test-without-building -quiet -scheme App -destination 'platform=macOS'",
+      "when": [
+        "pre_merge",
+        "release"
+      ],
+      "runner": "macos",
+      "timeoutMinutes": 40,
+      "requires": [
+        "xcode"
+      ]
+    }
+  ]
+}

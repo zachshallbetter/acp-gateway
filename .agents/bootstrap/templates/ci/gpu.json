@@ -1,0 +1,36 @@
+{
+  "formatVersion": 1,
+  "template": "gpu",
+  "toolchain": {
+    "files": [
+      "pyproject.toml",
+      "requirements.txt"
+    ],
+    "versions": {
+      "cuda": "13"
+    }
+  },
+  "gates": [
+    {
+      "name": "fast",
+      "command": "make check",
+      "when": [
+        "pull_request"
+      ],
+      "runner": "linux",
+      "timeoutMinutes": 15
+    },
+    {
+      "name": "gpu",
+      "command": "make test-gpu",
+      "when": [
+        "pre_merge"
+      ],
+      "runner": "gpu",
+      "timeoutMinutes": 60,
+      "requires": [
+        "cuda"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "format": "3",
+  "bootstrap": "formal-project-bootstrap",
+  "bootstrapVersion": "0.8.11",
+  "projectId": "acp-gateway",
+  "projectName": "ACP Gateway",
+  "mode": "existing",
+  "profiles": [],
+  "createdAt": "2026-12-12T07:16:32.874268+00:00",
+  "source": "https://github.com/zachshallbetter/formal-project-bootstrap",
+  "unresolvedBootstrapCollisions": [
+    ".agents/skills/github-projects/SKILL.md",
+    ".agents/skills/github-projects/references/conventions.md",
+    ".agents/skills/github-projects/references/coordinator.md",
+    ".agents/skills/github-projects/references/gotchas.md",
+    ".agents/skills/github-projects/references/graphql.md",
+    ".agents/skills/github-projects/scripts/claim.sh",
+    ".agents/skills/github-projects/scripts/claims.sh",
+    ".agents/skills/github-projects/scripts/coord.sh",
+    ".agents/skills/github-projects/scripts/coordinator.sh",
+    ".agents/skills/github-projects/scripts/lib.sh",
+    ".agents/skills/github-projects/scripts/project.sh",
+    ".agents/skills/github-projects/scripts/repo-map.sh",
+    ".agents/skills/github-projects/scripts/set-field.sh",
+    ".agents/skills/github-projects/scripts/snapshot.sh",
+    ".agents/skills/github-projects/scripts/spawn.sh",
+    ".agents/skills/github-projects/tests/test_acp_context.sh",
+    ".gitignore"
+  ]
+}

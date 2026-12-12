@@ -1,0 +1,30 @@
+{
+  "formatVersion": 1,
+  "template": "tool-bound",
+  "toolchain": {
+    "files": []
+  },
+  "gates": [
+    {
+      "name": "fast",
+      "command": "make check",
+      "when": [
+        "pull_request"
+      ],
+      "runner": "macos",
+      "timeoutMinutes": 15
+    },
+    {
+      "name": "full",
+      "command": "make test",
+      "when": [
+        "pre_merge"
+      ],
+      "runner": "macos",
+      "timeoutMinutes": 45,
+      "requires": [
+        "blender"
+      ]
+    }
+  ]
+}

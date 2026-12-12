@@ -1,0 +1,31 @@
+{
+  "formatVersion": 1,
+  "template": "rust",
+  "toolchain": {
+    "files": [
+      "Cargo.lock",
+      "rust-toolchain.toml"
+    ]
+  },
+  "gates": [
+    {
+      "name": "fast",
+      "command": "cargo clippy --workspace --all-targets -- -D warnings",
+      "when": [
+        "pull_request"
+      ],
+      "runner": "linux",
+      "timeoutMinutes": 20
+    },
+    {
+      "name": "full",
+      "command": "cargo test --workspace",
+      "when": [
+        "pre_merge",
+        "release"
+      ],
+      "runner": "linux",
+      "timeoutMinutes": 45
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "formatVersion": 1,
+  "template": "swift-package",
+  "toolchain": {
+    "files": [
+      "Package.swift",
+      "Package.resolved"
+    ],
+    "versions": {
+      "swift": "6"
+    }
+  },
+  "gates": [
+    {
+      "name": "fast",
+      "command": "swift build",
+      "when": [
+        "pull_request"
+      ],
+      "runner": "macos",
+      "timeoutMinutes": 15
+    },
+    {
+      "name": "full",
+      "command": "swift test",
+      "when": [
+        "pre_merge",
+        "release"
+      ],
+      "runner": "macos",
+      "timeoutMinutes": 30
+    }
+  ]
+}

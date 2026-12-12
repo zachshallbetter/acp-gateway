@@ -1,0 +1,35 @@
+{
+  "formatVersion": 1,
+  "template": "python",
+  "toolchain": {
+    "files": [
+      "pyproject.toml",
+      "uv.lock",
+      "requirements.txt"
+    ],
+    "versions": {
+      "python": "3.13"
+    }
+  },
+  "gates": [
+    {
+      "name": "fast",
+      "command": "ruff check .",
+      "when": [
+        "pull_request"
+      ],
+      "runner": "linux",
+      "timeoutMinutes": 10
+    },
+    {
+      "name": "full",
+      "command": "python3 -m pytest -q",
+      "when": [
+        "pre_merge",
+        "release"
+      ],
+      "runner": "linux",
+      "timeoutMinutes": 30
+    }
+  ]
+}

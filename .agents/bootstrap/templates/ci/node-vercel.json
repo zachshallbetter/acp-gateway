@@ -1,0 +1,35 @@
+{
+  "formatVersion": 1,
+  "template": "node-vercel",
+  "toolchain": {
+    "files": [
+      "package.json",
+      "pnpm-lock.yaml",
+      "package-lock.json"
+    ],
+    "versions": {
+      "node": "22"
+    }
+  },
+  "gates": [
+    {
+      "name": "fast",
+      "command": "pnpm install --frozen-lockfile && pnpm typecheck && pnpm lint",
+      "when": [
+        "pull_request"
+      ],
+      "runner": "linux",
+      "timeoutMinutes": 15
+    },
+    {
+      "name": "full",
+      "command": "pnpm install --frozen-lockfile && pnpm test && pnpm build",
+      "when": [
+        "pre_merge",
+        "release"
+      ],
+      "runner": "linux",
+      "timeoutMinutes": 30
+    }
+  ]
+}

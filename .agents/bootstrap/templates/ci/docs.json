@@ -1,0 +1,19 @@
+{
+  "formatVersion": 1,
+  "template": "docs",
+  "toolchain": {
+    "files": []
+  },
+  "gates": [
+    {
+      "name": "fast",
+      "command": "make check",
+      "when": [
+        "pull_request",
+        "pre_merge"
+      ],
+      "runner": "linux",
+      "timeoutMinutes": 10
+    }
+  ]
+}

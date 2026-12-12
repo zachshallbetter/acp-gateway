@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://formal-project-bootstrap.local/schemas/protocol-adapter.schema.json",
+  "title": "Formal Project Bootstrap Protocol Adapter",
+  "type": "object",
+  "required": ["format", "adapterId", "protocol", "supportedBootstrap", "authority", "mappings", "unsupported", "compatibility", "checks", "migration"],
+  "properties": {
+    "format": {"const": "1"},
+    "adapterId": {"type": "string", "minLength": 1},
+    "protocol": {"$ref": "#/$defs/pinnedProtocol"},
+    "companions": {
+      "description": "Other protocols this adapter also binds, each pinned like the primary one.",
+      "type": "array",
+      "items": {"$ref": "#/$defs/pinnedProtocol"}
+    },
+    "supportedBootstrap": {"type": "string", "minLength": 1},
+    "authority": {
+      "type": "object",
+      "required": ["role", "sourceOfTruth", "promotionBoundary"],
+      "properties": {
+        "role": {"type": "string"},
+        "sourceOfTruth": {"type": "string"},
+        "promotionBoundary": {"type": "string"}
+      },
+      "additionalProperties": false
+    },
+    "mappings": {
+      "type": "object",
+      "required": ["imports", "projects", "lifecycle", "evidence"],
+      "properties": {
+        "imports": {"type": "array", "items": {"type": "string"}},
+        "projects": {"type": "array", "items": {"type": "string"}},
+        "lifecycle": {"type": "array", "items": {"type": "string"}},
+        "evidence": {"type": "array", "items": {"type": "string"}},
+        "states": {
+          "description": "Where the pinned protocol requires project-defined states to map to its canonical ones: FPB state to canonical state.",
+          "type": "object",
+          "additionalProperties": {"type": "string", "minLength": 1}
+        }
+      },
+      "additionalProperties": false
+    },
+    "unsupported": {"type": "array", "items": {"type": "string"}},
+    "compatibility": {
+      "type": "object",
+      "required": ["syntax", "schema", "behavior", "semantics", "authority", "evidence"],
+      "properties": {
+        "syntax": {"type": "string"}, "schema": {"type": "string"},
+        "behavior": {"type": "string"}, "semantics": {"type": "string"},
+        "authority": {"type": "string"}, "evidence": {"type": "string"}
+      },
+      "additionalProperties": false
+    },
+    "checks": {"type": "array", "items": {"type": "string"}},
+    "migration": {
+      "type": "object",
+      "required": ["adopt", "repin", "deviation"],
+      "properties": {
+        "adopt": {"type": "string"}, "repin": {"type": "string"}, "deviation": {"type": "string"}
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "pinnedProtocol": {
+      "type": "object",
+      "required": ["id", "version", "revisionOrDigest", "canonicalSource"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "version": {"type": "string", "minLength": 1},
+        "revisionOrDigest": {
+          "description": "git:<40 hex> for a commit in `repository`, or sha256:<64 hex> for a content digest.",
+          "type": "string",
+          "pattern": "^(git:[0-9a-f]{40}|sha256:[0-9a-f]{64})$"
+        },
+        "canonicalSource": {
+          "description": "The protocol's package directory name in the protocols register. It is the repository root when the repository has the same name, and a directory inside the repository otherwise.",
+          "type": "string",
+          "pattern": "^\\S(.*\\S)?$"
+        },
+        "repository": {
+          "description": "The Git repository that owns the protocol and contains the pinned revision.",
+          "type": "string",
+          "pattern": "^https://\\S+$"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}
