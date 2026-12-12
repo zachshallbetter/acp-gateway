@@ -12,10 +12,11 @@ import gateway  # noqa: E402
 import metering  # noqa: E402
 import providers  # noqa: E402
 from test_gateway_metering import (COORDINATOR, LANE, NOW, OWNER, REPO, SHA, env, evidence, fresh,  # noqa: E402
-                                   request, verifier)
+                                   policy, request, verifier)
 
-PROJECT = {"id": "prj_widget", "name": "widget",
+PROJECT = {"id": "prj_widget", "name": "widget", "has_production": True,
            "repository": {"owner": OWNER, "name": REPO, "production_branch": "main", "repo_id": "123"}}
+REHEARSAL = {"id": "prj_rehearsal", "name": "widget-rehearsal", "has_production": False, "repository": None}
 MADE = {"deployment_id": "dpl_new", "url": "https://widget-abc.vercel.app", "state": "QUEUED",
         "inspector_url": None}
 
@@ -36,16 +37,19 @@ class Vercel:
     def find(self, project_id, sha, target, team_id=None):
         return self.live
 
-    def create(self, project, sha, branch, target, team_id=None):
+    def create(self, project, sha, branch, target, team_id=None, source=None):
         if self.fail:
             raise self.fail
-        self.created.append({"project": project["id"], "sha": sha, "branch": branch, "target": target})
+        self.created.append({"project": project["id"], "sha": sha, "branch": branch, "target": target,
+                             **({"source": source} if project.get("repository") is None else {})})
         return dict(MADE)
 
 
-def deploy(payload, caller, vercel, provide=None, ledger=None):
+def deploy(payload, caller, vercel, provide=None, ledger=None, projects=None):
     ledger = ledger if ledger is not None else metering.MemoryLedger()
-    with patch.object(providers, "vercel_project", lambda pid, now=None, team_id=None, fresh=False: dict(PROJECT)), \
+    projects = projects or {"prj_widget": PROJECT}
+    with patch.object(providers, "vercel_project",
+                      lambda pid, now=None, team_id=None, fresh=False: dict(projects[pid])), \
             patch.object(providers, "vercel_find_deployment", vercel.find), \
             patch.object(providers, "vercel_create_deployment", vercel.create), \
             patch.object(gateway, "github_evidence", verifier()), \
@@ -228,7 +232,8 @@ def test_create_deployment_names_the_git_source_and_target():
     def fetch(provider, url, token, body=None):
         asked.append((url, body))
         return {"id": "dpl_9", "url": "widget-9.vercel.app", "readyState": "QUEUED",
-                "inspectorUrl": "https://vercel.com/i/9"}
+                "inspectorUrl": "https://vercel.com/i/9", "projectId": body["project"],
+                "target": body.get("target")}
     with patch.dict("os.environ", {"ACP_VERCEL_TOKEN": "v-token"}):
         made = providers.vercel_create_deployment(PROJECT, SHA, "main", "production", "team_1", fetch=fetch)
         preview = providers.vercel_create_deployment(PROJECT, SHA, "feature", "preview", None, fetch=fetch)
@@ -238,7 +243,8 @@ def test_create_deployment_names_the_git_source_and_target():
                     "gitSource": {"type": "github", "repoId": "123", "ref": "main", "sha": SHA}}, sent
     assert "target" not in asked[1][1] and preview["state"] == "QUEUED"
     assert made == {"deployment_id": "dpl_9", "url": "https://widget-9.vercel.app", "state": "QUEUED",
-                    "inspector_url": "https://vercel.com/i/9"}
+                    "inspector_url": "https://vercel.com/i/9", "environment": "production", "project_id": "prj_widget"}
+    assert preview["environment"] == "preview"
     try:
         providers.vercel_create_deployment({**PROJECT, "repository": {"owner": OWNER, "name": REPO}}, SHA, "main",
                                            "preview", fetch=fetch)
@@ -269,6 +275,147 @@ def test_the_project_reports_its_repository_id():
         providers._CACHE.clear()
         project = providers.vercel_project("prj_widget", NOW, fetch=lambda *a, **k: raw)
     assert project["repository"]["repo_id"] == "123"
+
+
+# ---- a preview-only project (#228) and the environment Vercel returns (#226) ------------------------------
+def rehearsal_bound():
+    return env(policy_body=policy(metered={"production_branches": ["main"], "providers": {"vercel": {
+        "project_ids": ["prj_widget"], "preview_project_ids": ["prj_rehearsal"]}}}))
+
+
+BOTH = {"prj_widget": PROJECT, "prj_rehearsal": {**REHEARSAL, "has_production": True}}
+
+
+def test_a_preview_naming_the_preview_only_project_builds_exactly_that_one():
+    with rehearsal_bound():
+        fresh()
+        vercel = Vercel()
+        out, ledger = deploy(body(project="prj_rehearsal"), LANE, vercel, projects=BOTH)
+    assert out["decision"] == "ALLOW", out
+    assert vercel.created == [{"project": "prj_rehearsal", "sha": SHA, "branch": "feature", "target": "preview",
+                               "source": {"owner": OWNER, "name": REPO}}], vercel.created
+    assert [d["project_id"] for d in out["deployments"]] == ["prj_rehearsal"]
+    assert ledger.ledger_count(metering.budget_day(NOW), ["hosted_build"]) == 1
+
+
+def test_with_a_preview_binding_present_an_unnamed_deploy_builds_only_the_deploy_projects():
+    with rehearsal_bound():
+        fresh()
+        preview, production = Vercel(), Vercel()
+        deploy(body(), LANE, preview, projects=BOTH)
+        deploy(body(target="production", ref=None), COORDINATOR, production, projects=BOTH)
+    assert [c["project"] for c in preview.created] == ["prj_widget"]
+    assert [(c["project"], c["target"]) for c in production.created] == [("prj_widget", "production")]
+
+
+def test_production_on_a_preview_only_project_and_unbound_projects_are_refused():
+    with rehearsal_bound():
+        fresh()
+        vercel = Vercel()
+        refused(lambda: deploy(body(target="production", ref=None, project="prj_rehearsal"), COORDINATOR, vercel,
+                               projects=BOTH), 403, "PREVIEW_ONLY_PROJECT")
+        refused(lambda: deploy(body(project="prj_unknown"), LANE, vercel, projects=BOTH), 403, "PROJECT_NOT_BOUND")
+        refused(lambda: deploy(body(project="prj/../x"), LANE, vercel, projects=BOTH), 400, "INVALID_REQUEST")
+    with env():
+        fresh()
+        refused(lambda: deploy(body(project="prj_rehearsal"), LANE, vercel, projects=BOTH), 403, "PROJECT_NOT_BOUND")
+    assert vercel.created == []
+
+
+def test_a_preview_on_a_project_with_no_production_deployment_is_refused_before_counting():
+    with rehearsal_bound():
+        fresh()
+        vercel, ledger = Vercel(), metering.MemoryLedger()
+        exc = refused(lambda: deploy(body(project="prj_rehearsal"), LANE, vercel, ledger=ledger,
+                                     projects={"prj_widget": PROJECT, "prj_rehearsal": REHEARSAL}),
+                      409, "PREVIEW_WOULD_BE_PRODUCTION")
+    assert vercel.created == [] and ledger.ledger_count(metering.budget_day(NOW), ["hosted_build"]) == 0
+    assert "first deployment" in exc.detail
+
+
+def test_a_project_linked_to_another_repository_is_not_built():
+    elsewhere = {**PROJECT, "repository": {**PROJECT["repository"], "name": "Other"}}
+    with env():
+        fresh()
+        vercel = Vercel()
+        refused(lambda: deploy(body(), LANE, vercel, projects={"prj_widget": elsewhere}), 409,
+                "PROJECT_LINK_MISMATCH")
+    assert vercel.created == []
+
+
+def test_a_production_answer_to_a_preview_is_not_accepted():
+    unapproved = {**MADE, "deployment_id": "dpl_prod", "environment": "production", "project_id": "prj_widget"}
+    with env():
+        fresh()
+        vercel = Vercel(fail=providers.DeploymentOutOfScope(unapproved, "Vercel made a production deployment, "
+                                                                        "not preview"))
+        exc = refused(lambda: deploy(body(), LANE, vercel), 502, "DEPLOY_OUT_OF_SCOPE")
+    assert exc.context["unapproved_deployment"]["deployment_id"] == "dpl_prod" and exc.context["deployments"] == []
+
+
+def test_the_provider_checks_the_returned_project_and_environment():
+    def answer(**fields):
+        return lambda provider, url, token, body=None: {"id": "dpl_1", "url": "w.vercel.app", "readyState": "QUEUED",
+                                                        **fields}
+    unlinked = {**PROJECT, "repository": None}
+    sent = []
+    with patch.dict("os.environ", {"ACP_VERCEL_TOKEN": "v-token"}):
+        for fetch, target in ((answer(projectId="prj_widget", target="production"), "preview"),
+                              (answer(projectId="prj_widget", target=None), "production"),
+                              (answer(projectId="prj_other", target=None), "preview"),
+                              (answer(target=None), "preview")):
+            try:
+                providers.vercel_create_deployment(PROJECT, SHA, "feature", target, fetch=fetch)
+            except providers.DeploymentOutOfScope as exc:
+                assert exc.made["deployment_id"] == "dpl_1" and exc.kind == "DIVERGED"
+            else:
+                raise AssertionError(f"accepted an out-of-scope answer to a {target} request")
+
+        def record(provider, url, token, body=None):
+            sent.append(body)
+            return {"id": "dpl_2", "url": "w.vercel.app", "readyState": "QUEUED", "projectId": "prj_widget",
+                    "target": None}
+        made = providers.vercel_create_deployment(unlinked, SHA, "feature", "preview", fetch=record,
+                                                  source={"owner": OWNER, "name": REPO})
+    assert made["environment"] == "preview" and made["project_id"] == "prj_widget"
+    assert sent[0]["gitSource"] == {"type": "github", "org": OWNER, "repo": REPO, "ref": "feature", "sha": SHA}
+    assert "target" not in sent[0]
+
+
+def test_finding_a_deployment_skips_one_in_the_wrong_environment():
+    rows = [{"uid": "dpl_p", "url": "p.vercel.app", "state": "READY", "target": "production",
+             "meta": {"githubCommitSha": SHA}}]
+    with patch.dict("os.environ", {"ACP_VERCEL_TOKEN": "v-token"}):
+        assert providers.vercel_find_deployment("prj_widget", SHA, "preview",
+                                                fetch=lambda *a, **k: {"deployments": rows}) is None
+        found = providers.vercel_find_deployment("prj_widget", SHA, "production",
+                                                 fetch=lambda *a, **k: {"deployments": rows})
+    assert found["deployment_id"] == "dpl_p"
+
+
+def test_the_project_reports_whether_it_has_a_production_deployment():
+    raw = {"id": "prj_widget", "name": "widget"}
+    with patch.dict("os.environ", {"ACP_VERCEL_TOKEN": "v-token"}):
+        providers._CACHE.clear()
+        empty = providers.vercel_project("prj_widget", NOW, fetch=lambda *a, **k: raw, fresh=True)
+        live = providers.vercel_project("prj_widget", NOW, fetch=lambda *a, **k: {
+            **raw, "targets": {"production": {"id": "dpl_1"}}}, fresh=True)
+    assert empty["has_production"] is False and live["has_production"] is True
+
+
+def test_the_policy_binds_preview_only_projects_apart_from_deploy_projects():
+    ok = metering.validated_metered({"providers": {"vercel": {"project_ids": ["prj_a"],
+                                                              "preview_project_ids": ["prj_b"]}}}, "p")
+    assert ok["providers"]["vercel"]["preview_project_ids"] == ["prj_b"]
+    for bad in ({"project_ids": ["prj_a"], "preview_project_ids": ["prj_a"]},
+                {"project_ids": ["prj_a"], "preview_project_ids": "prj_b"},
+                {"project_ids": ["prj_a"], "preview_project_ids": ["prj_b", "prj_b"]},
+                {"project_ids": ["prj_a"], "preview_project_ids": [f"prj_{i}" for i in range(6)]}):
+        try:
+            metering.validated_metered({"providers": {"vercel": bad}}, "p")
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {bad}")
 
 
 if __name__ == "__main__":

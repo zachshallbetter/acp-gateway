@@ -7,7 +7,7 @@
     .venv/bin/python scripts/policy-admin.py grant OWNER/NAME --checkout DIR [--ref REF] [--apply]
     .venv/bin/python scripts/policy-admin.py repin OWNER/NAME --checkout DIR [--ref REF] [--apply]
     .venv/bin/python scripts/policy-admin.py unregister OWNER/NAME [--apply]
-    .venv/bin/python scripts/policy-admin.py meter OWNER/NAME [--vercel PRJ ... [--vercel-team TEAM]] [--railway-project ID
+    .venv/bin/python scripts/policy-admin.py meter OWNER/NAME [--vercel PRJ ... [--vercel-preview PRJ] [--vercel-team TEAM]] [--railway-project ID
                      [--railway-service ID ...]] [--production-branch B] [--protect ACTION] [--apply]
     .venv/bin/python scripts/policy-admin.py protect OWNER/NAME ACTION [--apply]
     .venv/bin/python scripts/policy-admin.py dns-scope OWNER/NAME --team-id TEAM --domain DOMAIN [--apply]
@@ -743,8 +743,14 @@ def cmd_recover(args) -> int:
 
 def explicit_providers(args) -> dict:
     providers = {}
+    if getattr(args, "vercel_preview", None) and not args.vercel:
+        raise SystemExit("error: --vercel-preview binds a preview-only project beside the --vercel projects "
+                         "production deploys; name those too")
     if args.vercel:
-        providers["vercel"] = {"project_ids": args.vercel, **({"team_id": args.vercel_team} if args.vercel_team else {})}
+        providers["vercel"] = {"project_ids": args.vercel,
+                               **({"preview_project_ids": args.vercel_preview}
+                                  if getattr(args, "vercel_preview", None) else {}),
+                               **({"team_id": args.vercel_team} if args.vercel_team else {})}
     if args.railway_project:
         providers["railway"] = {"project_id": args.railway_project, "service_ids": args.railway_service}
     return providers
@@ -1087,6 +1093,8 @@ def main() -> int:
     meter.add_argument("repository", metavar="OWNER/NAME")
     meter.add_argument("--vercel", action="append", default=[], metavar="PROJECT_ID")
     meter.add_argument("--vercel-team", metavar="TEAM_ID", help="the Vercel team the projects belong to")
+    meter.add_argument("--vercel-preview", action="append", default=[], metavar="PROJECT_ID",
+                       help="a preview-only project: built only by a preview deploy that names it, never production")
     meter.add_argument("--railway-project")
     meter.add_argument("--railway-service", action="append", default=[])
     meter.add_argument("--production-branch", action="append", default=[])

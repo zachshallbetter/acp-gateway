@@ -236,7 +236,10 @@ def vercel_project(project_id, now=None, fetch=_fetch, team_id=None, fresh=False
                           optional=True)
         if selection is not None and selection not in ("elastic", "fixed"):
             raise ProviderError("vercel", "DIVERGED", "project.resourceConfig.buildMachineSelection is unknown")
+        targets = _need("vercel", raw, "targets", dict, "project", optional=True) or {}
         return {"id": raw["id"], "name": raw["name"], "repository": repo,
+                # Vercel makes a project's first deployment a production one, whatever the request says (#226).
+                "has_production": bool(targets.get("production")),
                 "create_deployments": create,
                 "ignore_command": _need("vercel", raw, "commandForIgnoringBuildStep", str, "project",
                                         optional=True),
@@ -288,10 +291,42 @@ def _deployment_view(raw, where):
     if state not in DEPLOYMENT_STATES:
         raise ProviderError("vercel", "DIVERGED", f"{where} has an unknown state")
     url = _need("vercel", raw, "url", str, where)
+    environment = raw.get("target")
+    if environment not in (None, "production", "staging") and not isinstance(environment, str):
+        raise ProviderError("vercel", "DIVERGED", f"{where}.target is not a string")
     return {"deployment_id": _need("vercel", raw, "id", str, where, optional=True) or
             _need("vercel", raw, "uid", str, where),
             "url": url if url.startswith("https://") else "https://" + url,
-            "state": state, "inspector_url": _need("vercel", raw, "inspectorUrl", str, where, optional=True)}
+            "state": state, "inspector_url": _need("vercel", raw, "inspectorUrl", str, where, optional=True),
+            # Vercel's target: null is a Preview deployment, "production" a production one (#226).
+            "environment": "preview" if environment is None else environment,
+            "project_id": _need("vercel", raw, "projectId", str, where, optional=True)}
+
+
+class DeploymentOutOfScope(ProviderError):
+    """Vercel created a deployment, but not the one ACP approved: another project or another environment.
+    The build exists and may be billed; it is never reported as the approved deployment (#226)."""
+
+    def __init__(self, made, detail):
+        super().__init__("vercel", "DIVERGED", detail)
+        self.made = made
+
+
+def deployment_in_scope(made, project_id, target):
+    """None when `made` is a deployment of `project_id` in `target` (preview|production), else why not. A
+    response that does not name its project or environment is out of scope: ACP accepts only what it can read."""
+    if made.get("project_id") != project_id:
+        return f"Vercel answered with project {made.get('project_id') or '(none)'}, not {project_id}"
+    if made.get("environment") != target:
+        return f"Vercel made a {made.get('environment')} deployment, not {target}"
+    return None
+
+
+def vercel_deployment(deployment_id, team_id=None, fetch=_fetch):
+    """One deployment as ACP reports it, with its project and environment (GET /v13/deployments/{id})."""
+    raw = fetch("vercel", _vercel_url("/v13/deployments/" + quote(deployment_id, safe=""), team_id),
+                _vercel_token(team_id))
+    return _deployment_view(raw, "deployment")
 
 
 def vercel_find_deployment(project_id, sha, target, team_id=None, fetch=_fetch, since=None):
@@ -308,24 +343,40 @@ def vercel_find_deployment(project_id, sha, target, team_id=None, fetch=_fetch, 
         if _deployment_sha(row, "deployments[]") != sha:
             continue            # the filter is Vercel's; the commit is checked here as well
         found = _deployment_view(row, "deployments[]")
-        if found["state"] not in DEAD_DEPLOYMENT_STATES:
+        # The list rows may leave projectId out; the query named the project, so only the environment is checked.
+        found["project_id"] = found["project_id"] or project_id
+        if found["state"] not in DEAD_DEPLOYMENT_STATES and deployment_in_scope(found, project_id, target) is None:
             return found
     return None
 
 
-def vercel_create_deployment(project, sha, branch, target, team_id=None, fetch=_fetch):
-    """Create a deployment of `project` from its connected GitHub repository at `sha` on `branch`
-    (POST /v13/deployments). `target` is production or preview. Returns the deployment ACP reports."""
-    repo = project.get("repository") or {}
-    if not repo.get("repo_id"):
-        raise ProviderError("vercel", "DIVERGED", "project.link.repoId is missing, so ACP cannot name the source")
-    body = {"name": project["name"], "project": project["id"],
-            "gitSource": {"type": "github", "repoId": repo["repo_id"], "ref": branch, "sha": sha}}
+def vercel_create_deployment(project, sha, branch, target, team_id=None, fetch=_fetch, source=None):
+    """Create a deployment of `project` at `sha` on `branch` (POST /v13/deployments) and return it once Vercel's
+    answer shows it is that project in `target` (production|preview).
+
+    The source is the project's linked GitHub repository, or for a project with no link, `source`: the governed
+    repository as {"owner", "name"}. A preview leaves `target` out, which the API documents as Preview; Vercel
+    still makes a project's first deployment a production one, so the caller refuses a preview of a project that
+    has none (#226), and the answer is checked here whatever was asked."""
+    repo = project.get("repository")
+    if repo:
+        if not repo.get("repo_id"):
+            raise ProviderError("vercel", "DIVERGED", "project.link.repoId is missing, so ACP cannot name the source")
+        git_source = {"type": "github", "repoId": repo["repo_id"], "ref": branch, "sha": sha}
+    elif source:
+        git_source = {"type": "github", "org": source["owner"], "repo": source["name"], "ref": branch, "sha": sha}
+    else:
+        raise ProviderError("vercel", "DIVERGED", "the project has no git link and no source was named")
+    body = {"name": project["name"], "project": project["id"], "gitSource": git_source}
     if target == "production":
         body["target"] = "production"
     raw = fetch("vercel", _vercel_url("/v13/deployments", team_id, skipAutoDetectionConfirmation="1"),
                 _vercel_token(team_id), body=body)
-    return _deployment_view(raw, "deployment")
+    made = _deployment_view(raw, "deployment")
+    why = deployment_in_scope(made, project["id"], target)
+    if why:
+        raise DeploymentOutOfScope(made, why)
+    return made
 
 
 def vercel_deployments_per_day(project_id, days=7, now=None, fetch=_fetch, team_id=None):
@@ -1257,7 +1308,13 @@ def build_evidence(action, policy, claim, context, token_for, now=None, fetch=_f
         if trigger in ("push", "merge", "promote", "cli_deploy", "acp_deploy") and providers.get("vercel"):
             vercel = providers["vercel"]
             config_path = "vercel.json"
-            for project_id in vercel.get("project_ids", []):
+            project_ids = vercel.get("project_ids", [])
+            if trigger == "acp_deploy" and context.get("projects"):
+                # An ACP deploy builds the projects it selected, a preview-only one included (#228); a project the
+                # policy does not bind is never read.
+                bound = set(project_ids) | set(vercel.get("preview_project_ids", []))
+                project_ids = [p for p in context["projects"] if p in bound]
+            for project_id in project_ids:
                 project = vercel_project(project_id, now, fetch, vercel.get("team_id"), fresh=trigger == "acp_deploy")
                 if project.get("root_directory"):
                     config_path = project["root_directory"].strip("/") + "/vercel.json"

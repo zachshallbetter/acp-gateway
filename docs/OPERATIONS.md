@@ -130,7 +130,7 @@ decisions made under the current one). Other subcommands:
 | Command | Does |
 |---|---|
 | `policy-admin.py protect OWNER/NAME ACTION` | Adds one protected action (for example `database.migrate`) and keeps the metered block as it is. |
-| `policy-admin.py meter OWNER/NAME …` | Replaces the providers with the ones named, so its dry run shows what it would drop. Keeps the policy's daily budgets; `--builds-per-day N` and `--merges-per-day N` set them. |
+| `policy-admin.py meter OWNER/NAME …` | Replaces the providers with the ones named, so its dry run shows what it would drop. Keeps the policy's daily budgets; `--builds-per-day N` and `--merges-per-day N` set them. `--vercel-preview PRJ` binds a preview-only project beside the `--vercel` ones: `POST /internal/deploy` builds it only for a preview that names it in `project`, never for production. |
 | `policy-admin.py require-ci OWNER/NAME --gate G …` | Requires passing CI before a production merge; see [CI.md](CI.md#required-ci-before-a-production-merge). |
 | `policy-admin.py recover OWNER/NAME ACTION` | Allows one repository transfer, default-branch change or history rewrite; see [AUTHORIZATION.md](AUTHORIZATION.md#recovery-is-separate-from-containment). |
 | `policy-admin.py grant OWNER/NAME --checkout DIR` | Authorizes a commit's changes to pinned files; see [INTEGRITY.md](INTEGRITY.md#moving-the-baseline). |

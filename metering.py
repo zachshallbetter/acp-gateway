@@ -92,7 +92,7 @@ RUNNING_FIELDS = frozenset({"project", "command", "session_id", "receipt_id", "s
 
 CONTEXT_FIELDS = frozenset({"trigger", "provider", "workflow", "run_id", "tool_use_id", "model",
                             "reason", "machine_id", "admission", "priority", "base_ref", "pr_event",
-                            "deployment"})
+                            "deployment", "projects"})
 PR_EVENTS = ("opened", "reopened", "ready_for_review")
 PRIORITY_BLOCKING = ("continue_work", "release", "fix")
 HOSTED = ("hosted_build", "production_merge")
@@ -158,6 +158,13 @@ def validate_context(action, context, session_id):
             raise MeteringError("context.deployment is a Vercel deployment id or URL, for a cli_deploy only.",
                                 "context.deployment", "Send the deployment `vercel redeploy` or `vercel promote` "
                                 "names, e.g. my-app-abc123.vercel.app, or leave it out.")
+        projects = context.get("projects")
+        if projects is not None and (trigger != "acp_deploy" or not isinstance(projects, list) or not projects
+                                     or len(projects) > 10 or not all(isinstance(p, str) and
+                                                                      re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", p)
+                                                                      for p in projects)):
+            raise MeteringError("context.projects names the Vercel projects of an ACP deploy.", "context.projects",
+                                "Leave it out: POST /internal/deploy sets it.")
         priority = context.get("priority")
         if priority is not None:
             if action != "hosted_build":
@@ -245,13 +252,22 @@ def validated_metered(raw, policy_id):
     if "vercel" in providers:
         block = providers["vercel"] if isinstance(providers["vercel"], dict) else {}
         ids, team = block.get("project_ids"), block.get("team_id")
+        # Preview-only projects (#228) build only on an explicit preview request that names them; a production
+        # deploy, and a request that names no project, never reach them.
+        preview = block.get("preview_project_ids", [])
+        project_id = r"[A-Za-z0-9_.-]{1,100}"
         if not isinstance(ids, list) or not ids or len(ids) > 10 or \
-                not all(isinstance(i, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", i) for i in ids) or \
-                set(block) - {"project_ids", "team_id"} or \
+                not all(isinstance(i, str) and re.fullmatch(project_id, i) for i in ids) or \
+                not isinstance(preview, list) or len(preview) > 5 or \
+                not all(isinstance(i, str) and re.fullmatch(project_id, i) for i in preview) or \
+                len(set(preview)) != len(preview) or set(preview) & set(ids) or \
+                set(block) - {"project_ids", "preview_project_ids", "team_id"} or \
                 (team is not None and not (isinstance(team, str) and re.fullmatch(r"team_[A-Za-z0-9]{1,64}", team))):
             raise ValueError(f"{policy_id}: metered.providers.vercel must be "
-                             f"{{\"project_ids\": [...], \"team_id\": \"team_...\" (optional)}}")
-        clean["vercel"] = {"project_ids": ids, **({"team_id": team} if team else {})}
+                             f"{{\"project_ids\": [...], \"preview_project_ids\": [...] (optional, at most 5, "
+                             f"none also in project_ids), \"team_id\": \"team_...\" (optional)}}")
+        clean["vercel"] = {"project_ids": ids, **({"preview_project_ids": preview} if preview else {}),
+                           **({"team_id": team} if team else {})}
     if "railway" in providers:
         block = providers["railway"]
         if not isinstance(block, dict) or set(block) - {"project_id", "service_ids"} or \

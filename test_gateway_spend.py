@@ -28,7 +28,8 @@ def project(pid="prj_widget", **overrides):
     out = {"id": pid, "name": pid.removeprefix("prj_"), "root_directory": None,
            "repository": {"owner": OWNER, "name": REPO, "production_branch": "main", "repo_id": "123"},
            "build_machine_selection": "fixed", "build_machine_type": "standard",
-           "install_command": "timeout 5m npm ci", "build_command": "timeout 10m next build"}
+           "install_command": "timeout 5m npm ci", "build_command": "timeout 10m next build",
+           "has_production": True}
     out.update(overrides)
     return out
 
@@ -49,19 +50,24 @@ class Vercel:
     """Records every create. `live` is what a find returns; `fail` is raised by the next create."""
 
     def __init__(self, live=None, fail=None, bill=None):
-        self.live, self.fail, self.bill, self.created, self.finds = live, fail, bill, [], []
+        self.live, self.fail, self.bill, self.created, self.finds, self.made = live, fail, bill, [], [], {}
 
     def find(self, project_id, sha, target, team_id=None, since=None):
         self.finds.append(since)
         return self.live
 
-    def create(self, project_, sha, branch, target, team_id=None):
+    def create(self, project_, sha, branch, target, team_id=None, source=None):
         if self.fail:
             fail, self.fail = self.fail, None
             raise fail
         self.created.append(project_["id"])
-        return {"deployment_id": f"dpl_{len(self.created)}", "url": "https://widget-x.vercel.app",
+        made = {"deployment_id": f"dpl_{len(self.created)}", "url": "https://widget-x.vercel.app",
                 "state": "QUEUED", "inspector_url": None}
+        self.made[made["deployment_id"]] = {**made, "environment": target, "project_id": project_["id"]}
+        return made
+
+    def get(self, deployment_id, team_id=None):
+        return dict(self.made[deployment_id])
 
     def billing(self, deployment_id, team_id=None):
         # A build still running unless a test says Vercel finished and billed it.
@@ -75,6 +81,7 @@ def deploy(payload, vercel, ledger, caller=LANE, projects=None, config=None, mac
     with patch.object(providers, "vercel_project", lambda pid, now=None, team_id=None, fresh=False: dict(projects[pid])), \
             patch.object(providers, "vercel_find_deployment", vercel.find), \
             patch.object(providers, "vercel_create_deployment", vercel.create), \
+            patch.object(providers, "vercel_deployment", vercel.get), \
             patch.object(providers, "vercel_deployment_billing", vercel.billing), \
             patch.object(providers, "github_json_file", lambda *a, **k: config), \
             patch.object(providers, "vercel_last_build_machine", lambda *a, **k: machine), \
@@ -231,6 +238,28 @@ def test_a_lost_create_stays_held_and_is_never_sent_twice():
     assert found["reason"] == "ALREADY_DEPLOYED" and found["deployments"][0]["deployment_id"] == "dpl_lost", found
     assert vercel.created == [] and ledger.spend_day(DAY)[0]["deployment_id"] == "dpl_lost"
     assert ledger.spend_reserved_micro_usd(ACCOUNT, DAY) == BOUND_MICRO     # one build, held once
+
+
+def test_a_build_in_the_wrong_environment_stays_held_and_blocks_a_retry():
+    unapproved = {"deployment_id": "dpl_prod", "url": "https://widget-p.vercel.app", "state": "QUEUED",
+                  "inspector_url": None, "environment": "production", "project_id": "prj_widget"}
+    with capped():
+        fresh()
+        ledger = metering.MemoryLedger()
+        vercel = Vercel(fail=providers.DeploymentOutOfScope(unapproved, "Vercel made a production deployment, "
+                                                                        "not preview"))
+        vercel.made["dpl_prod"] = unapproved
+        try:
+            deploy(body(), vercel, ledger)
+        except gateway.UpstreamError as exc:
+            assert exc.code == "DEPLOY_OUT_OF_SCOPE" and exc.context["deployments"] == []
+        else:
+            raise AssertionError("expected DEPLOY_OUT_OF_SCOPE")
+        [row] = ledger.spend_day(DAY)
+        assert row["state"] == "submitted" and row["deployment_id"] == "dpl_prod"
+        again = deploy(body(), vercel, ledger)
+    assert again["decision"] == "DENY" and again["reason"] == "DEPLOY_OUT_OF_SCOPE", again
+    assert vercel.created == [] and ledger.spend_reserved_micro_usd(ACCOUNT, DAY) == BOUND_MICRO
 
 
 def test_a_rebuild_retry_reuses_its_submitted_reservation():

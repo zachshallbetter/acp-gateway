@@ -766,5 +766,21 @@ class CallerTokenTests(unittest.TestCase):
         self.assertEqual(fake.writes, [])
 
 
+class PreviewProjectTests(unittest.TestCase):
+    def ns(self, vercel, preview):
+        return argparse.Namespace(vercel=vercel, vercel_preview=preview, vercel_team="team_Test123",
+                                  railway_project=None, railway_service=[])
+
+    def test_a_preview_only_project_is_bound_beside_the_deploy_projects(self):
+        providers = admin.explicit_providers(self.ns(["prj_site"], ["prj_rehearsal"]))
+        self.assertEqual(providers["vercel"], {"project_ids": ["prj_site"], "preview_project_ids": ["prj_rehearsal"],
+                                               "team_id": "team_Test123"})
+        self.assertNotIn("preview_project_ids", admin.explicit_providers(self.ns(["prj_site"], []))["vercel"])
+
+    def test_a_preview_only_project_alone_is_refused(self):
+        with self.assertRaises(SystemExit):
+            admin.explicit_providers(self.ns([], ["prj_rehearsal"]))
+
+
 if __name__ == "__main__":
     unittest.main()

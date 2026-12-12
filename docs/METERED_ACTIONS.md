@@ -491,3 +491,17 @@ claims, `acp_deploy` names the branch ACP itself deploys, so it is production on
 a lane can ask for a preview, and production needs a coordinator and a merged commit with green CI.
 `/internal/authorize` refuses `acp_deploy` (counting a deployment nothing creates would spend budget).
 
+
+A policy may also bind preview-only projects (`metered.providers.vercel.preview_project_ids`, at most five,
+none also in `project_ids`; `policy-admin.py meter … --vercel-preview PRJ`), such as a protected rehearsal
+copy of a site (#228). A deploy that names no `project` builds only `project_ids`; a preview-only project
+builds only for a preview that names it, and a production request naming it is refused
+(`PREVIEW_ONLY_PROJECT`). An unlinked project builds from the governed repository; a project linked to
+another repository is refused (`PROJECT_LINK_MISMATCH`).
+
+Vercel makes a project's first deployment a production one whatever the request asks, so ACP refuses a
+preview of a project that has no production deployment before deciding or counting it
+(`PREVIEW_WOULD_BE_PRODUCTION`, #226). That first deployment is a production change for the owner. Every
+deployment Vercel returns is then checked against the approved project and environment (`target` null is
+Preview); one that differs is answered `DEPLOY_OUT_OF_SCOPE`, is never reported as the deployment, is not
+retried, and under a dollar cap stays held against the day until Vercel bills it.

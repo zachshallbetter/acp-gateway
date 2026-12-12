@@ -3091,7 +3091,7 @@ CONTEXT_FIELDS = {"ref", "old_sha", "new_sha", "force", "non_fast_forward",
 # The only fields that are not strings. Everywhere else a list or a boolean is a
 # shape error, caught here rather than as a type error deep in the evaluation.
 NON_STRING_FIELDS = {"context.force", "context.non_fast_forward", "context.signals",
-                     "context.admission", "context.priority"} | NON_STRING_ENVELOPE
+                     "context.admission", "context.priority", "context.projects"} | NON_STRING_ENVELOPE
 CONTEXT_FIELDS = CONTEXT_FIELDS | metering.CONTEXT_FIELDS | dns_authorization.FIELDS
 FIELD_LIMITS.update(metering.CONTEXT_LIMITS)
 FIELD_LIMITS["context.dns_value"] = 4096
@@ -6073,7 +6073,7 @@ def coverage_view(owner=None, name=None, now=None, fetch=None):
         if vercel:
             team = vercel.get("team_id") or default_team
             teams.add(team)
-            for project_id in vercel["project_ids"]:
+            for project_id in vercel["project_ids"] + vercel.get("preview_project_ids", []):
                 metered_by[project_id] = (slug, team)
     rows, errors, seen = [], [], set()
     kwargs = {} if fetch is None else {"fetch": fetch}
@@ -6647,7 +6647,7 @@ def cancel_ci_jobs(body, caller, now, ledger):
 
 
 DEPLOY_FIELDS = frozenset({"repository", "sha", "target", "ref", "reason", "rebuild", "actor_id", "agent_id",
-                           "session_id"})
+                           "session_id", "project"})
 DEPLOY_TARGETS = ("preview", "production")
 
 
@@ -6684,7 +6684,31 @@ def _deploy_fields(body):
     for field in ("actor_id", "agent_id", "session_id"):
         if body.get(field) is not None and not (isinstance(body[field], str) and 0 < len(body[field]) <= 200):
             raise TargetError(400, "INVALID_REQUEST", f"{field} is a short string.", field=field)
-    return owner, name, sha, target, ref, reason.strip(), rebuild
+    project = body.get("project")
+    if project is not None and not (isinstance(project, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", project)):
+        raise TargetError(400, "INVALID_REQUEST", "project is one Vercel project id the policy binds.", field="project")
+    return owner, name, sha, target, ref, reason.strip(), rebuild, project
+
+
+def _deploy_projects(vercel, selected, target, owner, name):
+    """The Vercel projects one deploy builds (#228). With no project named, every project the policy deploys,
+    never a preview-only one. A named project must be bound to this repository, and a preview-only project builds
+    only as a preview."""
+    preview_only = vercel.get("preview_project_ids") or []
+    if selected is None:
+        return list(vercel["project_ids"])
+    if selected in vercel["project_ids"]:
+        return [selected]
+    if selected in preview_only:
+        if target != "preview":
+            raise TargetError(403, "PREVIEW_ONLY_PROJECT", f"Vercel project {selected} is bound to {owner}/{name} "
+                              "for previews only, so ACP never builds production there.",
+                              field="project", remedy="Send target: preview, or leave project out for production.")
+        return [selected]
+    raise TargetError(403, "PROJECT_NOT_BOUND", f"The policy for {owner}/{name} binds no Vercel project {selected}.",
+                      field="project", remedy="Name a project the policy binds, or leave project out. The owner "
+                      f"binds a preview-only one: scripts/policy-admin.py meter {owner}/{name} --vercel-preview PRJ "
+                      "--apply.")
 
 
 def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDGER):
@@ -6697,7 +6721,7 @@ def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
     Provider calls run with no database transaction open; `transaction` opens the short ones it needs."""
     now = time.time() if now is None else now
     transaction = transaction or contextlib.nullcontext
-    owner, name, sha, target, ref, reason, rebuild = _deploy_fields(body)
+    owner, name, sha, target, ref, reason, rebuild, selected = _deploy_fields(body)
     if not caller or caller.get("kind") not in CI_REPORTERS or not caller_covers(caller, owner, name):
         raise TargetError(403, "CALLER_OUT_OF_SCOPE", f"Deploy {owner}/{name} with a lane, coordinator or owner "
                           "credential that covers it.", remedy="Send your lane or coordinator credential.")
@@ -6722,8 +6746,9 @@ def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
         ref = production_ref
     branch = ref[len("refs/heads/"):]
     team = vercel.get("team_id")
+    project_ids = _deploy_projects(vercel, selected, target, owner, name)
     try:
-        projects = [providers.vercel_project(pid, now, team_id=team, fresh=True) for pid in vercel["project_ids"]]
+        projects = [providers.vercel_project(pid, now, team_id=team, fresh=True) for pid in project_ids]
         # rebuild: build the commit again although it is deployed (an environment variable changed), still
         # decided and counted like any build.
         live = {p["id"]: None if rebuild else providers.vercel_find_deployment(p["id"], sha, target, team)
@@ -6733,6 +6758,22 @@ def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
                             remedy="Retry in a minute. If it persists, the owner checks ACP_VERCEL_TOKEN.")
     found = [{"project": p["name"], "project_id": p["id"], "existing": True, **live[p["id"]]}
              for p in projects if live[p["id"]]]
+    for project in projects:
+        repo = project.get("repository")
+        if repo is not None and (repo.get("owner") or "").lower() != owner.lower() or \
+                repo is not None and (repo.get("name") or "").lower() != name.lower():
+            raise TargetError(409, "PROJECT_LINK_MISMATCH", f"Vercel project {project['name']} is linked to "
+                              f"{repo.get('owner')}/{repo.get('name')}, not {owner}/{name}, so ACP will not build "
+                              "this repository there.", remedy="Link the project to this repository in Vercel, or "
+                              "unlink it, then ask again.")
+        if target == "preview" and not project.get("has_production") and not live[project["id"]]:
+            # Vercel makes a project's first deployment a production one, and the create API has no way to ask for
+            # Preview instead (#226). Refused before anything is decided or counted.
+            raise TargetError(409, "PREVIEW_WOULD_BE_PRODUCTION", f"Vercel project {project['name']} has no "
+                              "production deployment, and Vercel makes a project's first deployment a production "
+                              "one, so this preview cannot stay in Preview. Nothing was built or counted.",
+                              remedy="The project needs a production deployment before ACP can build a preview "
+                                     "there; that first deployment is a production change the owner decides.")
     request = {"agent_id": body.get("agent_id") or caller["id"],
                "actor_id": body.get("actor_id") or "acp-caller:" + caller["id"],
                "session_id": body.get("session_id") or "deploy-" + sha[:12],
@@ -6740,7 +6781,7 @@ def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
                "repository_claim": {"owner": owner, "name": name,
                                     "remote_url": f"https://github.com/{owner}/{name}.git", "head_sha": sha},
                "context": {"trigger": "acp_deploy", "ref": ref, "new_sha": sha, "reason": reason,
-                           "provider": "vercel"}}
+                           "provider": "vercel", "projects": [p["id"] for p in projects]}}
     accounts = (budget_policy()["limits"] or {}).get("accounts")
     try:
         account = providers.vercel_account(team)
@@ -6799,7 +6840,22 @@ def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
             with transaction():
                 ledger.spend_mark(key, "submitted", now)
         try:
-            made = providers.vercel_create_deployment(project, sha, branch, target, team)
+            made = providers.vercel_create_deployment(project, sha, branch, target, team,
+                                                      source={"owner": owner, "name": name})
+        except providers.DeploymentOutOfScope as exc:
+            # Vercel built something, but not what was approved. It stays reserved against the cap, is never
+            # retried and is never reported as the approved deployment; the owner decides what happens to it.
+            if key:
+                with transaction():
+                    ledger.spend_attach(key, exc.made["deployment_id"], now)
+            raise UpstreamError(502, "DEPLOY_OUT_OF_SCOPE",
+                                f"Vercel created deployment {exc.made['deployment_id']} for {project['name']}, but "
+                                f"not as approved: {exc.detail}. ACP does not accept it as this {target} "
+                                "deployment and will not retry it.",
+                                remedy="The owner checks the deployment in Vercel and decides whether to remove it. "
+                                       "Under a dollar cap it stays held and is not built again until Vercel bills "
+                                       "it.",
+                                deployments=deployments, unapproved_deployment=exc.made)
         except providers.ProviderError as exc:
             if key and _create_rejected(exc):
                 with transaction():
@@ -6907,6 +6963,22 @@ def _spend_prepare(owner, name, sha, target, rebuild, projects, live, team, acco
             if seen and not prior["deployment_id"]:
                 with transaction():
                     ledger.spend_attach(key, seen["deployment_id"], now)
+            if prior["deployment_id"] and not seen:
+                # The listing shows only in-scope deployments, so read the one the earlier request got by its id.
+                try:
+                    seen = providers.vercel_deployment(prior["deployment_id"], team)
+                except providers.ProviderError as exc:
+                    raise UpstreamError(502, "PROVIDER_EVIDENCE_UNAVAILABLE",
+                                        f"ACP could not read Vercel ({exc.kind}).",
+                                        remedy="Retry in a minute; the earlier build stays reserved meanwhile.")
+                why = providers.deployment_in_scope(seen, project["id"], target)
+                if why:
+                    return {"answer": {"decision": "DENY", "reason": "DEPLOY_OUT_OF_SCOPE",
+                                       "detail": f"An earlier request's build of {project['name']}, "
+                                                 f"{prior['deployment_id']}, is not as approved: {why}. ACP holds "
+                                                 "its spend until Vercel bills it and builds nothing more meanwhile.",
+                                       "remedy": "The owner checks that deployment in Vercel and decides whether "
+                                                 "to remove it."}}
             if seen or prior["deployment_id"]:
                 submitted.append({"project": project["name"], "project_id": project["id"], "existing": True,
                                   **(seen or {"deployment_id": prior["deployment_id"], "url": None, "state": None,
