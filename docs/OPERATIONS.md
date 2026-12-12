@@ -267,8 +267,12 @@ command to rerun with `ACP_DATABASE_MIGRATION_URL` added.
 6. **Vercel.** It asks ACP for the production build of that SHA
    (`POST /internal/deploy`, with the coordinator credential, `--deploy-account`),
    then waits for it to be READY and the alias to point at it.
-7. **Railway.** It deploys `git archive` of the same SHA to Railway, so nothing
-   outside the commit is uploaded, and waits for SUCCESS.
+7. **Railway.** It requests a separate ACP `hosted_build` for `railway_up`, scoped
+   to the production ref and same SHA. The decision must identify the configured
+   Railway project as the build target. It uploads `git archive` of that revision
+   to the configured service and environment and waits for SUCCESS on the
+   deployment ID returned by that upload. If the upload outcome is unknown,
+   inspect the provider before retrying.
 8. **Verify.** It checks `/health` and `/ready` on both hosts, and that both
    report the same `state_authority_id`, asking again twice, ten seconds apart,
    while a host warms up.
