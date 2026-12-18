@@ -972,8 +972,9 @@ def analyse_workflow(path, text):
             "matrix_jobs": matrix, "hosted_jobs": hosted, "larger_runner": larger}
 
 
-def workflow_runs_on(analysis, event, branch):
-    """(runs, why) for a push to branch, a workflow_dispatch or a rerun."""
+def workflow_runs_on(analysis, event, branch, files=None):
+    """(runs, why) for a push to branch, a workflow_dispatch or a rerun. `files`, the push's changed paths
+    when ACP knows them, lets a path filter be read; without them ACP assumes a path filter lets the run start."""
     if analysis.get("parse_error"):
         return True, "the workflow could not be parsed, so ACP assumes it runs"
     triggers = analysis["triggers"]
@@ -997,8 +998,31 @@ def workflow_runs_on(analysis, event, branch):
     except _UnsupportedPattern:
         return True, "a branch filter could not be read exactly, so ACP assumes it runs"
     if rules.get("paths") is not None or rules.get("paths-ignore") is not None:
-        return True, "a path filter may skip this run; ACP counts it"
+        if files is None:
+            return True, "a path filter may skip this run; ACP counts it"
+        try:
+            return _paths_run(rules, files)
+        except _UnsupportedPattern:
+            return True, "a path filter could not be read exactly, so ACP assumes it runs"
     return True, "runs on pushes to this branch"
+
+
+def _paths_run(rules, files):
+    """(runs, why) for a push path filter, by GitHub's rules: `paths` runs when a changed file matches (a later
+    !pattern excludes it again); `paths-ignore` runs unless every changed file is ignored. Raises
+    _UnsupportedPattern when both are given or paths-ignore negates, which GitHub does not define here."""
+    if rules.get("paths") is not None and rules.get("paths-ignore") is not None:
+        raise _UnsupportedPattern("paths and paths-ignore together")
+    key = "paths" if rules.get("paths") is not None else "paths-ignore"
+    patterns = rules[key] if isinstance(rules[key], list) else [rules[key]]
+    if key == "paths-ignore" and any(str(p).startswith("!") for p in patterns):
+        raise _UnsupportedPattern("a negated paths-ignore pattern")
+    hits = [f for f in files if _branch_matches(patterns, f)]
+    if key == "paths":
+        return (True, "the path filter matches a changed file") if hits else \
+            (False, "the path filter matches none of the commit's changed files")
+    return (False, "paths-ignore covers every changed file") if len(hits) == len(files) else \
+        (True, "a changed file is outside paths-ignore")
 
 
 # A push to a branch with an open pull request starts that PR's pull_request runs (event type
@@ -1234,6 +1258,48 @@ def github_commit_order(owner, name, base, head, token_for, fetch=_fetch):
     return status
 
 
+MAX_COMMIT_FILE_PAGES = 3    # 300 files: past GitHub's own diff limit a path filter no longer skips a run
+
+
+def _settled_commit_files(owner, name, sha, token_for, fetch):
+    """The paths a single-parent commit changes, when its parent's CI finished green; None when ACP cannot tell
+    that CI skipped for this commit alone would have tested its tree: a merge commit, more files than GitHub
+    filters by, a commit too large to read, or a parent whose checks are missing, pending or failed."""
+    files, parents = [], None
+    try:
+        for page in range(1, MAX_COMMIT_FILE_PAGES + 1):
+            raw = _github(f"/repos/{quote(owner)}/{quote(name)}/commits/{quote(sha)}?per_page=100&page={page}",
+                          token_for, owner, fetch)
+            if parents is None:
+                parents = _need("github_actions", raw, "parents", list, "commit")
+            batch = _need("github_actions", raw, "files", list, "commit")
+            for entry in batch:
+                files.append(_need("github_actions", entry, "filename", str, "commit.files[]"))
+                previous = entry.get("previous_filename")
+                if isinstance(previous, str):
+                    files.append(previous)           # a rename touches both paths
+            if len(batch) < 100:
+                break
+        else:
+            return None
+    except ProviderError as exc:
+        if exc.detail in ("HTTP 404", "HTTP 422", "response exceeds the size cap"):
+            return None
+        raise
+    if len(parents) != 1 or not files:
+        return None
+    parent = _need("github_actions", parents[0], "sha", str, "commit.parents[]")
+    raw = _github(f"/repos/{quote(owner)}/{quote(name)}/commits/{quote(parent)}/check-runs"
+                  f"?filter=latest&per_page=100", token_for, owner, fetch)
+    total = _need("github_actions", raw, "total_count", int, "check runs")
+    runs = _need("github_actions", raw, "check_runs", list, "check runs")
+    if total == 0 or total > len(runs) or any(
+            _need("github_actions", r, "status", str, "check_runs[]") != "completed"
+            or r.get("conclusion") not in CHECK_PASSING for r in runs):
+        return None
+    return files
+
+
 def github_release_readiness(owner, name, sha, branch, token_for, fetch=_fetch):
     """Whether a commit may be deployed to production: merged into `branch`, and its CI finished green.
 
@@ -1278,8 +1344,14 @@ def github_release_readiness(owner, name, sha, branch, token_for, fetch=_fetch):
     ci_expected = False
     if merged and total == 0:
         # No check run yet: CI that runs on pushes to this branch has not started, or there is none.
-        ci_expected = any(workflow_runs_on(a, "push", branch)[0]
-                          for a in github_workflows(owner, name, sha, token_for, fetch))
+        workflows = [a for a in github_workflows(owner, name, sha, token_for, fetch)
+                     if workflow_runs_on(a, "push", branch)[0]]
+        ci_expected = bool(workflows)
+        if ci_expected:
+            # A path filter that skips every changed file starts no run, so none will ever arrive.
+            files = _settled_commit_files(owner, name, sha, token_for, fetch)
+            if files is not None:
+                ci_expected = any(workflow_runs_on(a, "push", branch, files)[0] for a in workflows)
     return {"sha": sha, "branch": branch, "merged": merged, "ci_expected": ci_expected,
             "checks": {"total": total, "pending": pending, "failed": failed}}
 

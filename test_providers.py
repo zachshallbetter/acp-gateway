@@ -910,6 +910,74 @@ def test_no_check_runs_yet_is_expected_ci_when_a_workflow_runs_on_push():
         assert railway_up(Fake(release_routes("identical", [], no_push_ci)))["release"]["ci_expected"] is False
 
 
+PARENT = "b" * 40
+
+
+def skipped_push(files, parent_runs=None, parents=(PARENT,), workflow=CI_BOUNDED):
+    """A merged commit with no check runs, its changed files and its parent's checks."""
+    parent_runs = GREEN if parent_runs is None else parent_runs
+    routes = release_routes("identical", [], workflow)
+    commit = {"parents": [{"sha": p} for p in parents], "files": [{"filename": f} for f in files]}
+    return {f"/commits/{SHA}?per_page=100&page=1": commit,
+            f"/commits/{PARENT}/check-runs": {"total_count": len(parent_runs), "check_runs": list(parent_runs)},
+            **routes}
+
+
+def test_a_commit_its_path_filter_skips_expects_no_ci_once_its_parent_is_green():
+    with creds():
+        fresh()
+        assert railway_up(Fake(skipped_push(["docs/a.md", "docs/b/c.md"])))["release"]["ci_expected"] is False, \
+            "paths-ignore covers every file, so no run will start and the deploy must not wait for one"
+        fresh()
+        assert railway_up(Fake(skipped_push(["docs/a.md", "src/x.py"])))["release"]["ci_expected"] is True
+        only = CI_BOUNDED.replace("paths-ignore: ['docs/**']", "paths: ['src/**', '!src/gen/**']")
+        fresh()
+        assert railway_up(Fake(skipped_push(["README.md", "src/gen/x.py"], workflow=only)))["release"][
+            "ci_expected"] is False, "a later !pattern excludes the file again"
+        fresh()
+        assert railway_up(Fake(skipped_push(["src/x.py"], workflow=only)))["release"]["ci_expected"] is True
+
+
+def test_a_skipped_commit_still_waits_when_acp_cannot_tell_its_tree_was_tested():
+    with creds():
+        docs = ["docs/a.md"]
+        pending = [{"name": "t", "status": "in_progress", "conclusion": None}]
+        failed = [{"name": "t", "status": "completed", "conclusion": "failure"}]
+        for routes, why in ((skipped_push(docs, parent_runs=()), "the parent has no checks"),
+                            (skipped_push(docs, parent_runs=pending), "the parent's CI is running"),
+                            (skipped_push(docs, parent_runs=failed), "the parent's CI failed"),
+                            (skipped_push(docs, parents=(PARENT, "d" * 40)), "a merge commit"),
+                            (release_routes("identical", []), "the commit cannot be read")):
+            fresh()
+            assert railway_up(Fake(routes))["release"]["ci_expected"] is True, why
+        fresh()
+        routes = skipped_push(docs)
+        routes[f"/commits/{SHA}?per_page=100&page=1"] = providers.ProviderError(
+            "github_actions", "DIVERGED", "response exceeds the size cap")
+        assert railway_up(Fake(routes))["release"]["ci_expected"] is True, "a commit too large to read"
+        fresh()
+        full = {"parents": [{"sha": PARENT}], "files": [{"filename": f"docs/{i}.md"} for i in range(100)]}
+        routes = {f"/commits/{SHA}?per_page=100&page=": full, **skipped_push(docs)}
+        assert railway_up(Fake(routes))["release"]["ci_expected"] is True, "past 300 files GitHub runs it anyway"
+
+
+def test_a_rename_out_of_an_ignored_path_counts_both_names():
+    with creds():
+        fresh()
+        routes = skipped_push([])
+        routes[f"/commits/{SHA}?per_page=100&page=1"] = {
+            "parents": [{"sha": PARENT}], "files": [{"filename": "docs/x.py", "previous_filename": "src/x.py"}]}
+        assert railway_up(Fake(routes))["release"]["ci_expected"] is True
+
+
+def test_an_unreadable_path_filter_is_assumed_to_run():
+    both = CI_BOUNDED.replace("paths-ignore: ['docs/**']", "paths: ['src/**']\n    paths-ignore: ['docs/**']")
+    negated = CI_BOUNDED.replace("paths-ignore: ['docs/**']", "paths-ignore: ['docs/**', '!docs/keep.md']")
+    with creds():
+        for workflow in (both, negated):
+            fresh()
+            assert railway_up(Fake(skipped_push(["docs/a.md"], workflow=workflow)))["release"]["ci_expected"] is True
+
 GREEN = [{"name": "t", "status": "completed", "conclusion": "success"}]
 
 

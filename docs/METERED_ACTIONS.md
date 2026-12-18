@@ -54,7 +54,10 @@ A repository opts in by listing the first three in its policy's
    they name, so the client sends it as `context.deployment` and ACP checks that deployment's
    commit, not the caller's checkout. While check runs are still going, or none has started though a
    workflow runs on pushes to that branch, it answers `REVERIFY_REQUIRED` `CI_PENDING` with
-   `retry_after`. `acp deploy` waits for that and deploys a clean checkout of the commit;
+   `retry_after`. A commit with no check runs whose every such workflow has a path filter that
+   skips all its changed files expects no CI, when it has one parent whose checks all passed: no
+   run will start for it. A merge commit, one over 300 files, an unreadable filter or a parent
+   without green checks still waits. `acp deploy` waits for that and deploys a clean checkout of the commit;
 4. reads the live state of each service it would build on (Vercel: today's
    deployments and builds in flight across the team; Railway: today's
    deployments and the workspace usage limit), falling back to its own ledger
