@@ -40,6 +40,13 @@ persisted containment and audit state, and temporarily removes schema history to
 closed. It refuses non-loopback and non-test targets, and it does not prove production failover or
 backup recovery.
 
+To report a result to ACP as the "ACP local gate" check, run the `fast` command from
+`.agents/project/ci.json` through `.agents/acp/acp gate -- sh -c '<command>'`, including its
+`uv sync --frozen --quiet` step: the gate runs in a clean checkout with no `.venv`. Run it from the agent
+session that needs it (the build register reads `CLAUDE_CODE_SESSION_ID`, or `REG_SESSION_ID` when a
+secret runner drops it). ACP keeps the first result for a tree and never overwrites it, so a run that
+fails for setup reasons stands until the next commit.
+
 ## Conventions
 
 - **Conventional commits:** `feat(metering): ...`, `fix(providers): ...`, `docs: ...`.
