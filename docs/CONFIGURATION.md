@@ -66,7 +66,7 @@ database once a deployment has one; the matching variables only seed it. See
 | `ACP_VERCEL_TOKEN` | for Vercel evidence | Vercel token ACP reads projects and deployments with. Only GETs are sent. |
 | `ACP_VERCEL_TEAM_ID` | no | Default Vercel team. A policy's `metered.providers.vercel.team_id` names the team its projects belong to and takes precedence, so projects in several teams can be metered. The token must reach every such team. |
 | `ACP_RAILWAY_TOKEN` | for Railway evidence | Railway token for the fixed read-only project and usage-limit queries. |
-| `ACP_GRANT_COMMAND_PREFIX` | no | How refusals that a grant would clear tell agents to run `scripts/policy-admin.py`. Defaults to `python3 scripts/policy-admin.py`. |
+| `ACP_GRANT_COMMAND_PREFIX` | no | How refusals that a grant would clear tell agents to run `scripts/policy-admin.py`. Defaults to `.venv/bin/python scripts/policy-admin.py`. |
 
 `configured()` is `False` (and `/internal/app-status`, `/internal/app-probe`
 report it) until the App ID and private key are set — `/health` still returns

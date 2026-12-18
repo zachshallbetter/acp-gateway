@@ -116,7 +116,7 @@ protected action fails closed:
 {"decision": "DENY", "code": "A1", "reason": "POLICY_NOT_FOUND",
  "policy_effect": "FAIL_CLOSED_FOR_PROTECTED_ACTIONS", "repository_trust": "UNVERIFIED",
  "detail": "No active ACP policy governs this repository, so protected actions are refused.",
- "remedy": "Keep the work local or on a branch. The owner registers the repository with python3 scripts/policy-admin.py register OWNER/NAME --apply.",
+ "remedy": "Keep the work local or on a branch. The owner registers the repository with .venv/bin/python scripts/policy-admin.py register OWNER/NAME --apply.",
  "…": "…"}
 ```
 

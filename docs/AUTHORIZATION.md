@@ -301,7 +301,7 @@ the observed SHA, the target SHA, the authorizing principal and an expiry.
 The refusal names the owner's command, complete. For example:
 
 ```bash
-python3 scripts/policy-admin.py recover OWNER/NAME repository.transfer --apply
+.venv/bin/python scripts/policy-admin.py recover OWNER/NAME repository.transfer --apply
 ```
 
 It reads the default branch's current SHA and the owner's GitHub ID with `gh`,

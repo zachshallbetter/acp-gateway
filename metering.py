@@ -631,24 +631,30 @@ def budget_day(now):
 
 
 # How the operator runs policy-admin. A deployment sets ACP_GRANT_COMMAND_PREFIX to its own form (for example
-# with the operator's secret runner and checkout path); the default assumes the repository root.
-GRANT_COMMAND_PREFIX = "python3 scripts/policy-admin.py"
+# with the operator's secret runner and checkout path); the default assumes the repository root and its
+# virtualenv, since the script needs packages a system python3 lacks.
+GRANT_COMMAND_PREFIX = ".venv/bin/python scripts/policy-admin.py"
+
+
+def admin_command(arguments):
+    """A policy-admin command as this deployment's operator runs it."""
+    import os
+    prefix = os.environ.get("ACP_GRANT_COMMAND_PREFIX", "").strip() or GRANT_COMMAND_PREFIX
+    return f"{prefix} {arguments}"
 
 
 def grant_request(action, owner=None, name=None, reason=None):
     """The one-use owner grant that would let this request through: its fields, and the exact command
     that issues it, complete and ready to run (no placeholders), with the request's own reason."""
-    import os
     import shlex
     why = " ".join(str(reason or "").split())[:200]
     if len(why) < 8:
         why = f"approve one {action}" + (f" for {owner}/{name}" if owner and name else "")
-    prefix = os.environ.get("ACP_GRANT_COMMAND_PREFIX", "").strip() or GRANT_COMMAND_PREFIX
     repo = f" --repo {shlex.quote(f'{owner}/{name}')}" if owner and name else ""
     return {"action": action, "repository": f"{owner}/{name}" if owner and name else None, "uses": 1,
             "expires": "2h", "reason": why,
-            "command": f"{prefix} budget-grant --action {action}{repo} --uses 1 --expires 2h "
-                       f"--reason {shlex.quote(why)} --apply"}
+            "command": admin_command(f"budget-grant --action {action}{repo} --uses 1 --expires 2h "
+                                     f"--reason {shlex.quote(why)} --apply")}
 
 
 def grant_command(action, owner=None, name=None, reason=None):
@@ -782,8 +788,9 @@ def evaluate_repo(action, policy, claim, context, caller, limits, evidence, ledg
         return Outcome("DENY", "PROVIDER_NOT_METERED",
                        f"{trigger} deploys to {TRIGGER_PROVIDER[trigger]}, but the policy meters no "
                        f"{TRIGGER_PROVIDER[trigger]} project for {owner}/{name}, so ACP cannot count it.",
-                       f"The owner enrolls the {TRIGGER_PROVIDER[trigger]} project for this repository "
-                       f"(scripts/policy-admin.py enroll), then ask again.",
+                       f"The owner meters the {TRIGGER_PROVIDER[trigger]} project for this repository, a "
+                       f"policy write that needs ACP_POLICY_SIGNING_KEY: "
+                       f"{admin_command(f'meter {owner}/{name} --vercel PRJ --apply')}, then ask again.",
                        builds=evidence["builds"])
     # The owner may roll production back on purpose; nobody else ships a commit older than production's.
     refused = release_refusal(evidence.get("release"), owner, name, evidence["builds"],

@@ -50,7 +50,7 @@ other deployment. `.env.example` lists the variables in this order.
    stops startup instead of running ungoverned. The gateway warns at boot when
    no signing key is set. Check `GET /health` and `GET /ready`.
 6. **Issue scoped caller tokens** for agents:
-   `python3 scripts/policy-admin.py caller lane-a --kind lane --repo OWNER/NAME --token-file lane-a.token --apply`.
+   `.venv/bin/python scripts/policy-admin.py caller lane-a --kind lane --repo OWNER/NAME --token-file lane-a.token --apply`.
    `--token-file` writes the new token to a new 0600 file; without it the token
    goes to the macOS Keychain.
 7. **Point the operator scripts at your gateway**: `ACP_GATEWAY_HOSTS`
@@ -102,8 +102,8 @@ says why, and ACP doesn't look at it again for ten minutes. Set
 The operator can also enroll repositories with one command:
 
 ```bash
-python3 scripts/policy-admin.py enroll OWNER/NAME [OWNER/NAME ...]           # dry run
-python3 scripts/policy-admin.py enroll OWNER/NAME [OWNER/NAME ...] --apply
+.venv/bin/python scripts/policy-admin.py enroll OWNER/NAME [OWNER/NAME ...]           # dry run
+.venv/bin/python scripts/policy-admin.py enroll OWNER/NAME [OWNER/NAME ...] --apply
 ```
 
 It needs `ACP_POLICY_SIGNING_KEY`, `ACP_POLICY_ADMIN_TOKEN` and

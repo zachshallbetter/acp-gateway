@@ -45,10 +45,11 @@ class Vercel:
         return dict(MADE)
 
 
-def deploy(payload, caller, vercel, provide=None, ledger=None, projects=None, environments=()):
+def deploy(payload, caller, vercel, provide=None, ledger=None, projects=None, environments=(), config=None):
     ledger = ledger if ledger is not None else metering.MemoryLedger()
     projects = projects or {"prj_widget": PROJECT}
-    with patch.object(providers, "vercel_project",
+    with patch.object(providers, "github_json_file", lambda *a, **k: config), \
+            patch.object(providers, "vercel_project",
                       lambda pid, now=None, team_id=None, fresh=False: dict(projects[pid])), \
             patch.object(providers, "vercel_custom_environments", lambda pid, team_id=None: list(environments)), \
             patch.object(providers, "vercel_find_deployment", vercel.find), \
@@ -175,6 +176,7 @@ def test_a_conflict_with_a_concurrent_request_is_asked_again():
         fresh()
         vercel = Vercel()
         with patch.object(providers, "vercel_project", lambda pid, now=None, team_id=None, fresh=False: dict(PROJECT)), \
+                patch.object(providers, "github_json_file", lambda *a, **k: None), \
                 patch.object(providers, "vercel_find_deployment", vercel.find), \
                 patch.object(providers, "vercel_create_deployment", vercel.create), \
                 patch.object(gateway, "github_evidence", verifier()), \
@@ -471,6 +473,53 @@ def test_the_policy_binds_preview_only_projects_apart_from_deploy_projects():
         except ValueError:
             continue
         raise AssertionError(f"accepted {bad}")
+
+
+
+def test_an_ignored_build_step_that_always_skips_is_refused_before_counting():
+    for config, project in (({"ignoreCommand": "exit 0", "git": {"deploymentEnabled": False}}, PROJECT),
+                            ({"ignoreCommand": " true; "}, PROJECT),
+                            (None, {**PROJECT, "ignore_command": ":"})):
+        with env():
+            fresh()
+            vercel, ledger = Vercel(), metering.MemoryLedger()
+            exc = refused(lambda: deploy(body(), LANE, vercel, ledger=ledger, config=config,
+                                         projects={"prj_widget": project}), 409, "BUILD_ALWAYS_IGNORED")
+            assert "deploymentEnabled false" in exc.remedy and vercel.created == [], exc.remedy
+    with env():
+        fresh()
+        vercel = Vercel()
+        guarded = {"ignoreCommand": '[ "$VERCEL_GIT_COMMIT_REF" != "main" ]'}
+        out, _ = deploy(body(), LANE, vercel, config=guarded)
+        assert out["decision"] == "ALLOW" and len(vercel.created) == 1, "a conditional step is the project's call"
+        fresh()
+        out, _ = deploy(body(), LANE, Vercel(live=dict(MADE, state="READY")), config={"ignoreCommand": "exit 0"})
+        assert out["reason"] == "ALREADY_DEPLOYED", "a live deployment is returned without building"
+
+
+def test_not_metered_names_the_linked_project_and_the_signing_key():
+    unmetered = policy(metered={"production_branches": ["main"], "providers": {}})
+    linked = [{"id": "prj_widget", "name": "widget", "linked_repository": f"{OWNER}/{REPO}"},
+              {"id": "prj_other", "name": "other", "linked_repository": f"{OWNER}/Other"}]
+    with env(unmetered):
+        fresh()
+        with patch.object(providers, "vercel_team_projects", lambda team, now=None: linked):
+            exc = refused(lambda: deploy(body(), LANE, Vercel()), 409, "PROVIDER_NOT_METERED")
+        assert f"meter {OWNER}/{REPO} --vercel prj_widget --apply" in exc.remedy, exc.remedy
+        assert "prj_other" not in exc.remedy and "ACP_POLICY_SIGNING_KEY must be set" in exc.remedy, exc.remedy
+        assert exc.remedy.count(".venv/bin/python scripts/policy-admin.py") == 1, exc.remedy
+        fresh()
+        failing = providers.ProviderError("vercel", "UNAVAILABLE", "HTTP 500")
+        with patch.object(providers, "vercel_team_projects", lambda team, now=None: (_ for _ in ()).throw(failing)):
+            exc = refused(lambda: deploy(body(), LANE, Vercel()), 409, "PROVIDER_NOT_METERED")
+        assert "--vercel PRJ" in exc.remedy, exc.remedy
+    with env(unmetered, ACP_GRANT_COMMAND_PREFIX="pistachio run --env-file /x/.env.local -- /x/.venv/bin/python "
+                                                "/x/scripts/policy-admin.py"):
+        fresh()
+        with patch.object(providers, "vercel_team_projects", lambda team, now=None: []):
+            exc = refused(lambda: deploy(body(), LANE, Vercel()), 409, "PROVIDER_NOT_METERED")
+        assert exc.remedy.count("ACP_POLICY_SIGNING_KEY=pistachio://ACP_POLICY_SIGNING_KEY pistachio run") == 1 \
+            and "must be set" not in exc.remedy, "a command that supplies the key says nothing more"
 
 
 if __name__ == "__main__":

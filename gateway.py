@@ -2522,7 +2522,7 @@ REMEDIES = {
     "FAST_FORWARD_UNVERIFIED": "Ask again; if it repeats, push new_sha to its pull request branch so GitHub can compare it.",
     "GITHUB_AUTH_REQUIRED": "Complete the GitHub authentication described in auth, then ask again.",
     "REPOSITORY_NOT_GOVERNED": "Paid builds are authorized only for governed repositories. Keep the work local, "
-                               "or the owner registers the repository with python3 scripts/policy-admin.py "
+                               "or the owner registers the repository with .venv/bin/python scripts/policy-admin.py "
                                "register OWNER/NAME --apply.",
     "METERED_ACTION_NOT_ENABLED": "The owner adds this action to the repository policy's protected_actions "
                                   "(scripts/policy-admin.py). Until then keep the work local.",
@@ -6026,8 +6026,7 @@ COVERAGE_STATUSES = ("METERED", "MISLINKED", "UNMETERED_GOVERNED", "UNGOVERNED",
 
 
 def _admin_command(arguments):
-    prefix = os.environ.get("ACP_GRANT_COMMAND_PREFIX", "").strip() or metering.GRANT_COMMAND_PREFIX
-    return f"{prefix} {arguments}"
+    return metering.admin_command(arguments)
 
 
 # The secret manager's CLI, by every name it answers to: Pistachio (`pistachio`, `pst`), and its old name Latchkey,
@@ -6046,6 +6045,14 @@ def _policy_command(arguments):
         scheme = "pistachio://" if command.startswith(PISTACHIO_RUNNERS) else "latchkey://"
         return f"ACP_POLICY_SIGNING_KEY={scheme}ACP_POLICY_SIGNING_KEY " + command
     return command
+
+
+def _policy_remedy(lead, arguments):
+    """A remedy that runs a policy write, saying up front that it needs the signing key unless the printed
+    command already supplies it."""
+    command = _policy_command(arguments)
+    needs = "" if "ACP_POLICY_SIGNING_KEY=" in command else " (a policy write: ACP_POLICY_SIGNING_KEY must be set)"
+    return f"{lead}{needs}: {command}."
 
 
 def coverage_view(owner=None, name=None, now=None, fetch=None):
@@ -6706,9 +6713,24 @@ def _deploy_projects(vercel, selected, target, owner, name):
                               field="project", remedy="Send target: preview, or leave project out for production.")
         return [selected]
     raise TargetError(403, "PROJECT_NOT_BOUND", f"The policy for {owner}/{name} binds no Vercel project {selected}.",
-                      field="project", remedy="Name a project the policy binds, or leave project out. The owner "
-                      f"binds a preview-only one: scripts/policy-admin.py meter {owner}/{name} --vercel-preview PRJ "
-                      "--apply.")
+                      field="project", remedy="Name a project the policy binds, or leave project out. "
+                      + _policy_remedy("The owner binds a preview-only one",
+                                       f"meter {owner}/{name} --vercel-preview {selected} --apply"))
+
+
+def _linked_vercel_projects(owner, name, now):
+    """The ids of the team's Vercel projects git-linked to this repository, for a remedy; [] when none or when
+    Vercel cannot be read (the remedy then names PRJ)."""
+    team = os.getenv("ACP_VERCEL_TEAM_ID", "").strip() or None
+    try:
+        projects = providers.vercel_team_projects(team, now)
+    except providers.ProviderError:
+        return []
+    return [p["id"] for p in projects if (p["linked_repository"] or "").lower() == f"{owner}/{name}".lower()]
+
+
+# An Ignored Build Step that exits 0 skips the build, and Vercel runs it for the git-sourced deployments ACP creates.
+_ALWAYS_SKIPS = re.compile(r"\s*(exit(\s+0)?|true|:)\s*;?\s*")
 
 
 def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDGER):
@@ -6731,13 +6753,17 @@ def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
     policy = (record or {}).get("policy") or {}
     if not policy:
         raise TargetError(404, "REPOSITORY_NOT_GOVERNED", f"No ACP policy governs {owner}/{name}.",
-                          remedy=f"The owner enrolls it: scripts/policy-admin.py enroll {owner}/{name} --apply.")
+                          remedy=_policy_remedy("The owner enrolls it", f"enroll {owner}/{name} --apply"))
     metered = policy.get("metered") or {}
     vercel = (metered.get("providers") or {}).get("vercel") or {}
     if not vercel.get("project_ids"):
+        linked = _linked_vercel_projects(owner, name, now)
+        flags = " ".join(f"--vercel {pid}" for pid in linked) or "--vercel PRJ"
+        hint = f"Vercel project {', '.join(linked)} is linked to it. " if linked else \
+            "No Vercel project in the team is linked to it yet; PRJ is the one to deploy. "
         raise TargetError(409, "PROVIDER_NOT_METERED", f"The policy meters no Vercel project for {owner}/{name}, "
                           "so there is nothing for ACP to deploy.",
-                          remedy=f"The owner meters it: scripts/policy-admin.py meter {owner}/{name} --vercel PRJ --apply.")
+                          remedy=hint + _policy_remedy("The owner meters it", f"meter {owner}/{name} {flags} --apply"))
     production_ref = "refs/heads/" + (metered.get("production_branches") or ["main"])[0]
     if target == "production":
         if ref is not None and ref != production_ref:
@@ -6766,6 +6792,23 @@ def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
                               f"{repo.get('owner')}/{repo.get('name')}, not {owner}/{name}, so ACP will not build "
                               "this repository there.", remedy="Link the project to this repository in Vercel, or "
                               "unlink it, then ask again.")
+        if not live[project["id"]]:
+            try:
+                path = (project["root_directory"].strip("/") + "/vercel.json") if project.get("root_directory") \
+                    else "vercel.json"
+                config = providers.github_json_file(owner, name, path, sha, lambda o: owner_token(o)[0]) or {}
+            except providers.ProviderError as exc:
+                raise UpstreamError(502, "PROVIDER_EVIDENCE_UNAVAILABLE", f"ACP could not read {owner}/{name}'s "
+                                    f"vercel.json ({exc.kind}).", remedy="Retry in a minute. Nothing was built or counted.")
+            for where, command in ((path, config.get("ignoreCommand") if isinstance(config, dict) else None),
+                                   ("the project's Ignored Build Step setting", project.get("ignore_command"))):
+                if isinstance(command, str) and _ALWAYS_SKIPS.fullmatch(command):
+                    raise TargetError(409, "BUILD_ALWAYS_IGNORED", f"{where} for Vercel project {project['name']} "
+                                      f"runs {command.strip()!r}, which skips every build, and Vercel runs it for the "
+                                      "deployments ACP creates too, so this one would be cancelled. Nothing was "
+                                      "built or counted.",
+                                      remedy=f"Remove it (in {where}). Keep git.deploymentEnabled false in "
+                                             "vercel.json: that alone stops Git-triggered builds. Then ask again.")
         if target == "preview" and not project.get("has_deployment") and not live[project["id"]]:
             # Vercel makes a project's first deployment a production one unless it names a custom environment
             # (#226). The first preview goes to the project's one custom environment; previews follow from there.

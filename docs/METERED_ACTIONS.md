@@ -282,7 +282,7 @@ later window issues a new one, so two runs a minute apart across a window edge i
 or none at all (`REPOSITORY_NOT_GOVERNED` otherwise). Every refusal a grant would clear
 carries `grant_request`: the grant's fields and the complete command that issues it, with
 the request's own reason filled in. The command starts with `ACP_GRANT_COMMAND_PREFIX`,
-by default `python3 scripts/policy-admin.py`; a deployment sets it to the way its operator runs that script
+by default `.venv/bin/python scripts/policy-admin.py`; a deployment sets it to the way its operator runs that script
 (for example behind a secret runner, from a checkout path).
 
 ## Evidence outside the transaction
@@ -507,6 +507,9 @@ Vercel makes a project's first deployment a production one unless the request na
 and the next request with no target is a real Preview). So the first preview of a project with no deployment is
 built in the project's one custom environment, which the owner creates with the variables that build needs; a
 project with none or several is refused before anything is decided or counted (`PREVIEW_WOULD_BE_PRODUCTION`).
+Vercel runs the Ignored Build Step for these deployments too: an `ignoreCommand` (or project setting) that
+always exits 0 cancels every one, so ACP refuses it first (`BUILD_ALWAYS_IGNORED`). `git.deploymentEnabled: false`
+alone stops Git-triggered builds.
 Every deployment Vercel returns is then checked against the approved project and environment (`target` null is
 Preview; a custom-environment deployment reports `target: production` and is known by its `customEnvironment`);
 one that differs is answered `DEPLOY_OUT_OF_SCOPE`, is never reported as the deployment, is not
