@@ -259,6 +259,19 @@ class PostgresStoreTests(unittest.TestCase):
                 "SELECT record_key FROM spend_ledger WHERE project = %s LIMIT 1", (project,)).fetchone()
                 ["record_key"])["project"], project)
 
+    def test_actions_minutes_are_summed_per_account_and_day(self):
+        now, account = time.time(), f"github_actions:synthetic-{uuid.uuid4().hex[:8]}"
+        day = time.strftime("%Y-%m-%d", time.gmtime(now))
+        with postgres_store.transaction() as store:
+            self.assertEqual(store.ledger_minutes(day, account), 0)
+            for minutes, changes in ((24, {}), (6, {}), (None, {}), (50, {"counted": False, "reason_code": "NO_HOSTED_BUILD"}),
+                                     (70, {"account": account + "-other"})):
+                store.ledger_insert({**self._ledger_row(uuid.uuid4().hex * 2, "e" * 40, now),
+                                     "provider": "github_actions", "account": account,
+                                     "estimated_minutes": minutes, **changes})
+            self.assertEqual(store.ledger_minutes(day, account), 30)
+            self.assertEqual(store.ledger_minutes("2020-01-01", account), 0)
+
     def test_metered_record_is_written_once_and_counted(self):
         now = time.time()
         key = uuid.uuid4().hex + uuid.uuid4().hex
@@ -454,16 +467,16 @@ class PostgresStoreTests(unittest.TestCase):
     def test_runtime_accepts_only_additive_newer_migrations(self):
         with psycopg.connect(DSN) as connection:
             connection.execute("INSERT INTO schema_migrations (version, checksum, applied_at, additive) "
-                               "VALUES (19, %s, CURRENT_TIMESTAMP, true)", ("a" * 64,))
+                               "VALUES (20, %s, CURRENT_TIMESTAMP, true)", ("a" * 64,))
         try:
             postgres_store.validate_schema()             # a newer, additive migration: still runs
             with psycopg.connect(DSN) as connection:
-                connection.execute("UPDATE schema_migrations SET additive = false WHERE version = 19")
+                connection.execute("UPDATE schema_migrations SET additive = false WHERE version = 20")
             with self.assertRaises(postgres_store.StorageError):
                 postgres_store.validate_schema()         # not additive: refuses
         finally:
             with psycopg.connect(DSN) as connection:
-                connection.execute("DELETE FROM schema_migrations WHERE version = 19")
+                connection.execute("DELETE FROM schema_migrations WHERE version = 20")
         postgres_store.validate_schema()
 
     def test_applied_migration_records_whether_it_is_additive(self):
@@ -803,7 +816,7 @@ class PostgresStoreTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
-        self.assertEqual([version for version, *_ in migration_files()], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18])
+        self.assertEqual([version for version, *_ in migration_files()], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19])
         postgres_store.validate_schema()
 
 

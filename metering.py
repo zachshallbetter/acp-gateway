@@ -16,6 +16,7 @@ production.
 """
 from __future__ import annotations
 
+import calendar
 import hashlib
 import json
 import math
@@ -436,12 +437,17 @@ def validated_limits(raw):
 # the account's ACP deploys may reserve in one UTC day; `cpu_minute_micro_usd`, the owner's price of one build
 # CPU minute in millionths of a dollar; and `post_build_minutes`, what Vercel bills after the build step. The
 # cap needs all three. With a rate, a refused deploy is priced from its bound, not from build_price_cents.
-ACCOUNT_KEY_RE = re.compile(r"(vercel|railway):[A-Za-z0-9_-]{1,64}")
+# A GitHub Actions account is the repository owner, in lower case: `github_actions:<owner>`. Its
+# `minutes_per_month` is the most Linux-equivalent minutes the owner wants its hosted runs to use in a month (#149);
+# each UTC day gets an equal share, and a run counts its estimate against it (providers.estimate_actions).
+# `minute_micro_usd` is the owner's price of one such minute: it shows the money and prices refused runs.
+ACCOUNT_KEY_RE = re.compile(r"(vercel|railway):[A-Za-z0-9_-]{1,64}|(github_actions):[a-z0-9-]{1,39}")
 ACCOUNT_LIMIT_KEYS = ("per_provider_per_day", "per_provider_concurrent", "per_project_per_day",
                       "project_floor", "project_ceiling", "borrow_max_per_day")
 ACCOUNT_PAYERS = ("owner", "client")
 ACCOUNT_FIELDS = ("label", "payer", "credential", "hosted_build", "build_price_cents", "usd_cents_per_day",
-                  "cpu_minute_micro_usd", "post_build_minutes")
+                  "cpu_minute_micro_usd", "post_build_minutes", "minutes_per_month", "minute_micro_usd")
+ACTIONS_FIELD_RANGES = {"minutes_per_month": 10_000_000, "minute_micro_usd": 10_000_000}
 MAX_BUILD_PRICE_CENTS = 100000
 SPEND_FIELD_RANGES = {"usd_cents_per_day": 10_000_000, "cpu_minute_micro_usd": 10_000_000,
                       "post_build_minutes": 120}
@@ -459,8 +465,9 @@ def validated_accounts(raw):
         block = raw[key]
         match = ACCOUNT_KEY_RE.fullmatch(key) if isinstance(key, str) else None
         if not match:
-            raise ValueError(f"accounts key {key!r} must be vercel:<team id> or railway:<workspace id>")
-        provider = match.group(1)
+            raise ValueError(f"accounts key {key!r} must be vercel:<team id>, railway:<workspace id> or "
+                             "github_actions:<owner in lower case>")
+        provider = match.group(1) or match.group(2)
         if not isinstance(block, dict) or set(block) - set(ACCOUNT_FIELDS):
             raise ValueError(f"accounts.{key} may carry only {', '.join(ACCOUNT_FIELDS)}")
         label = block.get("label")
@@ -494,6 +501,15 @@ def validated_accounts(raw):
         if "usd_cents_per_day" in spend and set(SPEND_FIELD_RANGES) - set(spend):
             raise ValueError(f"accounts.{key}.usd_cents_per_day needs cpu_minute_micro_usd and post_build_minutes, "
                              "or ACP cannot bound a build in dollars")
+        for field, top in ACTIONS_FIELD_RANGES.items():
+            value = block.get(field)
+            if value is None:
+                continue
+            if provider != "github_actions":
+                raise ValueError(f"accounts.{key}.{field}: only a github_actions account is budgeted in minutes")
+            if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= top:
+                raise ValueError(f"accounts.{key}.{field} must be an integer 0..{top} or null")
+            spend[field] = value
         limits = block.get("hosted_build") or {}
         if not isinstance(limits, dict) or set(limits) - set(ACCOUNT_LIMIT_KEYS):
             raise ValueError(f"accounts.{key}.hosted_build may carry only {', '.join(ACCOUNT_LIMIT_KEYS)}")
@@ -573,6 +589,18 @@ def spend_bound(project, config, machine, cap):
     cpu = minutes * cores
     return {"bound": {"minutes": minutes, "vcpus": cores, "cpu_minutes": cpu,
                       "rate_micro_usd": cap["cpu_minute_micro_usd"], "micro_usd": cpu * cap["cpu_minute_micro_usd"]}}
+
+
+def actions_account(accounts, owner):
+    """The owner's GitHub Actions account key when the budget policy gives it a minutes allowance, else None."""
+    key = f"github_actions:{(owner or '').lower()}"
+    return key if ((accounts or {}).get(key) or {}).get("minutes_per_month") is not None else None
+
+
+def minutes_per_day(block, now):
+    """One UTC day's share of the account's monthly minutes, rounded down."""
+    date = datetime.fromtimestamp(now, timezone.utc)
+    return block["minutes_per_month"] // calendar.monthrange(date.year, date.month)[1]
 
 
 def cents(micro_usd):
@@ -891,7 +919,8 @@ def evaluate_repo(action, policy, claim, context, caller, limits, evidence, ledg
 
     day = budget_day(now)
     priority = context.get("priority") if action == "hosted_build" else None
-    common = {"builds": evidence["builds"], "advice": advice}
+    common = {"builds": evidence["builds"], "advice": advice,
+              **({"actions_spend": evidence["actions_spend"]} if evidence.get("actions_spend") else {})}
 
     # Pacing comes before anything is spent: a request pacing defers takes no grant and no priority
     # use, and a grant or a coordinator credential does not excuse a burst of builds.
@@ -952,8 +981,8 @@ def evaluate_repo(action, policy, claim, context, caller, limits, evidence, ledg
                        budget={"day": day, "usage": _usage(ledger, action, limits, metered, owner, name, building,
                                                            capacity, day, now)[0], "exceeded": exceeded}, **common)
 
-    # A service at its real limit: only the owner clears it, whatever the agent's priority.
-    if exceeded and exceeded["kind"] == "service" and grant is None:
+    # A service at its real limit, or an account out of minutes: only the owner clears it, whatever the priority.
+    if exceeded and exceeded["kind"] in ("service", "minutes") and grant is None:
         grant = ledger.grant_take(action, owner, name, now)
         if grant is None:
             return _budget_refusal(ledger, action, owner, name, context, exceeded, usage, day, now, common,
@@ -1003,7 +1032,8 @@ def _after_wait(ledger, limits, metered, action, owner, name, caller, building, 
     if not building or grant:
         return None
     usage, exceeded = _usage(ledger, action, limits, metered, owner, name, building, capacity, budget_day(now), now)
-    if not exceeded or (action in AWARE_BUDGETS and _caller_may_reach_production(caller)):
+    if not exceeded or (exceeded["kind"] == "repository" and action in AWARE_BUDGETS
+                        and _caller_may_reach_production(caller)):
         return None                                   # a coordinator's merge count is awareness, never a refusal
     reason, over, resets_at, reset_in = _budget_terms(action, exceeded, now)
     return {"reason": reason, "over": over, "resets_at": resets_at, "reset_in": reset_in,
@@ -1174,6 +1204,8 @@ def _usage(ledger, action, limits, metered, owner, name, building, capacity, day
         for b in building:
             limit, source = project_limit(ledger, limits, metered, b, now)
             check = {"scope": f"project {b['provider']}/{b['project']}", "kind": "project", "build": b,
+                     # A run with a minutes budget is bounded by its minutes; its count is only reported.
+                     "enforced": b.get("estimated_minutes") is None,
                      "limit": limit, "limit_source": source, "adding": 1,
                      "used": ledger.ledger_count(day, list(HOSTED), provider=b["provider"],
                                                  project=project_id(b), **ledger_scope(b))}
@@ -1205,6 +1237,13 @@ def _usage(ledger, action, limits, metered, owner, name, building, capacity, day
         checks.append({"scope": "deployment-wide hosted-build", "kind": "deployment_total", "enforced": False,
                        "limit": hb.get("per_day_total"), "adding": len(building),
                        "used": ledger.ledger_count(day, list(HOSTED))})
+    timed = [b for b in building if b.get("estimated_minutes") is not None]
+    if timed:
+        account = timed[0]["account"]                 # one repository, so one owner's account
+        checks.append({"scope": f"GitHub Actions minutes {account}", "kind": "minutes", "provider": "github_actions",
+                       "limit": minutes_per_day(limits["accounts"][account], now),
+                       "adding": sum(b["estimated_minutes"] for b in timed),
+                       "used": ledger.ledger_minutes(day, account)})
     if action == "manual_ci":
         checks.append({"scope": "deployment-wide manual CI", "kind": "manual_ci", "adding": 1,
                        "limit": limits["manual_ci"].get("per_day_total"),
@@ -1212,12 +1251,13 @@ def _usage(ledger, action, limits, metered, owner, name, building, capacity, day
     usage, exceeded = [], None
     # Report hard limits before the advisory merge count. A service ceiling
     # also takes precedence over a project budget, which priority can waive.
-    precedence = {"repository": 0, "project": 1, "service": 2, "manual_ci": 1}
+    precedence = {"repository": 0, "project": 1, "service": 2, "minutes": 2, "manual_ci": 1}
     for check in checks:
         enforced = check.get("enforced", True)
         usage.append({"scope": check["scope"], "used": check["used"], "limit": check["limit"],
                       **({"limit_source": check["limit_source"]} if "limit_source" in check else {}),
                       **({"source": check["source"]} if "source" in check else {}),
+                      **({"adding": check["adding"]} if check["kind"] == "minutes" else {}),
                       **({"borrowing": check["borrowing"]} if "borrowing" in check else {}),
                       **({} if enforced else {"enforced": False})})
         over = check.get("over_limit") or (check["limit"] is not None and "borrowing" not in check and
@@ -1225,6 +1265,7 @@ def _usage(ledger, action, limits, metered, owner, name, building, capacity, day
         if enforced and over and (exceeded is None or precedence[check["kind"]] > precedence[exceeded["kind"]]):
             exceeded = {"scope": check["scope"], "used": check["used"], "limit": check["limit"],
                         "kind": check["kind"],
+                        **({"adding": check["adding"]} if check["kind"] == "minutes" else {}),
                         **({"build": check["build"]} if "build" in check else {}),
                         **({"provider": check["provider"]} if "provider" in check else {}),
                         **({"over_limit": True} if check.get("over_limit") else {})}
@@ -1329,6 +1370,10 @@ def _budget_terms(action, exceeded, now):
         detail = (f"{exceeded['provider']} has made {exceeded['used']} deployments today against this deployment's "
                   f"ceiling of {exceeded['limit']} for that service.")
         reason = "SERVICE_LIMIT_REACHED"
+    elif exceeded["kind"] == "minutes":
+        detail = (f"This would use about {exceeded['adding']} GitHub Actions minutes. Today {exceeded['used']} of the "
+                  f"account's {exceeded['limit']} (its daily share of the owner's monthly allowance) are used.")
+        reason = "ACTIONS_MINUTES_REACHED"
     else:
         detail = f"Today's {exceeded['scope']} budget for {action} is used up ({exceeded['used']} of {exceeded['limit']})."
         reason = "BUDGET_EXCEEDED"
@@ -1342,8 +1387,18 @@ def _budget_refusal(ledger, action, owner, name, context, exceeded, usage, day, 
         day, list(HOSTED) if action in HOSTED else [action], provider=exceeded.get("provider") or
         (exceeded.get("build") or {}).get("provider"),
         project=project_id(exceeded["build"]) if exceeded.get("build") else None)
-    remedy = (f"{COLLABORATE} Commit locally and keep working; push once the budget resets at {resets_at}, "
-              "with everything batched"
+    alone = exceeded["kind"] == "minutes" and exceeded["adding"] > exceeded["limit"]
+    wait = (f"{COLLABORATE} Commit locally and keep working. This run alone is over a whole day's share, so waiting "
+            "does not clear it: run the repository's gate locally (`acp gate`), or make the workflow shorter"
+            if alone else
+            f"{COLLABORATE} Commit locally and keep working; push once the budget resets at {resets_at}, "
+            "with everything batched"
+            + (", or run the repository's gate locally (`acp gate`)" if exceeded["kind"] == "minutes" else ""))
+    if exceeded["kind"] == "minutes":
+        spend = common.get("actions_spend") or {}
+        detail += (f" GitHub has billed ${spend['actions_net_amount']:.2f} for Actions this month."
+                   if spend.get("readable") else " ACP cannot read this month's Actions bill for this account.")
+    remedy = (wait
               + ("; if you cannot continue without this push, ask for priority, which waives this project's "
                  "budget (see priority_request)" if priority_open else "")
               + f"; or ask the owner for a grant: {grant_command(action, owner, name, context.get('reason'))}")
@@ -1443,6 +1498,8 @@ def advise(ledger, limits, metered, claim, context, action, building, capacity, 
 
 def _record(ledger, keys, action, grant, claim, context, caller, now, request_id, counted, evidence,
             priority=False, borrowed=frozenset()):
+    minutes = {(b["provider"], project_id(b)): b["estimated_minutes"]
+               for b in (evidence or {}).get("builds") or [] if b.get("estimated_minutes") is not None}
     accounts = {(b.get("provider"), project_id(b)): b.get("account")
                 for b in (evidence or {}).get("builds") or [] if b.get("provider") and b.get("account")}
     for index, ((provider, project), key) in enumerate(sorted(keys.items())):
@@ -1450,6 +1507,7 @@ def _record(ledger, keys, action, grant, claim, context, caller, now, request_id
             "record_key": key, "request_id": request_id if index == 0 else f"{request_id}.{index}",
             "action": action, "provider": provider, "project": project or None,
             "account": accounts.get((provider, project)),
+            "estimated_minutes": minutes.get((provider, project)) if counted else None,
             "resource_owner": (claim.get("owner") or "").lower() or None,
             "resource_name": (claim.get("name") or "").lower() or None,
             "ref": context.get("ref"), "sha": context.get("new_sha"),
@@ -1464,17 +1522,21 @@ def _record(ledger, keys, action, grant, claim, context, caller, now, request_id
 
 # Budget refusals answer AUTH_REQUIRED (an owner grant clears them) but stop the build like a DENY does.
 # Pacing, pending CI, missing evidence and OWNER_REQUIRED hand-offs are waits or holds, not refusals.
-BUDGET_REFUSALS = frozenset({"BUDGET_EXCEEDED", "SERVICE_LIMIT_REACHED", "SERVICE_OVER_LIMIT", "SPEND_CAP_REACHED"})
+BUDGET_REFUSALS = frozenset({"BUDGET_EXCEEDED", "SERVICE_LIMIT_REACHED", "SERVICE_OVER_LIMIT", "SPEND_CAP_REACHED",
+                             "ACTIONS_MINUTES_REACHED"})
 
 
 def is_refusal(outcome):
     return outcome.decision == "DENY" or (outcome.decision == "AUTH_REQUIRED" and outcome.reason in BUDGET_REFUSALS)
 
 
-def _refusal_price(accounts, account, project, bounds):
-    """A refused build's price in cents: its bound when ACP computed one and the account sets a CPU-minute rate
-    (#215), else the account's flat build_price_cents (#207), else None (unpriced)."""
+def _refusal_price(accounts, account, project, bounds, minutes=None):
+    """A refused build's price in cents: a GitHub Actions run's estimated minutes at the account's minute rate
+    (#149), its bound when ACP computed one and the account sets a CPU-minute rate (#215), else the account's flat
+    build_price_cents (#207), else None (unpriced)."""
     block = (accounts or {}).get(account) or {}
+    if minutes is not None and block.get("minute_micro_usd") is not None:
+        return cents(minutes * block["minute_micro_usd"])
     bound = (bounds or {}).get(project)
     if bound is not None and block.get("cpu_minute_micro_usd") is not None:
         return cents(bound["micro_usd"])
@@ -1488,7 +1550,7 @@ def record_refusal(ledger, outcome, action, claim, context, caller, evidence, no
     it were not there. `bounds` is {project id: spend bound} for an ACP deploy whose builds ACP bounded."""
     if ledger is None or action not in REPO_ACTIONS or not is_refusal(outcome):
         return
-    builds = sorted({(b["provider"], project_id(b), b.get("project"), b.get("account"))
+    builds = sorted({(b["provider"], project_id(b), b.get("project"), b.get("account"), b.get("estimated_minutes"))
                      for b in (evidence or {}).get("builds") or []
                      if b.get("would_build") and b.get("provider") and (b.get("project_id") or b.get("project"))},
                     key=lambda t: tuple("" if v is None else str(v) for v in t))
@@ -1501,9 +1563,9 @@ def record_refusal(ledger, outcome, action, claim, context, caller, evidence, no
         "resource_owner": owner, "resource_name": name, "ref": context.get("ref"), "sha": sha,
         "trigger": context.get("trigger"), "caller_kind": caller["kind"], "caller_id": caller["id"],
         "builds": [{"provider": p, "project_id": pid, "project": proj, "account": acct,
-                    **({"price_cents": price} if (price := _refusal_price(accounts, acct, pid, bounds)) is not None
+                    **({"price_cents": price} if (price := _refusal_price(accounts, acct, pid, bounds, mins)) is not None
                        else {})}
-                   for p, pid, proj, acct in builds],
+                   for p, pid, proj, acct, mins in builds],
         "budget_day": day, "first_request_id": request_id, "created_at": now})
 
 
@@ -1778,6 +1840,11 @@ class MemoryLedger:
         if row["record_key"] in self.rows or any(r["request_id"] == row["request_id"] for r in self.rows.values()):
             raise ValueError("ledger row already exists")
         self.rows[row["record_key"]] = dict(row)
+
+    def ledger_minutes(self, day, account):
+        return sum(r.get("estimated_minutes") or 0 for r in self.rows.values()
+                   if r["counted"] and r["budget_day"] == day and r["provider"] == "github_actions"
+                   and r.get("account") == account)
 
     def ledger_count(self, day, actions, owner=None, name=None, provider=None, distinct_sha=False,
                      project=None, reason_code=None, account=None):

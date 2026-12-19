@@ -3461,6 +3461,10 @@ def provider_evidence(action, policy, claim, context):
     try:
         evidence = providers.build_evidence(action, policy, claim, context,
                                             token_for=lambda owner: owner_token(owner)[0])
+        account = metering.actions_account((budget_policy()["limits"] or {}).get("accounts"), claim.get("owner"))
+        if account and evidence.get("available"):
+            evidence = providers.estimate_actions(evidence, claim["owner"], claim["name"], account,
+                                                  token_for=lambda owner: owner_token(owner)[0])
     except Exception as exc:                                 # an unexpected failure is unavailable, never permission
         return {"available": False, "kind": "UNAVAILABLE", "provider": "providers", "detail": type(exc).__name__}
     if evidence.get("available"):
@@ -6054,6 +6058,11 @@ def budget_view(now=None):
                 borrowed = entry.setdefault("borrowed_by_project", {})
                 borrowed[project] = borrowed.get(project, 0) + 1
         view["used"] = per_action
+        view["actions_minutes"] = {
+            account: {"used_today": ledger.ledger_minutes(day, account),
+                      "per_day": metering.minutes_per_day(block, now), "per_month": block["minutes_per_month"]}
+            for account, block in sorted(((budget["limits"] or {}).get("accounts") or {}).items())
+            if block.get("minutes_per_month") is not None}
         spend = {}
         for row in ledger.spend_day(day):
             entry = spend.setdefault(row["account"], {

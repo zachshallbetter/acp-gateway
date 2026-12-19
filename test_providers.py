@@ -1083,6 +1083,66 @@ def test_account_keys_are_plain_identifiers():
         raise AssertionError("an id ACP cannot key a ledger row by is refused")
 
 
+# ---- estimated Actions minutes (#149) ---------------------------------------------------
+def job(minutes, labels=("ubuntu-latest",), conclusion="success"):
+    return {"started_at": "2026-12-01T00:00:00Z", "conclusion": conclusion, "labels": list(labels),
+            "completed_at": f"2026-12-01T{minutes // 60:02d}:{minutes % 60:02d}:30Z"}
+
+
+def estimated(runs, workflow=PR_ONLY, extra=None):
+    """The Actions build of an opened pull request with its estimate. `runs` is [(conclusion, [jobs])]."""
+    routes = {f"/actions/runs/{n}/jobs": {"jobs": jobs} for n, (_, jobs) in enumerate(runs, 1)}
+    if runs:
+        routes["/actions/workflows/ci.yml/runs"] = {
+            "workflow_runs": [{"id": n, "conclusion": c} for n, (c, _) in enumerate(runs, 1)]}
+    routes.update(extra or {})
+    with creds():
+        fresh()
+        fake = Fake({**routes, **github_routes(workflow)})
+        policy = {"repository": POLICY["repository"], "metered": {"production_branches": ["main"], "providers": {}}}
+        context = {"trigger": "pull_request", "ref": "refs/heads/feature", "new_sha": SHA,
+                   "base_ref": "refs/heads/main", "pr_event": "opened"}
+        seen = providers.build_evidence("hosted_build", policy, CLAIM, context, token_for, NOW, fake)
+        out = providers.estimate_actions(seen, "Example-Org", "Widget", "github_actions:example-org", token_for, NOW, fake)
+        return out, out["builds"][0], fake
+
+
+def test_a_run_is_estimated_at_the_median_of_its_recent_runs_in_linux_minutes():
+    out, build, _ = estimated([("success", [job(23)]), ("cancelled", [job(1)]), ("failure", [job(9)]),
+                               ("success", [job(29)])])
+    assert (build["estimated_minutes"], build["estimate_source"]) == (24, "history"), build
+    assert build["account"] == "github_actions:example-org" and len(out["digest"]) == 64
+    _, mixed, _ = estimated([("success", [job(2), job(2, ["macos-15"]), job(2, ["windows-latest"]),
+                                          job(50, ["self-hosted", "linux"]), job(9, conclusion="skipped")])])
+    assert mixed["estimated_minutes"] == 3 + 30 + 6, "macOS counts ten times, Windows twice, our own runners nothing"
+
+
+def test_a_workflow_without_history_is_estimated_at_its_timeouts_never_at_nothing():
+    _, first, _ = estimated([])
+    assert (first["estimated_minutes"], first["estimate_source"]) == (10, "timeouts"), first
+    assert not [k for k in providers._CACHE if k[0] == "workflow-minutes"], "its first finished run is used at once"
+    _, broken, _ = estimated([("success", [job(1)])], extra={
+        "/actions/runs/1/jobs": providers.ProviderError("github_actions", "UNAVAILABLE", "HTTP 503")})
+    assert broken["estimate_source"] == "timeouts", "an unreadable run does not make the estimate cheaper"
+    wide = PR_ONLY.replace("timeout-minutes: 10", "timeout-minutes: 10, strategy: {matrix: {os: [a, b], py: [1, 2, 3]}}")
+    assert estimated([], wide)[1]["estimated_minutes"] == 60, "every job of a literal matrix counts"
+
+
+def test_runs_that_cost_no_hosted_minutes_are_not_estimated():
+    for workflow in (PR_ONLY.replace("ubuntu-latest", "[self-hosted, linux]"),
+                     PR_ONLY.replace("pull_request:", "push:")):
+        out, build, fake = estimated([("success", [job(23)])], workflow)
+        assert not build["would_build"] and "estimated_minutes" not in build, build
+        assert "actions_spend" not in out and not [u for _, u, _ in fake.calls if "/actions/" in u], "nothing extra read"
+
+
+def test_the_months_bill_is_read_beside_the_estimate():
+    out, _, _ = estimated([], extra={"/organizations/Example-Org/settings/billing/usage": {"usageItems": [
+        {"product": "Actions", "netAmount": 12.5}, {"product": "Packages", "netAmount": 3}]}})
+    assert out["actions_spend"]["actions_net_amount"] == 12.5, out["actions_spend"]
+    assert estimated([])[0]["actions_spend"] == {"readable": False}
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:

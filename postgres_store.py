@@ -905,7 +905,8 @@ class PostgresStore:
 
     _LEDGER_COLUMNS = ("record_key", "request_id", "action", "provider", "resource_owner", "resource_name",
                        "ref", "sha", "caller_kind", "caller_id", "reason", "reason_code", "counted",
-                       "budget_day", "grant_id", "evidence_digest", "created_at", "project", "account")
+                       "budget_day", "grant_id", "evidence_digest", "created_at", "project", "account",
+                       "estimated_minutes")
 
     def ledger_get(self, key):
         row = self.connection.execute(
@@ -916,7 +917,7 @@ class PostgresStore:
         return {**row, "budget_day": row["budget_day"].isoformat(), "created_at": _epoch(row["created_at"])}
 
     def ledger_insert(self, row):
-        values = [row.get(column) if column == "account" else row[column] for column in self._LEDGER_COLUMNS]
+        values = [row.get(column) if column in ("account", "estimated_minutes") else row[column] for column in self._LEDGER_COLUMNS]
         values[self._LEDGER_COLUMNS.index("created_at")] = _timestamp(row["created_at"])
         cursor = self.connection.execute(
             "INSERT INTO spend_ledger (" + ", ".join(self._LEDGER_COLUMNS) + ") VALUES ("
@@ -1314,6 +1315,13 @@ class PostgresStore:
         return self.connection.execute(
             f"SELECT {measure} AS count FROM spend_ledger WHERE " + " AND ".join(clauses), parameters
         ).fetchone()["count"]
+
+    def ledger_minutes(self, day, account):
+        """Estimated GitHub Actions minutes counted against one account on one budget day."""
+        return self.connection.execute(
+            "SELECT COALESCE(sum(estimated_minutes), 0)::int AS minutes FROM spend_ledger WHERE counted "
+            "AND budget_day = %s AND provider = 'github_actions' AND account = %s", (day, account)
+        ).fetchone()["minutes"]
 
     @staticmethod
     def _repository_clause(owner, name):

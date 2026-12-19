@@ -20,6 +20,7 @@ import json
 import math
 import os
 import re
+import statistics
 import time
 from datetime import datetime, timedelta, timezone
 from urllib.error import HTTPError, URLError
@@ -938,6 +939,33 @@ def _standard_runner(runs_on):
         bool(STANDARD_RUNNER.match(labels[0].strip()))
 
 
+# What GitHub takes from the included minutes for one minute on its standard images.
+RUNNER_MULTIPLIERS = {"macos": 10, "windows": 2}
+JOB_MINUTES_MAX = 360                                # GitHub stops a hosted job there when the workflow sets no limit
+
+
+def _runner_multiplier(runs_on):
+    labels = runs_on.get("labels") if isinstance(runs_on, dict) else runs_on
+    text = " ".join(str(label) for label in (labels if isinstance(labels, list) else [labels])).lower()
+    return next((factor for name, factor in RUNNER_MULTIPLIERS.items() if name in text), 1)
+
+
+def _matrix_size(strategy):
+    """How many jobs a matrix starts, from its literal lists; an axis ACP cannot read counts once."""
+    matrix = strategy.get("matrix") if isinstance(strategy, dict) else None
+    if not isinstance(matrix, dict):
+        return 1
+    axes = [len(v) for k, v in matrix.items() if k not in ("include", "exclude") and isinstance(v, list) and v]
+    include = matrix.get("include")
+    return min(256, math.prod(axes) if axes else len(include) if isinstance(include, list) and include else 1)
+
+
+def _job_minutes_cap(job):
+    limit = job.get("timeout-minutes")
+    limit = limit if isinstance(limit, (int, float)) and not isinstance(limit, bool) and limit > 0 else JOB_MINUTES_MAX
+    return math.ceil(limit) * _runner_multiplier(job.get("runs-on")) * _matrix_size(job.get("strategy"))
+
+
 def analyse_workflow(path, text):
     """What a workflow runs on and whether it is bounded."""
     try:
@@ -950,10 +978,12 @@ def analyse_workflow(path, text):
     jobs = document.get("jobs") if isinstance(document.get("jobs"), dict) else {}
     top_concurrency = document.get("concurrency") is not None
     unbounded, uncontrolled, matrix, hosted, larger = [], [], [], [], []
+    minutes_cap = 0
     for job_id, job in jobs.items():
         if not isinstance(job, dict):
             continue
         if not _self_hosted(job.get("runs-on")):
+            minutes_cap += _job_minutes_cap(job)
             hosted.append(str(job_id))               # a reusable workflow call's runners are not known here
             if not _standard_runner(job.get("runs-on")):
                 larger.append(str(job_id))           # possibly billed even on a public repository
@@ -969,7 +999,7 @@ def analyse_workflow(path, text):
     return {"path": path, "parse_error": False, "triggers": triggers,
             "jobs_without_timeout": unbounded, "jobs_without_concurrency": uncontrolled,
             "has_concurrency": top_concurrency or (bool(jobs) and not uncontrolled),
-            "matrix_jobs": matrix, "hosted_jobs": hosted, "larger_runner": larger}
+            "matrix_jobs": matrix, "hosted_jobs": hosted, "larger_runner": larger, "minutes_cap": minutes_cap}
 
 
 def workflow_runs_on(analysis, event, branch, files=None):
@@ -1374,6 +1404,84 @@ def github_actions_spend(owner, token_for, now=None, fetch=_fetch):
                 total += float(_need("github_actions", item, "netAmount", (int, float), "usageItems[]"))
         return {"readable": True, "account_kind": kind, "actions_net_amount": round(total, 2)}
     return {"readable": False}
+
+
+ACTIONS_ESTIMATE_TTL = 6 * 3600
+ACTIONS_ESTIMATE_RUNS = 5
+
+
+def _run_minutes(owner, name, run_id, token_for, fetch):
+    """Linux-equivalent minutes one finished run used on hosted runners: each job rounded up, as GitHub bills it."""
+    raw = _github(f"/repos/{quote(owner)}/{quote(name)}/actions/runs/{run_id}/jobs?per_page=100",
+                  token_for, owner, fetch)
+    total = 0
+    for job in _need("github_actions", raw, "jobs", list, "run jobs"):
+        started = _need("github_actions", job, "started_at", str, "jobs[]", optional=True)
+        ended = _need("github_actions", job, "completed_at", str, "jobs[]", optional=True)
+        labels = _need("github_actions", job, "labels", list, "jobs[]")
+        if not started or not ended or job.get("conclusion") == "skipped" or _self_hosted(labels):
+            continue
+        try:
+            seconds = (datetime.fromisoformat(ended.replace("Z", "+00:00"))
+                       - datetime.fromisoformat(started.replace("Z", "+00:00"))).total_seconds()
+        except ValueError:
+            raise ProviderError("github_actions", "DIVERGED", "a job time is not a timestamp") from None
+        total += math.ceil(max(seconds, 0) / 60) * _runner_multiplier(labels)
+    return total
+
+
+def workflow_minutes(owner, name, path, token_for, now=None, fetch=_fetch):
+    """The median minutes of a workflow's last few finished runs, or None when it has none ACP can use. Cancelled
+    and skipped runs say nothing about what a run costs, so they are left out."""
+    now = time.time() if now is None else now
+
+    def load():
+        raw = _github(f"/repos/{quote(owner)}/{quote(name)}/actions/workflows/{quote(path.rsplit('/', 1)[-1])}"
+                      "/runs?status=completed&per_page=20", token_for, owner, fetch)
+        runs = [_need("github_actions", run, "id", int, "workflow_runs[]")
+                for run in _need("github_actions", raw, "workflow_runs", list, "workflow runs")
+                if run.get("conclusion") in ("success", "failure", "timed_out")][:ACTIONS_ESTIMATE_RUNS]
+        with ThreadPoolExecutor(max_workers=len(runs) or 1) as pool:
+            used = [m for m in pool.map(lambda run: _run_minutes(owner, name, run, token_for, fetch), runs) if m]
+        return statistics.median_high(used) if used else None
+
+    key = ("workflow-minutes", owner.lower(), name.lower(), path)
+    minutes = _cached(_CACHE, key, ACTIONS_ESTIMATE_TTL, now, load)
+    if minutes is None:
+        _CACHE.pop(key, None)                        # a first run that finishes now is used by the next request
+    return minutes
+
+
+def estimate_actions(evidence, owner, name, account, token_for, now=None, fetch=_fetch):
+    """Put `account` and `estimated_minutes` on every hosted Actions run this request would start (#149), and the
+    month's Actions bill beside them. A workflow with no usable history is taken at its jobs' timeouts, the most it
+    can use, so a reading that fails never makes a run look cheaper than it is."""
+    caps = {w["path"]: w.get("minutes_cap") for w in evidence.get("workflows") or []}
+
+    def estimate(build):
+        if build["provider"] != "github_actions" or not build["would_build"]:
+            return build
+        try:
+            minutes, source = workflow_minutes(owner, name, build["project_id"], token_for, now, fetch), "history"
+        except ProviderError:
+            minutes = None
+        if minutes is None:
+            minutes, source = caps.get(build["project_id"]) or JOB_MINUTES_MAX, "timeouts"
+        return {**build, "account": account, "estimated_minutes": minutes, "estimate_source": source}
+
+    # Read concurrently, like the workflow files: the push hook waits for this answer.
+    with ThreadPoolExecutor(max_workers=min(8, len(evidence["builds"]) or 1)) as pool:
+        builds = list(pool.map(estimate, evidence["builds"]))
+    if not any("estimated_minutes" in b for b in builds):
+        return evidence
+    try:
+        spend = _cached(_CACHE, ("actions-spend", owner.lower()), 3600, time.time() if now is None else now,
+                        lambda: github_actions_spend(owner, token_for, now, fetch))
+    except ProviderError:
+        spend = {"readable": False}
+    body = {k: v for k, v in evidence.items() if k not in ("available", "digest")}
+    body["builds"] = builds
+    return {"available": True, **body, "digest": digest(body), "actions_spend": spend}
 
 
 # ---------------------------------------------------------------- composition

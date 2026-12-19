@@ -186,6 +186,35 @@ Each counted ledger row records its account (migration 0015). Set accounts with
 `scripts/policy-admin.py budget-policy --accounts accounts.json --apply`; what a flag leaves
 out (`--limits`, `--accounts`) stays as stored.
 
+## GitHub Actions minutes
+
+A run count does not bound what Actions costs: one run can take a minute or an hour. An account
+named `github_actions:<owner>` (the repository owner, in lower case) with `minutes_per_month`
+budgets that owner's hosted runs by estimated minutes instead (#149):
+
+```json
+"github_actions:example-org": {"label": "Example", "payer": "owner", "minutes_per_month": 3000,
+                               "minute_micro_usd": 6000}
+```
+
+- **Allowance.** `minutes_per_month` (0..10000000) is the most Linux-equivalent minutes the owner wants
+  hosted runs to use in a month. Each UTC day gets an equal share; a day's unused minutes do not
+  carry over. Without it, the owner's runs keep their run counts. `minute_micro_usd`, the price of
+  one minute in millionths of a dollar, prices refused runs and changes no decision.
+- **Estimate.** A run is estimated at the median of the workflow's last five finished runs (cancelled
+  and skipped ones left out): each hosted job rounded up to a minute, times 10 on macOS and 2 on
+  Windows. Jobs on self-hosted runners count nothing. A larger runner is counted at its system's
+  standard rate. A workflow with no readable history is taken at its jobs' `timeout-minutes` (360 when
+  unset) times the size of a literal matrix. Estimates are kept for six hours.
+- **What counts.** Every trigger that starts a hosted run: a push, opening, reopening or readying a
+  pull request, a merge, `workflow_dispatch` and a rerun. The day's sum is ACP's own ledger
+  (migration 0019); runs nobody asked ACP about are not in it.
+- **Refusal.** Past the day's share the answer is `ACTIONS_MINUTES_REACHED` (AUTH_REQUIRED), with the
+  month's Actions bill when GitHub lets ACP read it. It clears at the daily reset or with an owner
+  grant; priority does not waive it. The run count of a workflow budgeted in minutes is reported, not
+  enforced; the service ceiling still applies.
+- `GET /internal/budget` adds `actions_minutes` per account: used today, the day's share and the month.
+
 ## Dollar cap
 
 Run counts limit throughput; they do not limit what a build costs. A Vercel account whose block
@@ -311,7 +340,7 @@ provider projects the evidence said would build (`would_build`) and their billin
 Nothing there is counted against a budget or blocks a retry after a grant.
 
 - Recorded: every DENY, plus the budget refusals `BUDGET_EXCEEDED`, `SERVICE_LIMIT_REACHED`,
-  `SERVICE_OVER_LIMIT` and `SPEND_CAP_REACHED`. Left out, because they wait or hand off rather than refuse: pacing, pending
+  `SERVICE_OVER_LIMIT`, `SPEND_CAP_REACHED` and `ACTIONS_MINUTES_REACHED`. Left out, because they wait or hand off rather than refuse: pacing, pending
   CI, unreadable evidence and `OWNER_REQUIRED`.
 - One row per action, repository, commit (or ref), reason and day. Asking again for the same
   refused commit raises `attempts`.

@@ -2103,6 +2103,110 @@ def test_a_minimum_that_is_not_a_recorded_release_is_refused_at_load():
         assert "client_minimum must be a recorded" in (gateway.budget_policy()["error"] or ""), gateway.budget_policy()
 
 
+# ---- GitHub Actions minutes (#149) ---------------------------------------------------
+ACTIONS = "github_actions:example-org"
+ACTIONS_WORKFLOW = ".github/workflows/ci.yml"
+
+
+def actions_accounts(minutes=3000, **extra):
+    return {ACTIONS: {"label": "Example", "payer": "owner", "minutes_per_month": minutes, **extra}}
+
+
+def actions_run(minutes=24, spend=None):
+    """Evidence for one hosted run estimated at `minutes`."""
+    def provide(action, policy_body, claim, context):
+        return {"available": True, "workflows": [], "digest": "d" * 64, "actions_spend": spend or {"readable": False},
+                "builds": [{"provider": "github_actions", "project": ACTIONS_WORKFLOW, "project_id": ACTIONS_WORKFLOW, "would_build": True,
+                            "why": "runs on pull_request", "account": ACTIONS, "estimated_minutes": minutes}]}
+    return provide
+
+
+def open_pull_request(n, event="opened"):
+    return request(trigger="pull_request", base_ref="refs/heads/main", pr_event=event, sha=f"{n:040x}",
+                   ref=f"refs/heads/feature-{n}")
+
+
+def test_a_day_of_pull_requests_stops_at_the_days_share_of_the_minutes():
+    """SnackStudio/peel on 2026-12-01: 40 pull_request runs of about 24 minutes against 3,000 minutes a month."""
+    with env(accounts=actions_accounts(minute_micro_usd=6000)):
+        fresh()
+        ledger, provide = metering.MemoryLedger(), actions_run(spend={"readable": True, "actions_net_amount": 10.0})
+        share = metering.minutes_per_day({"minutes_per_month": 3000}, NOW)
+        answers = [decide(open_pull_request(n, metering.PR_EVENTS[n % 3]), ledger, COORDINATOR, provide,
+                          now=NOW + n * 1200) for n in range(40)]
+        allowed = [a for a in answers if a["decision"] == "ALLOW"]
+        assert len(allowed) == share // 24 == 4, [a["reason"] for a in answers]
+        assert {a["reason"] for a in answers[4:]} == {"ACTIONS_MINUTES_REACHED"}
+        refused = answers[4]
+        assert refused["decision"] == "AUTH_REQUIRED" and "$10.00" in refused["detail"], refused
+        assert "acp gate" in refused["remedy"] and "batched" in refused["remedy"], refused["remedy"]
+        assert "priority_request" not in refused, "priority waives a count, not money"
+        assert ledger.ledger_minutes(metering.budget_day(NOW), ACTIONS) == 96
+        [row] = [r for r in ledger.refusal_day(metering.budget_day(NOW)) if r["sha"] == f"{4:040x}"]
+        assert row["builds"][0]["price_cents"] == 15, "24 minutes at $0.006, rounded up"
+
+
+def test_short_runs_are_bounded_by_minutes_not_by_their_count():
+    with env(limits={"hosted_build": {"per_project_per_day": 2}}, accounts=actions_accounts()):
+        fresh()
+        ledger = metering.MemoryLedger()
+        answers = [decide(open_pull_request(n), ledger, COORDINATOR, actions_run(1), now=NOW + n * 1200)
+                   for n in range(6)]
+        assert {a["decision"] for a in answers} == {"ALLOW"}, [a["reason"] for a in answers]
+        counted = next(u for u in answers[-1]["budget"]["usage"] if u["scope"].startswith("project"))
+        assert counted["enforced"] is False and counted["used"] == 6, "the count is still reported"
+
+
+def test_a_run_longer_than_a_days_share_says_waiting_does_not_help_and_a_grant_clears_it():
+    with env(accounts=actions_accounts()):
+        fresh()
+        ledger = metering.MemoryLedger()
+        refused = decide(open_pull_request(1), ledger, COORDINATOR, actions_run(240))
+        assert refused["reason"] == "ACTIONS_MINUTES_REACHED" and "waiting does not clear it" in refused["remedy"], refused
+        ledger.grant_issue({"grant_id": "g1", "action": "hosted_build", "resource_owner": OWNER.lower(),
+                            "resource_name": REPO.lower(), "uses_total": 1, "uses_left": 1, "issued_at": NOW,
+                            "expires_at": NOW + 86400, "issued_by": "owner", "reason": "one long run"})
+        allowed = decide(open_pull_request(1), ledger, COORDINATOR, actions_run(240))
+        assert allowed["reason"] == "GRANT_APPLIED", allowed
+        assert ledger.ledger_minutes(metering.budget_day(NOW), ACTIONS) == 240, "a granted run still counts"
+
+
+def test_a_merge_waiting_for_ci_is_told_its_minutes_are_spent():
+    with env(accounts=actions_accounts()):
+        fresh()
+        limits = gateway.budget_policy()["limits"]
+        seen = actions_run(240)("production_merge", None, None, None)
+        after = metering.after_wait_for("production_merge", policy(), {"owner": OWNER, "name": REPO},
+                                        {"ref": "refs/heads/main", "new_sha": SHA, "trigger": "merge"}, COORDINATOR,
+                                        limits, seen, metering.MemoryLedger(), NOW)
+        assert after and after["reason"] == "ACTIONS_MINUTES_REACHED", after
+
+
+def test_the_gateway_estimates_only_for_an_owner_with_an_allowance():
+    seen = {"available": True, "builds": [], "workflows": [], "digest": "d" * 64}
+    for accounts, expected in ((actions_accounts(), 1), (None, 0)):
+        with env(accounts=accounts), patch.object(providers, "build_evidence", lambda *a, **k: dict(seen)), \
+                patch.object(providers, "estimate_actions", side_effect=lambda e, *a, **k: e) as estimate:
+            fresh()
+            gateway.provider_evidence("hosted_build", policy(), {"owner": OWNER, "name": REPO}, {})
+            assert estimate.call_count == expected, accounts
+            if expected:
+                assert estimate.call_args.args[3] == ACTIONS
+
+
+def test_a_minutes_allowance_belongs_to_a_github_actions_account():
+    good = metering.validated_accounts(actions_accounts(minute_micro_usd=6000))
+    assert good[ACTIONS]["minutes_per_month"] == 3000 and good[ACTIONS]["provider"] == "github_actions"
+    for bad in ({"vercel:team_a": actions_accounts()[ACTIONS]}, {"github_actions:Example-Org": actions_accounts()[ACTIONS]},
+                actions_accounts(-1), actions_accounts(True), actions_accounts("3000"),
+                actions_accounts(usd_cents_per_day=5), actions_accounts(credential="ACP_VERCEL_TOKEN_X")):
+        try:
+            metering.validated_accounts(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {bad}")
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:
