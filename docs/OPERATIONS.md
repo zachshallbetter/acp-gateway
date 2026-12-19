@@ -84,11 +84,12 @@ action is refused with `POLICY_NOT_FOUND` inside `ACP_POLICY_SCOPE`, and
 answered `ALLOW` / `OUT_OF_POLICY_SCOPE` (`policy_effect: NOT_GOVERNED`)
 outside it.
 
-ACP enrolls a repository by itself the first time an agent there asks it about a
-protected action, when all of these hold: the ACP GitHub App is installed on the
+ACP enrolls a repository by itself the first time an agent asks it to authorize
+anything there, when all of these hold: the ACP GitHub App is installed on the
 repository's owner, GitHub reports the repository as neither archived nor a
-fork, and it carries `.agents/acp/VERSION` (the bootstrap's ACP client) on its
-default branch. It stores version 1 of the same policy `enroll` writes: the
+fork, and the owner has not chosen Never or Not now for it
+([enrollment offers](#enrollment-offers)). The repository does not need the
+bootstrap's ACP client. It stores version 1 of the same policy `enroll` writes: the
 default protected actions plus `hosted_build`, `manual_ci` and
 `production_merge`, the default branch as the production branch, and the Vercel
 projects git-linked to the repository. The policy is signed with the
@@ -161,11 +162,11 @@ left out, each with a state:
 |---|---|---|
 | `GOVERNED` | A policy names it. | — |
 | `CARRIES_CLIENT` | It has `.agents/acp/VERSION`; ACP enrolls it on its first request. | Add: enroll now |
-| `NOT_SET_UP` | No ACP client. | Add, Not now, Never |
+| `NOT_SET_UP` | No ACP client. ACP still enrolls it on its first request. | Add, Not now, Never |
 | `ADOPTING` | A runner is preparing the bootstrap pull request. | — |
 | `PR_OPEN` | The pull request is open; merging it makes the repository `CARRIES_CLIENT`. | — |
 | `ADOPT_FAILED` | `detail` says why. | Add: try again |
-| `SNOOZED` / `DECLINED` | The owner chose Not now (7 days) or Never. | Ask again, Add |
+| `SNOOZED` / `DECLINED` | The owner chose Not now (7 days) or Never; ACP does not enroll it by itself. | Ask again, Add |
 
 The first time ACP lists a repository no policy governs it records it and emits
 `REPOSITORY_DISCOVERED`, which goes to `ACP_SECURITY_WEBHOOK_URL` and the event feed;

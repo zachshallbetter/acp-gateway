@@ -715,18 +715,14 @@ def test_an_older_signed_document_cannot_replace_a_newer_one():
 NEW_REPO = "New-Site"
 
 
-def enrolling(store, repo=None, marker=True, installed=True, projects=(), **environ):
-    """A Postgres-backed deployment whose GitHub App sees NEW_REPO, which may carry the ACP client."""
+def enrolling(store, repo=None, installed=True, projects=(), **environ):
+    """A Postgres-backed deployment whose GitHub App sees NEW_REPO, which does not carry the ACP client."""
     repo = {"owner": {"login": OWNER}, "name": NEW_REPO, "full_name": f"{OWNER}/{NEW_REPO}",
             "default_branch": "trunk", "archived": False, "fork": False, **(repo or {})}
 
     def github(owner, path):
         if path == f"/repos/{OWNER}/{NEW_REPO}":
             return repo
-        if path.startswith(f"/repos/{OWNER}/{NEW_REPO}/contents/.agents/acp/VERSION?ref=trunk") and marker:
-            if marker == "error":
-                raise gateway.HTTPError(path, 502, "Bad Gateway", {}, None)
-            return {"type": "file"}
         raise gateway.HTTPError(path, 404, "Not Found", {}, None)
 
     gateway._ENROLL_SKIPPED.clear()
@@ -757,12 +753,12 @@ def enrolling(store, repo=None, marker=True, installed=True, projects=(), **envi
     return stack
 
 
-def deploy_new_repo():
+def deploy_new_repo(**kwargs):
     return gateway.authorize(request("production.deploy", repository_claim={"owner": OWNER, "name": NEW_REPO}),
-                             verifier=verifier())
+                             verifier=verifier(), **kwargs)
 
 
-def test_a_repository_carrying_the_acp_client_is_enrolled_on_its_first_request():
+def test_a_repository_is_enrolled_on_its_first_request():
     fresh()
     store = _DocumentStore()
     with enrolling(store, projects=["prj_2", "prj_1"]):
@@ -786,11 +782,9 @@ def test_a_repository_carrying_the_acp_client_is_enrolled_on_its_first_request()
 
 
 def test_a_repository_that_does_not_qualify_stays_ungoverned_and_says_why():
-    cases = ((dict(marker=False), "has no .agents/acp/VERSION on trunk"),
-             (dict(installed=False), "App is not installed"),
+    cases = ((dict(installed=False), "App is not installed"),
              (dict(repo={"archived": True}), "is archived"),
              (dict(repo={"fork": True}), "is a fork"),
-             (dict(marker="error"), "did not return .agents/acp/VERSION for Example-Org/New-Site: HTTP 502"),
              (dict(repo={"name": "Other"}), "did not name that repository"),
              (dict(ACP_AUTO_ENROLL="0"), "ACP_AUTO_ENROLL is off"))
     for options, why in cases:
@@ -801,6 +795,44 @@ def test_a_repository_that_does_not_qualify_stays_ungoverned_and_says_why():
         assert out["decision"] == "DENY" and out["reason"] == "POLICY_NOT_FOUND", (options, out)
         assert why in out["detail"], (options, out["detail"])
         assert store.rows == {}, (options, store.rows)
+
+
+def test_a_read_enrolls_a_repository_or_says_why_not():
+    def read():
+        return gateway.authorize(request("repository.read", repository_claim={"owner": OWNER, "name": NEW_REPO}),
+                                 verifier=verifier())
+    fresh()
+    with enrolling(_DocumentStore()):
+        out = read()
+    assert out["decision"] == "ALLOW" and out["policy_id"] == "example-org-new-site", out
+    fresh()
+    with enrolling(_DocumentStore(), repo={"fork": True}):
+        out = read()
+    assert out["decision"] == "ALLOW" and out["policy_id"] is None and "is a fork" in out["detail"], out
+
+
+def test_the_owners_never_and_not_now_hold_until_they_ask_again():
+    now = 1_800_000_000
+    slug = f"{OWNER}/{NEW_REPO}"
+    ledger = gateway.metering.MemoryLedger()
+    ledger.enrollment_seen(slug, "trunk", now)
+    for fields, why in (({"decision": "never", "snoozed_until": None}, "the owner chose Never"),
+                        ({"decision": "later", "snoozed_until": now + 60}, "the owner chose Not now")):
+        fresh()
+        store = _DocumentStore()
+        ledger.enrollment_update(slug, fields, now)
+        with enrolling(store):
+            out = deploy_new_repo(ledger=ledger, now=now)
+        assert out["reason"] == "POLICY_NOT_FOUND" and why in out["detail"], out
+        assert store.rows == {}, (fields, store.rows)
+    for fields, at in (({"decision": "later", "snoozed_until": now + 60}, now + 61),        # the snooze ran out
+                       ({"decision": "none", "snoozed_until": None}, now)):                 # Ask again
+        fresh()
+        store = _DocumentStore()
+        ledger.enrollment_update(slug, fields, now)
+        with enrolling(store):
+            out = deploy_new_repo(ledger=ledger, now=at)
+        assert out["policy_id"] == "example-org-new-site", (fields, out)
 
 
 def test_auto_enrollment_never_replaces_a_stored_policy():
