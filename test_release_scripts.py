@@ -329,34 +329,65 @@ class RailwayTests(unittest.TestCase):
         self.addCleanup(self.repos.close)
         self.uploaded = []
 
-    def fake_run(self, listings):
+    def fake_run(self, listings, upload='{"deploymentId":"new"}'):
         def run(*args, cwd=None, input=None):
             if args[:3] == ("railway", "deployment", "list"):
                 return completed(json.dumps(listings.pop(0)))
             if args[:2] == ("railway", "up"):
-                assert "--path-as-root" in args, args
+                assert {"--path-as-root", "--detach", "--json"} <= set(args), args
                 self.uploaded.append(sorted(p.name for p in Path(args[2]).iterdir()))
-                return completed()
+                return completed(upload)
             raise AssertionError(args)
         return run
+
+    def deploy(self, sha, listings, timeout=60, answer=None, upload='{"deploymentId":"new"}'):
+        scope = {"trigger": "railway_up", "ref": "refs/heads/main", "new_sha": sha}
+        update = {"owner": "zachshallbetter", "name": "acp-gateway", "ref": scope["ref"], "new_sha": sha}
+        if answer is None:
+            answer = {"decision": "ALLOW", "authorized_action": {"action": "hosted_build", **scope},
+                      "builds": [{"provider": "railway", "project_id": release.RAILWAY_PROJECT, "would_build": True}]}
+        with patch.object(acp_ops, "run", side_effect=self.fake_run(listings, upload)), \
+                patch.object(acp_ops, "authorize", return_value=answer) as authorize, \
+                patch("sys.stdout", io.StringIO()):
+            result = release.railway_deploy(self.repos.clone, update, "coord", "zachshallbetter/acp-gateway#225", timeout)
+        self.assertEqual(authorize.call_args.args[:6],
+                         ("coord", "zachshallbetter", "acp-gateway", "hosted_build", sha, scope))
+        return result
 
     def test_deploys_the_archived_revision_and_waits_for_success(self):
         Path(self.repos.clone, "tracked.txt").write_text("x")
         sh(self.repos.clone, "git", "add", "tracked.txt")
         sha = self.repos.commit("tracked")
         Path(self.repos.clone, "local-only.json").write_text("{}")
-        listings = [[{"id": "old", "status": "SUCCESS"}], [{"id": "old", "status": "SUCCESS"}],
-                    [{"id": "new", "status": "BUILDING"}], [{"id": "new", "status": "SUCCESS"}]]
-        with patch.object(acp_ops, "run", side_effect=self.fake_run(listings)):
-            deployment = release.railway_deploy(self.repos.clone, sha, 60)
+        listings = [[{"id": "other", "status": "SUCCESS"}],
+                    [{"id": "other", "status": "SUCCESS"}, {"id": "new", "status": "BUILDING"}],
+                    [{"id": "other", "status": "SUCCESS"}, {"id": "new", "status": "SUCCESS"}]]
+        deployment = self.deploy(sha, listings)
         self.assertEqual(deployment["id"], "new")
         self.assertEqual(self.uploaded, [["tracked.txt"]])
 
     def test_a_failed_deployment_is_reported(self):
-        listings = [[{"id": "old", "status": "SUCCESS"}], [{"id": "new", "status": "FAILED"}]]
-        with patch.object(acp_ops, "run", side_effect=self.fake_run(listings)):
-            with self.assertRaisesRegex(Stop, "ended FAILED"):
-                release.railway_deploy(self.repos.clone, self.repos.main, 60)
+        listings = [[{"id": "other", "status": "SUCCESS"}, {"id": "new", "status": "FAILED"}]]
+        with self.assertRaisesRegex(Stop, "deployment new ended FAILED"):
+            self.deploy(self.repos.main, listings)
+
+    def test_an_unrelated_success_cannot_complete_the_release(self):
+        with self.assertRaisesRegex(Stop, "deployment new.*not observed"):
+            self.deploy(self.repos.main, [[{"id": "other", "status": "SUCCESS"}]], timeout=0)
+
+    def test_missing_upload_id_stops_without_guessing_from_the_list(self):
+        with self.assertRaisesRegex(Stop, "returned no deployment ID"):
+            self.deploy(self.repos.main, [], upload="{}")
+
+    def test_denial_and_wrong_project_stop_before_upload(self):
+        scope = {"action": "hosted_build", "trigger": "railway_up",
+                 "ref": "refs/heads/main", "new_sha": self.repos.main}
+        for answer in ({"decision": "DENY", "reason": "BUDGET_EXCEEDED"},
+                       {"decision": "ALLOW", "authorized_action": scope,
+                        "builds": [{"provider": "railway", "project_id": "wrong", "would_build": True}]}):
+            with self.assertRaisesRegex(Stop, "did not authorize"):
+                self.deploy(self.repos.main, [], answer=answer)
+        self.assertEqual(self.uploaded, [])
 
 
 class ReleaseOrderTests(unittest.TestCase):

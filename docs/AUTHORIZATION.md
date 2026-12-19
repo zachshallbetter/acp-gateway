@@ -254,10 +254,15 @@ change ACP itself and are authorized only by the separate
 gateway bearer every agent holds does not double as permission to rewrite the
 policy that binds it.
 
-For a scoped `credential.modify` request, send `context.ref` and
-`context.new_sha`. Include `context.old_sha` when applicable. The allow
-response returns the action and those exact fields in `authorized_action`.
-The client refuses an allow response if any supplied field is missing or differs.
+For a scoped `credential.modify` request, name the repository and send the full
+`context.ref` and commit ID in `context.new_sha`. Include `context.old_sha`
+when applicable. ACP signs an operation capability for that repository, action
+and ref/commit scope. It refuses the request if signing is unavailable or the
+resource is under containment.
+
+The connected tool must require `valid: true` from `/internal/verify-capability`
+and match the verified operation, resource and scope to what it will execute.
+An HTTP 200 alone carries the verification result, which can be invalid.
 
 ## Caller identity
 
