@@ -748,9 +748,9 @@ def load_callers(raw):
             seen = set()
             for entry in doc["callers"]:
                 base = {"caller_id", "kind", "repos", "token_sha256"}
-                if not isinstance(entry, dict) or set(entry) not in (base, base | {"labels"}):
+                if not isinstance(entry, dict) or set(entry) - {"clone"} not in (base, base | {"labels"}):
                     raise ValueError("each caller is exactly {caller_id, kind, repos, token_sha256}, plus labels "
-                                     "for a runner")
+                                     "and optionally clone for a runner")
                 if not CALLER_ID_RE.match(str(entry["caller_id"])) or entry["caller_id"] in seen:
                     raise ValueError("caller_id must be a unique short lowercase identifier")
                 if entry["kind"] not in ("lane", "coordinator", "runner"):
@@ -760,6 +760,8 @@ def load_callers(raw):
                         not isinstance(entry["labels"], list) or not entry["labels"]
                         or not set(entry["labels"]) <= set(CI_RUNNER_LABELS)):
                     raise ValueError("a runner names its labels (linux, macos, gpu); other callers name none")
+                if "clone" in entry and (entry["kind"] != "runner" or entry["clone"] != "acp"):
+                    raise ValueError('clone is "acp", and only a runner names it')
                 if not isinstance(entry["repos"], list) or not entry["repos"] or \
                         not all(isinstance(r, str) and REPO_PATTERN_RE.match(r) for r in entry["repos"]):
                     raise ValueError("caller repos must be a non-empty list of owner/name or owner/*")
@@ -784,7 +786,8 @@ def caller_for(handler):
         for entry in callers_registry()["callers"]:
             if hmac.compare_digest(presented, entry["token_sha256"]):
                 caller = {"kind": entry["kind"], "id": entry["caller_id"], "repos": list(entry["repos"]),
-                          **({"labels": list(entry["labels"])} if entry.get("labels") else {})}
+                          **({"labels": list(entry["labels"])} if entry.get("labels") else {}),
+                          **({"clone": entry["clone"]} if entry.get("clone") else {})}
                 break
     if caller is not None and admin_authorized(handler):
         caller = {"kind": "owner", "id": "owner", "repos": None}
@@ -867,12 +870,13 @@ def rs256_jwt(app_id, private_key, now):
     return signing.decode() + "." + enc(signature)
 
 
-def app_api(path, method="GET"):
+def app_api(path, method="GET", body=None):
     request = Request("https://api.github.com" + path, method=method, headers={
         "Authorization": "Bearer " + app_jwt(),
         "Accept": "application/vnd.github+json",
         "User-Agent": "acp-gateway",
-    })
+        **({"Content-Type": "application/json"} if body is not None else {}),
+    }, data=json.dumps(body).encode() if body is not None else None)
     with urlopen(request, timeout=10) as response:
         return json.load(response)
 
@@ -1094,6 +1098,48 @@ def installation_token(owner=None):
         with _INSTALLATION_TOKENS_LOCK:
             _INSTALLATION_TOKENS[ident] = {"value": dict(value), "until": expires - INSTALLATION_TOKEN_MARGIN}
     return value
+
+
+def clone_token(owner, name):
+    """A new token that can read the contents of one repository, for the runner whose job needs it.
+
+    GitHub expires it within the hour. It is never cached, stored, logged or audited by value, and GitHub's
+    answer is checked: a token for another repository, or one that can do more, is not handed out.
+    """
+    repository = f"{owner}/{name}"
+
+    def not_covered():
+        return TargetError(409, "CLONE_NOT_COVERED", f"ACP's GitHub App cannot read {repository}, so its job stays "
+                           "queued.", repository=repository,
+                           remedy=f"The owner adds {repository} to the App's installation on {owner}"
+                                  + (f": {install_url()}" if install_url() else "") + ". The job is then claimable.")
+
+    def unavailable(detail):
+        return UpstreamError(502, "CLONE_TOKEN_UNAVAILABLE", detail, repository=repository,
+                             remedy="Claim again in a minute; the job stays queued.")
+
+    try:
+        ident = installation_for(owner)
+        value = app_api(f"/app/installations/{ident}/access_tokens", method="POST",
+                        body={"repositories": [name], "permissions": {"contents": "read"}})
+    except TargetError:
+        raise not_covered() from None
+    except HTTPError as exc:
+        if exc.code in (404, 422):                   # installation removed, or the repository is not selected
+            raise not_covered() from None
+        raise unavailable(f"GitHub answered {exc.code} when asked for a clone token.") from None
+    except (OSError, ValueError) as exc:
+        raise unavailable(f"GitHub could not be asked for a clone token ({type(exc).__name__}).") from None
+    value = value if isinstance(value, dict) else {}
+    covered = value.get("repositories")
+    granted = value.get("permissions")
+    if not (isinstance(value.get("token"), str) and value["token"] and isinstance(value.get("expires_at"), str)
+            and isinstance(covered, list) and len(covered) == 1 and isinstance(covered[0], dict)
+            and str(covered[0].get("full_name") or "").lower() == repository.lower()
+            and isinstance(granted, dict) and granted.get("contents") == "read"
+            and set(granted) <= {"contents", "metadata"} and granted.get("metadata", "read") == "read"):
+        raise unavailable("GitHub's answer was not a read-only token for exactly this repository.")
+    return {"token": value["token"], "expires_at": value["expires_at"], "repository": covered[0]["full_name"]}
 
 
 # ------------------------------------------------------------------- allowlist
@@ -7182,9 +7228,11 @@ def issue_spend_grant(body, now=None):
             "existing": not stored["created"]}
 
 
-def claim_ci_job(body, caller, now, ledger):
+def claim_ci_job(body, caller, now, ledger, mint=clone_token):
     """POST /internal/ci-jobs/claim: a runner takes the oldest job it can run (its labels, its tools, its
-    repositories), with a lease of the gate's timeout plus a grace period."""
+    repositories), with a lease of the gate's timeout plus a grace period. A runner whose credential says
+    `clone: acp` also gets a clone token for that one repository, minted before the job is claimed: a job ACP
+    cannot give source for stays queued, and does not hold up the ones behind it."""
     if not caller or caller.get("kind") != "runner":
         raise TargetError(403, "RUNNER_REQUIRED", "Only a runner credential claims CI jobs.",
                           remedy="The owner issues one: scripts/policy-admin.py caller NAME --kind runner --label linux.")
@@ -7198,16 +7246,33 @@ def claim_ci_job(body, caller, now, ledger):
     if ledger is None:
         raise TargetError(503, "REPORT_STORE_UNAVAILABLE", "This ACP deployment has no shared store.")
     ledger.ci_job_requeue_expired(now)
+    uncovered = {}
     for job in ledger.ci_job_candidates(labels):
         if not caller_covers(caller, job["resource_owner"], job["resource_name"]):
             continue
         if not set(job.get("requires") or []) <= tools:
             continue
+        repository, clone = (job["resource_owner"], job["resource_name"]), None
+        if caller.get("clone") == "acp":
+            if repository in uncovered:
+                continue
+            try:
+                clone = mint(*repository)
+            except TargetError as exc:
+                uncovered[repository] = exc
+                continue
         lease = now + job["timeout_minutes"] * 60 + CI_LEASE_GRACE_SECONDS
         if ledger.ci_job_claim(job["job_id"], caller["id"], now, lease):
+            if clone:
+                emit_event("CI_CLONE_TOKEN_ISSUED", now=now, resource_id="/".join(repository).lower(),
+                           actor_id=caller["id"], detail=f"read-only clone token for {job['job_id']}, expires "
+                                                         f"{clone['expires_at']}")
             return {"job": {k: job[k] for k in ("job_id", "resource_owner", "resource_name", "ref", "sha", "tree_sha",
                                                 "gate_name", "command", "runner", "requires", "timeout_minutes",
-                                                "toolchain_digest", "reason")}, "lease_until": lease}
+                                                "toolchain_digest", "reason")},
+                    "lease_until": lease, **({"clone": clone} if clone else {})}
+    if uncovered:
+        raise next(iter(uncovered.values()))
     return {"job": None}
 
 
@@ -7936,7 +8001,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "security_webhook_configured": bool(os.getenv("ACP_SECURITY_WEBHOOK_URL", "").strip()),
                     "full_request_text_retained": store_full_request_text(),
                     "owners_available": known_owners(),
-                    "token_minting": "internal-only",
+                    "token_minting": "internal, and read-only clone tokens for runners issued with clone: acp",
                     "endpoints": ENDPOINTS}
         if route == "/internal/app-probe":
             owner = first("owner")

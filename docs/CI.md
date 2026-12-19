@@ -44,12 +44,17 @@ ACP queues a project's gates (`.agents/project/ci.json`) as jobs for internal ru
   the credential's labels, whose `requires` the runner's tools cover, in a repository the credential covers. The
   lease is the gate's timeout plus five minutes; an expired lease returns the job to the queue, and a third loss
   fails it (`RUNNER_LOST`).
+- **Cloned** with the runner's own Git access, or, for a credential issued with `--clone acp`, with the claim's
+  `clone: {token, expires_at, repository}`: a GitHub App token that reads the contents of that one repository and
+  expires within the hour (`https://x-access-token:TOKEN@github.com/OWNER/NAME.git`). ACP audits that it issued one
+  (`CI_CLONE_TOKEN_ISSUED`), never the token. A job whose repository the App cannot read stays queued and the
+  runner gets the next one; with no other job the claim answers `CLONE_NOT_COVERED`.
 - **Checked** by that runner while it runs (`POST /internal/ci-jobs/state {job_id}`): `run: false` means the job
   was cancelled or its lease ran out, and the runner stops the gate and reports nothing.
 - **Reported** by that runner through `POST /internal/ci-report` with `gate.job_id`. The commit, tree and gate are
   the job's, the result is recorded as `source: run`, the check says it was run by ACP's runner, and the job is done.
 - **Runner credentials** are issued by the owner: `scripts/policy-admin.py caller NAME --kind runner --label linux
-  [--label gpu] --repo OWNER/* --apply`. A runner credential reaches only claim, the job check, report, the
+  [--label gpu] [--clone acp] --repo OWNER/* --apply`. A runner credential reaches only claim, the job check, report, the
   results lookup and the log upload.
 - **Superseded** when a lane, coordinator or the owner reports a result for a branch head: that branch's queued
   jobs for older commits are cancelled (`cancelled_older` in the answer).

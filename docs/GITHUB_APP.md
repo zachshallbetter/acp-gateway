@@ -4,7 +4,8 @@
 
 The gateway reads GitHub through one GitHub App. Agents never hold its key; they
 hold a gateway bearer token, and the gateway mints short-lived installation tokens
-on their behalf.
+on their behalf. One kind leaves the gateway: the read-only, one-repository clone token that a CI runner
+issued with `--clone acp` receives with each job ([CI.md](CI.md)).
 
 | | |
 |---|---|

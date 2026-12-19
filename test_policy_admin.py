@@ -735,6 +735,21 @@ class CallerTokenTests(unittest.TestCase):
             stored = fake.documents["callers"][1]["callers"][0]
             self.assertEqual(stored["token_sha256"], hashlib.sha256(token.encode()).hexdigest())
 
+    def test_a_runner_credential_says_when_it_clones_with_acp_tokens(self):
+        fake, shown = FakeStore(None, version=0, name="callers"), io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            args = argparse.Namespace(caller_id="titan-1", kind="runner", label=["linux"], clone="acp", repo=["o/a"],
+                                      apply=True, token_file=os.path.join(tmp, "titan-1.token"))
+            with patch.object(admin, "keychain", return_value=KEY), patch.multiple(admin, **fake.patches()), \
+                    redirect_stdout(shown):
+                self.assertEqual(admin.cmd_caller(args), 0)
+                args.kind, args.label = "lane", []
+                args.token_file += "-2"
+                with self.assertRaisesRegex(SystemExit, "--clone is for a runner"):
+                    admin.cmd_caller(args)
+        self.assertIn("clone acp", shown.getvalue())
+        self.assertEqual(fake.documents["callers"][1]["callers"][0]["clone"], "acp")
+
     def test_a_token_file_never_overwrites_an_existing_file(self):
         fake = FakeStore(None, version=0, name="callers")
         with tempfile.NamedTemporaryFile() as existing_file:

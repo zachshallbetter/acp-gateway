@@ -1,8 +1,9 @@
 """Local gate reports (#150): validation, caller scope, the exact branch head, append-only records and the
 check run. GitHub is injected; the store is the in-process MemoryLedger. Nothing touches the network."""
-import json, os, sys
+import contextlib, io, json, os, sys
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 root = Path(__file__).parent
 sys.path.insert(0, str(root))
@@ -462,6 +463,111 @@ def test_the_caller_registry_accepts_runners_only_with_labels():
                       {"caller_id": "t", "kind": "runner", "repos": [f"{OWNER}/*"], "token_sha256": "a" * 64,
                        "labels": ["windows"]}):
             assert gateway.load_callers(json.dumps(signed({**base, "callers": [entry]})))["error"], entry
+
+
+# ---- clone tokens for runners without GitHub access (#184) ----------------------------------------------
+CLONER = dict(RUNNER, clone="acp")
+CLONE_TOKEN = "ghs_synthetic-clone-token"
+
+
+def github_mint(repository=f"{OWNER}/{REPO}", sent=None, **changes):
+    def answer(path, method="GET", body=None):
+        if sent is not None:
+            sent.append((method, path, body))
+        return {"token": CLONE_TOKEN, "expires_at": "2026-12-18T13:00:00Z",
+                "permissions": {"contents": "read", "metadata": "read"},
+                "repositories": [{"full_name": repository}], **changes}
+    return answer
+
+
+def refusal_from(call):
+    try:
+        call()
+    except gateway.GatewayError as exc:
+        return exc
+    raise AssertionError("expected a refusal")
+
+
+def test_a_claim_carries_a_read_only_token_for_its_one_repository_and_nothing_records_it():
+    ledger, sent = metering.MemoryLedger(), []
+    enqueue(ledger)
+    gateway._INSTALLATION_TOKENS.clear()
+    before, errors = len(gateway.AUDIT), io.StringIO()
+    with patch("gateway.installation_for", return_value="77"), contextlib.redirect_stderr(errors), \
+            patch("gateway.app_api", side_effect=github_mint(sent=sent)):
+        out = gateway.claim_ci_job({}, CLONER, NOW, ledger)
+    assert sent == [("POST", "/app/installations/77/access_tokens",
+                     {"repositories": [out["job"]["resource_name"]], "permissions": {"contents": "read"}})], sent
+    assert out["clone"] == {"token": CLONE_TOKEN, "expires_at": "2026-12-18T13:00:00Z",
+                            "repository": f"{OWNER}/{REPO}"}, out
+    assert "clone" not in out["job"]
+    events = gateway.AUDIT[before:]
+    assert [e["event"] for e in events] == ["CI_CLONE_TOKEN_ISSUED"], events
+    recorded = json.dumps(events) + errors.getvalue() + repr(vars(ledger)) + repr(gateway._INSTALLATION_TOKENS)
+    assert CLONE_TOKEN not in recorded, "the token is in the reply and nowhere else"
+
+
+def test_a_runner_that_does_not_ask_gets_no_token():
+    ledger = metering.MemoryLedger()
+    enqueue(ledger)
+    with patch("gateway.app_api", side_effect=AssertionError("GitHub must not be asked")):
+        out = gateway.claim_ci_job({}, RUNNER, NOW, ledger)
+    assert out["job"] and "clone" not in out, out
+
+
+def test_a_job_without_source_stays_queued_and_does_not_block_the_next_one():
+    def http(code):
+        return HTTPError("https://api.github.com/x", code, "no", {}, io.BytesIO(b"{}"))
+    ledger = metering.MemoryLedger()
+    enqueue(ledger, doc={"formatVersion": 1, "gates": [CI_DOC["gates"][0]]})
+    claim = lambda: gateway.claim_ci_job({}, CLONER, NOW, ledger)  # noqa: E731
+    state = lambda: [j["state"] for j in ledger.ci_jobs.values()]  # noqa: E731
+    with patch("gateway.installation_for", return_value="77"), patch("gateway.install_url", return_value=None):
+        for failure, code in ((http(422), "CLONE_NOT_COVERED"), (http(404), "CLONE_NOT_COVERED"),
+                              (http(403), "CLONE_TOKEN_UNAVAILABLE"), (http(500), "CLONE_TOKEN_UNAVAILABLE"),
+                              (TimeoutError(), "CLONE_TOKEN_UNAVAILABLE")):
+            with patch("gateway.app_api", side_effect=failure):
+                exc = refusal_from(claim)
+            assert exc.code == code and f"{OWNER}/{REPO}".lower() in json.dumps(exc.payload()).lower(), exc.payload()
+            assert state() == ["queued"], (code, state())
+        with patch("gateway.installation_for", side_effect=gateway.TargetError(404, "OWNER_NOT_INSTALLED", "x")):
+            assert refusal_from(claim).code == "CLONE_NOT_COVERED"
+
+        gateway.enqueue_ci_jobs(OWNER, "second", "refs/heads/feature", SHA, "pull_request", ledger,
+                                lambda o, n, s: {"formatVersion": 1, "gates": [CI_DOC["gates"][0]]},
+                                lambda o, n, s: TREE, NOW + 1)
+
+        def mint(owner, name):
+            if name.lower() == REPO.lower():
+                raise gateway.TargetError(409, "CLONE_NOT_COVERED", "x")
+            return {"token": CLONE_TOKEN, "expires_at": "later", "repository": f"{owner}/{name}"}
+        out = gateway.claim_ci_job({}, CLONER, NOW + 2, ledger, mint=mint)
+        assert out["job"]["resource_name"] == "second", out
+    assert sorted(state()) == ["claimed", "queued"]
+
+
+def test_a_token_that_reaches_further_than_asked_is_not_handed_out():
+    for changes in ({"repository": f"Someone-Else/{REPO}"}, {"repositories": []}, {"repositories": None},
+                    {"repositories": [{"full_name": f"{OWNER}/{REPO}"}, {"full_name": f"{OWNER}/other"}]},
+                    {"permissions": {"contents": "write"}}, {"permissions": {"contents": "read", "issues": "read"}},
+                    {"permissions": None}, {"token": None}, {"expires_at": None}):
+        with patch("gateway.installation_for", return_value="77"), \
+                patch("gateway.app_api", side_effect=github_mint(**changes)):
+            exc = refusal_from(lambda: gateway.clone_token(OWNER, REPO))
+        assert exc.code == "CLONE_TOKEN_UNAVAILABLE" and CLONE_TOKEN not in json.dumps(exc.payload()), changes
+
+
+def test_only_a_runner_credential_names_clone():
+    from test_gateway_metering import KEY
+    entry = {"caller_id": "titan-1", "kind": "runner", "repos": [f"{OWNER}/{REPO}"], "token_sha256": "a" * 64,
+             "labels": ["linux"], "clone": "acp"}
+    load = lambda e: gateway.load_callers(json.dumps(signed(  # noqa: E731
+        {"callers_id": "acp-callers", "version": 1, "callers": [e]})))
+    with patch.dict(os.environ, {"ACP_POLICY_SIGNING_KEY": KEY}):
+        assert load(entry)["error"] is None and load(entry)["callers"][0]["clone"] == "acp"
+        lane = {k: v for k, v in entry.items() if k != "labels"}
+        for bad in ({**entry, "clone": "github"}, {**entry, "clone": True}, {**lane, "kind": "lane"}):
+            assert load(bad)["error"], bad
 
 
 # ---- the merge gate (#159) ------------------------------------------------------------------------------

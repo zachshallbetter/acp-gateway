@@ -993,8 +993,12 @@ def cmd_caller(args) -> int:
     labels = getattr(args, "label", None) or []
     if (args.kind == "runner") != bool(labels):
         raise SystemExit("error: a runner needs --label (linux, macos or gpu); lanes and coordinators take none")
+    clone = getattr(args, "clone", None)
+    if clone and args.kind != "runner":
+        raise SystemExit("error: --clone is for a runner that has no GitHub access of its own")
     print(f"{args.kind} {args.caller_id} for {', '.join(args.repo)}"
-          + (f", labels {', '.join(labels)}" if labels else "") + f"; token in {where}")
+          + (f", labels {', '.join(labels)}" if labels else "")
+          + (f", clone {clone}" if clone else "") + f"; token in {where}")
     if not args.apply:
         print("dry run: pass --apply to create the token and store the caller list in ACP")
         return 0
@@ -1002,7 +1006,8 @@ def cmd_caller(args) -> int:
     callers = [c for c in current["callers"] if c["caller_id"] != args.caller_id]
     callers.append({"caller_id": args.caller_id, "kind": args.kind, "repos": args.repo,
                     "token_sha256": hashlib.sha256(token.encode()).hexdigest(),
-                    **({"labels": sorted(set(labels))} if labels else {})})
+                    **({"labels": sorted(set(labels))} if labels else {}),
+                    **({"clone": clone} if clone else {})})
     document = {"callers_id": "acp-callers", "version": int(current.get("version", 0)) + 1, "callers": callers}
     signed = signed_document(document, key, "callers", rp)
     if token_file:
@@ -1171,6 +1176,9 @@ def main() -> int:
     caller.add_argument("--kind", required=True, choices=["lane", "coordinator", "runner"])
     caller.add_argument("--label", action="append", choices=["linux", "macos", "gpu"],
                         help="for a runner: the job labels it may claim (repeat for several)")
+    caller.add_argument("--clone", choices=["acp"],
+                        help="for a runner without GitHub access: each claim carries a read-only token for that "
+                             "job's repository")
     caller.add_argument("--repo", action="append", required=True, metavar="OWNER/NAME|OWNER/*")
     caller.add_argument("--token-file", metavar="PATH",
                         help="write the new token to this new file (mode 0600) instead of the macOS Keychain")
