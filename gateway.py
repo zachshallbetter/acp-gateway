@@ -211,8 +211,8 @@ def store_document(body, handler):
 
 # ---------------------------------------------------------------- automatic enrollment
 
-# A repository carrying the ACP client is enrolled the first time it asks ACP about a protected action.
-ENROLL_MARKER = ".agents/acp/VERSION"
+# A repository is enrolled the first time an agent asks ACP about it, unless the owner chose Never or Not now.
+ENROLL_MARKER = ".agents/acp/VERSION"     # the ACP client; what a listed repository without it is offered
 ENROLL_METERED_ACTIONS = ("hosted_build", "manual_ci", "production_merge")
 ENROLL_NEGATIVE_TTL = 600            # seconds a repository that could not be enrolled is not looked at again
 _ENROLL_SKIPPED = {}
@@ -222,14 +222,14 @@ def auto_enroll_enabled():
     return os.getenv("ACP_AUTO_ENROLL", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
-def auto_enroll(owner, name, now=None):
+def auto_enroll(owner, name, now=None, ledger=None):
     """Enroll one ungoverned repository on ACP's own authority, or say why not: (policy text, None) or (None, why).
     The text returned is the stored policy document that now governs it.
 
     It writes only what `policy-admin.py enroll` would for a new repository -- version 1 of a default
     policy, the metered actions on, and the Vercel projects git-linked to it -- and only when every one of
     these holds: the GitHub App is installed on the owner, GitHub reports the repository as neither archived
-    nor a fork, it carries ENROLL_MARKER on its default branch, and the stored policy document names no
+    nor a fork, the owner has not declined or snoozed it in `ledger`, and the stored policy document names no
     policy for it or with its id. It never changes an existing policy. Enrolling only adds protections, so
     a repository that does not qualify, or any read that fails, leaves it ungoverned (fail closed).
     """
@@ -239,6 +239,11 @@ def auto_enroll(owner, name, now=None):
         return None, "ACP_AUTO_ENROLL is off"
     if not (postgres_store.enabled() and postgres_store.active() and os.getenv("ACP_POLICY_SIGNING_KEY", "")):
         return None, "this deployment cannot store a signed policy"
+    choice = ledger.enrollment_get(slug) if ledger is not None else None
+    if choice and choice["decision"] == "never":
+        return None, f"the owner chose Never for {owner}/{name}"
+    if choice and choice["decision"] == "later" and (choice.get("snoozed_until") or 0) > now:
+        return None, f"the owner chose Not now for {owner}/{name}, until {iso(choice['snoozed_until'])}"
     if now - _ENROLL_SKIPPED.get(slug, {}).get("at", -ENROLL_NEGATIVE_TTL) < ENROLL_NEGATIVE_TTL:
         return None, _ENROLL_SKIPPED[slug]["why"]
 
@@ -259,13 +264,6 @@ def auto_enroll(owner, name, now=None):
     if repo.get("archived") is not False or repo.get("fork") is not False:
         return skip(f"{fields[0]}/{fields[1]} is {'archived' if repo.get('archived') else 'a fork'}")
     owner, name, branch = fields
-    try:
-        repo_api(owner, f"/repos/{owner}/{name}/contents/{ENROLL_MARKER}?ref={quote(branch, safe='')}")
-    except HTTPError as exc:
-        return skip(f"{owner}/{name} has no {ENROLL_MARKER} on {branch}" if exc.code == 404 else
-                    f"GitHub did not return {ENROLL_MARKER} for {owner}/{name}: HTTP {exc.code}")
-    except (OSError, ValueError, TargetError, UpstreamError) as exc:
-        return skip(f"GitHub did not return {ENROLL_MARKER} for {owner}/{name}: {str(exc)[:120]}")
     providers_block = {}
     try:
         linked = [(team["id"], project["id"]) for team in providers.vercel_teams(now)
@@ -354,7 +352,7 @@ def carries_client(owner, name, branch, now):
         repo_api(owner, f"/repos/{owner}/{name}/contents/{ENROLL_MARKER}?ref={quote(branch, safe='')}")
         has, detail = True, f"Carries {ENROLL_MARKER} on {branch}; ACP enrolls it on its first request"
     except HTTPError as exc:
-        has, detail = (False, f"No {ENROLL_MARKER} on {branch}") if exc.code == 404 else \
+        has, detail = (False, f"No {ENROLL_MARKER} on {branch}; ACP enrolls it on its first request") if exc.code == 404 else \
             (None, f"GitHub did not return {ENROLL_MARKER}: HTTP {exc.code}")
     except (OSError, ValueError, TargetError, UpstreamError) as exc:
         has, detail = None, f"GitHub did not return {ENROLL_MARKER}: {str(exc)[:120]}"
@@ -3554,7 +3552,7 @@ def authorize(request, verifier=None, admin=False, now=None, caller=None, provid
     if registry["error"] is None:
         record = match_policy(registry, claim)
         if record is None and claim.get("owner") and claim.get("name"):
-            enrolled, not_enrolled = auto_enroll(claim["owner"], claim["name"], now)
+            enrolled, not_enrolled = auto_enroll(claim["owner"], claim["name"], now, ledger)
             if enrolled is not None:
                 record = match_policy(load_policies(enrolled, "auto-enroll"), claim)
     policy = (record or {}).get("policy") or {}
@@ -3809,7 +3807,8 @@ def authorize(request, verifier=None, admin=False, now=None, caller=None, provid
     if trace["class"] == "local":
         trace["trust"] = "SELF_REPORTED" if claim.get("owner") and claim.get("name") else "UNVERIFIED"
         return finish("ALLOW", "NOT_PROTECTED_ACTION",
-                      "Local, non-consequential action: independent repository verification is not required.")
+                      "Local, non-consequential action: independent repository verification is not required."
+                      + (f" ACP did not enroll it: {not_enrolled}." if not_enrolled else ""))
 
     # 3b. Persistent containment. This is where A4/A5/A6/A7 live, and it comes
     #     before every other protected-path rule -- including the static recovery
