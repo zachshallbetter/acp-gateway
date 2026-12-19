@@ -3,6 +3,7 @@ owner's harness, Vercel and Railway. No network, Keychain or real CLI is reached
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
 import io
 import json
@@ -31,6 +32,8 @@ def load(name, filename):
 ff = load("ff_merge_under_test", "ff-merge.py")
 release = load("release_under_test", "release.py")
 release.sleep = lambda seconds: None
+READ_UNRECORDED = release.client_releases.unrecorded
+release.client_releases.unrecorded = lambda *a, **k: []    # no test reads the real tag list
 
 
 def sh(cwd, *args):
@@ -511,6 +514,30 @@ class VerifyTests(unittest.TestCase):
         with patch.object(acp_ops, "get_json", side_effect=lambda url: (200, {"status": "ok"})
                           if url.endswith("/health") else next(answers)), patch.object(release, "sleep", lambda s: None):
             release.verify(["https://a"], attempts=3)
+
+
+class ClientReleases(unittest.TestCase):
+    def test_a_published_release_acp_does_not_list_is_named_and_never_stops_a_release(self):
+        releases = release.client_releases
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, target = Path(tmp) / "bootstrap", Path(tmp) / "client_releases.json"
+            sh(Path(tmp), "git", "init", "-q", str(repo))
+            sh(repo, "git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
+               "commit", "-q", "--allow-empty", "-m", "r")
+            for tag in ("v0.8.9", "v0.8.10", "v0.9.0-rc1", "other"):
+                sh(repo, "git", "update-ref", f"refs/tags/{tag}", "HEAD")
+            target.write_text(json.dumps({"releases": {"0.8.9": {}}}))
+            self.assertEqual(READ_UNRECORDED(str(repo), target), ["0.8.10"])
+            target.write_text(json.dumps({"releases": {"0.8.9": {}, "0.8.10": {}}}))
+            self.assertEqual(READ_UNRECORDED(str(repo), target), [])
+        for effect, status in ((["0.9.0"], "behind"), ([], "current"),
+                               (subprocess.CalledProcessError(128, "git"), "unchecked")):
+            out = io.StringIO()
+            with patch.object(releases, "unrecorded", **({"side_effect": effect} if isinstance(effect, Exception)
+                                                         else {"return_value": effect})), \
+                    contextlib.redirect_stdout(out):
+                release.report_client_releases()
+            self.assertEqual(json.loads(out.getvalue())["status"], status)
 
 
 if __name__ == "__main__":

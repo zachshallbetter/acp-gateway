@@ -30,7 +30,7 @@ The public routes are rate limited per client address; see
 | `POST /internal/report` | Submit telemetry. It records evidence and never authorizes. See [TELEMETRY.md](TELEMETRY.md). |
 | `POST /internal/integrity/snapshot` | Report observed workspace state against the protected manifest. See [INTEGRITY.md](INTEGRITY.md). |
 | `POST /internal/recovery/complete` | Report the outcome of an authorized recovery operation. |
-| `GET /internal/client-status?version=&sha256=` | Whether a formal-project-bootstrap client file is a known, current release. |
+| `GET /internal/client-status?version=&sha256=` | Whether a formal-project-bootstrap client file is a known, current release, the owner's `minimum` version and whether this client is `below_minimum`. |
 | `GET /internal/policy` | Identity, version, digest and signature of every policy held. |
 | `GET /internal/policies/<policy_id>` | The same, for one policy. |
 

@@ -168,7 +168,8 @@ files are never accepted this way, whatever the release file says: `AGENTS.md`,
 needs an exact grant. Regenerate the list after each bootstrap release:
 
 ```bash
-python3 scripts/client-releases.py --bootstrap ../formal-project-bootstrap --write
+python3 scripts/client-releases.py --check   # exit 3 and the missing versions when ACP is behind
+python3 scripts/client-releases.py --write   # reads the published tags; --bootstrap DIR uses a checkout
 ```
 
 ## Operator view

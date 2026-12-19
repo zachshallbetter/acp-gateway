@@ -5115,8 +5115,10 @@ def client_status(version, digest):
     matched = version if version in shipped else (shipped[-1] if shipped else None)
     claims_older = version in shipped and version != latest   # same file, but the rest of an older release
     current = bool(latest and latest in shipped and not claims_older)
+    minimum, judged = budget_policy().get("client_minimum"), matched or version
     return {"latest": latest, "version": version or None, "known": bool(shipped), "matches_release": matched,
-            "current": current,
+            "current": current, "minimum": minimum,
+            "below_minimum": bool(minimum and judged and version_key(judged) < version_key(minimum)),
             "deprecated_layout": matched is not None and legacy_layout(matched),
             "upgrade": None if current or not latest else f".agents/bootstrap/bootstrap upgrade --to v{latest}"}
 

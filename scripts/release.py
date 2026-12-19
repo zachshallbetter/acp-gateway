@@ -8,7 +8,8 @@ It acts on the checkout it lives in, which must be clean and on the pull request
 commit to release, with ACP_DATABASE_READ_URL in the environment (never printed). A release with
 pending migrations also needs ACP_DATABASE_MIGRATION_URL, the owner's credential. In order:
 
-1. Plan: HEAD is published as BRANCH on GitHub and fast-forwards origin/main.
+1. Plan: HEAD is published as BRANCH on GitHub and fast-forwards origin/main. Bootstrap releases
+   missing from client_releases.json are named here; they do not stop the release.
 2. Hold: the machine is not on hold (~/.claude/hooks/HOLD). The pushes and deploys below run in
    subprocesses the Bash guards cannot see, so the script checks the hold itself and asks ACP.
 3. Migrate: if the production database lacks this release's migrations, ask ACP for an
@@ -49,6 +50,10 @@ SECRET_SCHEMES = ("latchkey://", "pistachio://", "pist://")
 _spec = importlib.util.spec_from_file_location("ff_merge", Path(__file__).resolve().parent / "ff-merge.py")
 ff_merge = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ff_merge)
+
+_spec = importlib.util.spec_from_file_location("client_releases", Path(__file__).resolve().parent / "client-releases.py")
+client_releases = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(client_releases)
 
 # The deployment this script releases. Each value is non-secret; a self-hosted deployment sets its own
 # with the ACP_RELEASE_* variables (the defaults are this repository's own hosts).
@@ -96,6 +101,19 @@ def migration_state() -> tuple[int, dict]:
     if result.returncode == 0 and state.get("status") != "current":
         raise Stop(f"the migration check reported {state.get('status')!r}; nothing was changed")
     return result.returncode, state
+
+
+def report_client_releases() -> None:
+    """Name bootstrap releases this ACP release would not know (#197). Reported, never a stop: a fix to ACP must
+    not wait for it, and an unreadable tag list says nothing about this release."""
+    try:
+        missing = client_releases.unrecorded()
+    except (subprocess.SubprocessError, OSError, ValueError, KeyError):
+        report("client-releases", status="unchecked", detail="the bootstrap's release tags could not be read")
+        return
+    report("client-releases", status="behind" if missing else "current",
+           **({"unrecorded": missing, "fix": "python3 scripts/client-releases.py --write, then release that commit"}
+              if missing else {}))
 
 
 def pending_plan(state: dict) -> dict | None:
@@ -289,6 +307,7 @@ def release(args, checkout: Path) -> None:
     if git(checkout, "ls-remote", "origin", f"refs/heads/{branch}").split()[:1] != [update["new_sha"]]:
         raise Stop(f"origin/{branch} is not at HEAD ({update['new_sha'][:12]}); push the branch and run this again")
     report("plan", branch=branch, resuming=resuming, **update)
+    report_client_releases()
     _code, state = migration_state()
     step = pending_plan(state)
     report("migrations", status=state.get("status"), pending=step["versions"] if step else [])

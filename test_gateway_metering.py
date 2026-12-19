@@ -2081,6 +2081,22 @@ def test_an_unreadable_client_fails_closed_and_no_minimum_reads_nothing():
         assert out["reason"] != "CLIENT_VERSION_UNREADABLE", "without a minimum nothing is read"
 
 
+def test_client_status_reports_the_minimum_so_a_session_is_warned_before_a_refusal():
+    with tempfile.TemporaryDirectory() as tmp, client_env("0.8.10", tmp):
+        fresh()
+        gateway._CLIENT_RELEASES.update(path=None, index=None)
+        below = gateway.client_status("0.8.9", "")
+        assert (below["minimum"], below["below_minimum"], below["latest"]) == ("0.8.10", True, "0.8.11"), below
+        above = gateway.client_status("0.8.10", "")
+        assert above["below_minimum"] is False and above["upgrade"], above
+        shipped = hashlib.sha256(b"old client").hexdigest()
+        assert gateway.client_status("0.8.11", shipped)["below_minimum"], "the file decides, not the claimed version"
+    with tempfile.TemporaryDirectory() as tmp, client_env(None, tmp):
+        fresh()
+        unset = gateway.client_status("0.8.9", "")
+        assert (unset["minimum"], unset["below_minimum"]) == (None, False), unset
+
+
 def test_a_minimum_that_is_not_a_recorded_release_is_refused_at_load():
     with tempfile.TemporaryDirectory() as tmp, client_env("9.9.9", tmp):
         fresh()
