@@ -62,6 +62,9 @@ _ACTIVE: ContextVar["PostgresStore | None"] = ContextVar("acp_postgres_store", d
 _SUBJECT_KEY = re.compile(r"^(resource|actor):(.+)$")
 MAX_STATE_ROWS = 5000
 MAX_AUDIT_BATCH = 200
+# Requests that may wait for a pooled connection, each for at most the pool timeout. A client reading several
+# views at once queues here; only a larger pile-up is refused straight away.
+POOL_MAX_WAITING = 32
 
 
 def enabled() -> bool:
@@ -131,7 +134,7 @@ def _pool() -> ConnectionPool:
                     conninfo=dsn,
                     min_size=0,
                     max_size=maximum,
-                    max_waiting=maximum * 2,
+                    max_waiting=POOL_MAX_WAITING,
                     timeout=timeout,
                     kwargs={
                         "connect_timeout": timeout,
@@ -196,8 +199,12 @@ def close_pool() -> None:
 
 
 @contextmanager
-def transaction():
-    """Open a bounded serializable request transaction and bind its unit of work."""
+def transaction(read_only=False):
+    """Open a bounded request transaction and bind its unit of work.
+
+    A decision runs SERIALIZABLE. A request that only reads runs on one REPEATABLE READ, READ ONLY
+    snapshot: PostgreSQL never aborts that for a conflict with a concurrent request, and refuses any write.
+    """
     if not enabled():
         yield None
         return
@@ -206,7 +213,8 @@ def transaction():
     try:
         with _pool().connection(timeout=5) as connection:
             with connection.transaction():
-                connection.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+                connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY" if read_only
+                                   else "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
                 _set_transaction_limits(connection)
                 _validate_schema_connection(connection)
                 store = PostgresStore(connection)

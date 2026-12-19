@@ -14,7 +14,8 @@ import time
 import unittest
 from urllib.error import HTTPError
 import uuid
-from urllib.request import urlopen
+from unittest.mock import patch
+from urllib.request import Request, urlopen
 
 import psycopg
 from psycopg.conninfo import conninfo_to_dict
@@ -705,6 +706,69 @@ class PostgresStoreTests(unittest.TestCase):
         finally:
             with psycopg.connect(DSN) as connection:
                 connection.execute("DELETE FROM ci_jobs")
+
+    def test_a_read_only_request_never_conflicts_with_a_decision_and_cannot_write(self):
+        with postgres_store.transaction(read_only=True) as store:
+            self.assertEqual(store.connection.execute("SHOW transaction_isolation").fetchone()
+                             ["transaction_isolation"], "repeatable read")
+            stamp = "SELECT updated_at FROM audit_chain_heads WHERE chain_id='primary'"
+            before = store.connection.execute(stamp).fetchone()
+            with psycopg.connect(DSN, row_factory=dict_row) as writer:
+                writer.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+                writer.execute("UPDATE audit_chain_heads SET updated_at=CURRENT_TIMESTAMP WHERE chain_id='primary'")
+            self.assertEqual(store.connection.execute(stamp).fetchone(), before, "one snapshot per request")
+        with self.assertRaises(postgres_store.StorageError) as caught:
+            with postgres_store.transaction(read_only=True) as store:
+                store.connection.execute("UPDATE audit_chain_heads SET updated_at=CURRENT_TIMESTAMP")
+        self.assertEqual(caught.exception.sqlstate, "25006")
+        with postgres_store.transaction() as store:
+            self.assertEqual(store.connection.execute("SHOW transaction_isolation").fetchone()
+                             ["transaction_isolation"], "serializable", "a decision keeps its isolation")
+
+    def test_a_burst_of_reads_waits_for_the_one_connection(self):
+        postgres_store.close_pool()
+        requests = 16
+        together = threading.Barrier(requests)
+
+        def read(_):
+            together.wait(timeout=10)
+            with postgres_store.transaction(read_only=True) as store:
+                return store.audit_head() is not None
+
+        try:
+            with patch.dict(os.environ, {"ACP_DATABASE_POOL_MAX": "1"}), \
+                    ThreadPoolExecutor(max_workers=requests) as executor:
+                self.assertEqual(list(executor.map(read, range(requests))), [True] * requests)
+        finally:
+            postgres_store.close_pool()
+
+    def test_every_read_only_route_answers_without_writing(self):
+        bearer = {"Authorization": "Bearer synthetic-test-bearer",
+                  "X-ACP-Admin-Authorization": "Bearer synthetic-test-admin"}
+        routes = sorted(gateway.READ_ONLY_ROUTES) + [
+            "/internal/policies/none", "/internal/documents/policy"] + [
+            "/internal/security/" + tail for tail in (
+                "status", "summary", "events", "incidents", "incidents/none", "audit-chain",
+                "integrity?owner=synthetic&name=reads")]
+        server = ThreadingHTTPServer(("127.0.0.1", 0), gateway.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with patch.dict(os.environ, {"ACP_POLICY_ADMIN_TOKEN": "synthetic-test-admin"}):
+                for route in routes:
+                    request = Request(f"http://127.0.0.1:{server.server_port}{route}", headers=bearer)
+                    with self.subTest(route=route):
+                        try:
+                            with urlopen(request, timeout=10) as response:
+                                status, body = response.status, json.load(response)
+                        except HTTPError as refused:
+                            status, body = refused.code, json.load(refused)
+                        self.assertLess(status, 500, body)
+                        self.assertNotIn(status, (401, 403), body)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
 
     def test_signed_documents_cannot_be_rewritten_or_removed(self):
         for statement in ("UPDATE signed_documents SET written_by = 'x'", "DELETE FROM signed_documents",

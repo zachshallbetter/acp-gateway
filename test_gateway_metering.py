@@ -1509,7 +1509,7 @@ def test_a_posture_refresh_holds_no_transaction_while_it_reads_providers():
     state = {"open": False, "opened": 0}
 
     @contextmanager
-    def transaction():
+    def transaction(read_only=False):
         state["open"], state["opened"] = True, state["opened"] + 1
         try:
             yield None
@@ -1539,7 +1539,7 @@ def test_authorization_evidence_is_read_before_the_transaction_and_reused_inside
     state = {"open": False, "network": []}
 
     @contextmanager
-    def transaction():
+    def transaction(read_only=False):
         state["open"] = True
         try:
             yield None

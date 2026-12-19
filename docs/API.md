@@ -143,7 +143,7 @@ not `-f`, which throws it away).
 | `PROJECT_SNAPSHOT_INCOMPLETE` | 502 | GitHub stopped answering partway through a board snapshot. |
 | `TOKEN_UNAVAILABLE` | 502 | No installation token or personal token could be obtained for the owner. |
 | `SECURITY_STATE_FULL` | 503 | The containment store is at its row limit; existing rows stay readable and writable. |
-| `STATE_STORE_UNAVAILABLE` | 503 | The shared database is unavailable. |
+| `STATE_STORE_UNAVAILABLE` | 503 | The shared database is unavailable, or a decision still conflicted with other requests after its retries. Requests that only read never conflict; a burst waits up to 5 seconds for a connection. |
 | `NOT_FOUND` | 404 | No such route; the body lists the routes in `endpoints`. |
 | `NOT_CONTAINED` | 409 | Nothing to recover: the resource is not under containment. |
 | `CAPABILITY_INVALID` | 403 | The recovery capability was expired, revoked, consumed, or not signed by this deployment. |

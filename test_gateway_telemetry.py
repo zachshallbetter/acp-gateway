@@ -697,7 +697,7 @@ def test_a_stalled_client_is_cut_off_by_the_socket_timeout():
 def test_the_request_body_is_read_before_a_pool_slot_is_taken():
     entered = threading.Event()
     @contextlib.contextmanager
-    def transaction():
+    def transaction(read_only=False):
         entered.set()
         yield object()
     with patch.object(gateway.postgres_store, "enabled", return_value=True), \

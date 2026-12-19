@@ -7799,6 +7799,18 @@ class _RollbackRequest(Exception):
 # One request plus two retries of a conflict with a concurrent request (postgres_store.RETRYABLE_SQLSTATES).
 SERIALIZATION_ATTEMPTS = 3
 
+# GET routes that never write, so they run in a read-only transaction. A route missing here runs
+# SERIALIZABLE: /notice, project-context, enrollment and security-state can record events.
+READ_ONLY_ROUTES = frozenset({
+    "/internal/app-status", "/internal/client-status", "/internal/budget", "/internal/posture",
+    "/internal/policy", "/internal/coverage", "/internal/ci-results", "/internal/ci-jobs",
+    "/internal/ci-logs", "/internal/ci-runs"})
+READ_ONLY_PREFIXES = ("/internal/policies/", "/internal/documents/", "/internal/security/")
+
+
+def read_only_route(route):
+    return route in READ_ONLY_ROUTES or route.startswith(READ_ONLY_PREFIXES)
+
 
 class Handler(http.server.BaseHTTPRequestHandler):
     # Bounds every blocking read -- request line, headers, body -- so an idle or
@@ -7889,7 +7901,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 except GatewayError as exc:
                     self.reply(exc.status, exc.payload())
                     return
-            return self._with_database_transaction(self.do_GET)
+            return self._with_database_transaction(self.do_GET, read_only=read_only_route(route))
         self.admin = admin_authorized(self)
         try:
             refuse_runner(caller_for(self), route)
@@ -8330,17 +8342,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(code); self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload))); self.end_headers(); self.wfile.write(payload)
 
-    def _with_database_transaction(self, request_handler):
-        """Run one request in one serializable transaction. A request that failed unexpectedly keeps
-        nothing it wrote, and a conflict with a concurrent request (serialization, deadlock, lock timeout) is retried a bounded
-        number of times on the same buffered body before it is reported as unavailable."""
+    def _with_database_transaction(self, request_handler, read_only=False):
+        """Run one request in one transaction, serializable unless it only reads. A request that failed
+        unexpectedly keeps nothing it wrote, and a conflict with a concurrent request (serialization, deadlock,
+        lock timeout) is retried a bounded number of times on the same buffered body before it is reported as
+        unavailable."""
         buffered = self._raw_body
         for attempt in range(SERIALIZATION_ATTEMPTS):
             self._pending_reply, self._rollback, self._raw_body = None, None, buffered
             self._db_transaction_active = True
             retry = False
             try:
-                with postgres_store.transaction():
+                with postgres_store.transaction(read_only=read_only):
                     request_handler()
                     if self._rollback is not None:
                         raise _RollbackRequest()

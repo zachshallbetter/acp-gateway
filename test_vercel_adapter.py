@@ -63,7 +63,7 @@ class VercelAdapterTests(unittest.TestCase):
 
     def test_storage_failure_returns_structured_503_response(self):
         @contextmanager
-        def unavailable():
+        def unavailable(read_only=False):
             raise gateway.postgres_store.StorageError("synthetic test failure")
             yield None
 
@@ -158,7 +158,7 @@ class VercelAdapterTests(unittest.TestCase):
         attempts = {"opened": 0, "committed": 0}
 
         @contextmanager
-        def transaction():
+        def transaction(read_only=False):
             attempts["opened"] += 1
             yield None
             attempts["committed"] += 1
