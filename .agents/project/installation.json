@@ -1,7 +1,7 @@
 {
   "format": "3",
   "bootstrap": "formal-project-bootstrap",
-  "bootstrapVersion": "0.8.11",
+  "bootstrapVersion": "0.8.12",
   "projectId": "acp-gateway",
   "projectName": "ACP Gateway",
   "mode": "existing",
@@ -26,5 +26,9 @@
     ".agents/skills/github-projects/scripts/spawn.sh",
     ".agents/skills/github-projects/tests/test_acp_context.sh",
     ".gitignore"
-  ]
+  ],
+  "lastUpgrade": {
+    "fromVersion": "0.8.11",
+    "toVersion": "0.8.12"
+  }
 }
