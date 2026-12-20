@@ -251,7 +251,11 @@ def auto_enroll(owner, name, now=None, ledger=None):
         _ENROLL_SKIPPED[slug] = {"at": now, "why": why}
         return None, why
 
-    if owner_installation(owner) is None:
+    try:
+        installed = owner_installation(owner)
+    except Exception as exc:                                 # not remembered: the next request asks again
+        return None, f"GitHub did not list the ACP GitHub App's installations ({type(exc).__name__})"
+    if installed is None:
         return skip(f"the ACP GitHub App is not installed on {owner}")
     try:
         repo = repo_api(owner, f"/repos/{owner}/{name}")
@@ -960,7 +964,7 @@ def installations(refresh=False):
     while page <= 10:
         batch = app_api(f"/app/installations?per_page=100&page={page}")
         if not isinstance(batch, list):
-            break
+            raise ValueError("GitHub's installation list is not a list")    # never cached as "installed nowhere"
         found.extend(installation_entry(item) for item in batch)
         if len(batch) < 100:
             break
@@ -980,10 +984,9 @@ def known_owners():
 
 
 def owner_installation(owner):
-    try:
-        return next((e for e in installations() if e["login"].lower() == owner.lower()), None)
-    except Exception:
-        return None
+    """This App's installation on `owner`, or None when GitHub's list has none. Raises when the list can't be read:
+    a failed lookup is not a removal."""
+    return next((e for e in installations() if e["login"].lower() == owner.lower()), None)
 
 
 def installation_overrides():
@@ -1283,7 +1286,10 @@ def graphql_notes(errors):
 
 def missing_board(owner, project, errors):
     """Not-found is usually one of two things; say which, and how to fix it."""
-    entry = owner_installation(owner)
+    try:
+        entry = owner_installation(owner)
+    except Exception:                                        # advice inside another refusal; best effort
+        entry = None
     if entry and not entry["projects_read"]:
         user = entry["account_type"] == "User"
         return TargetError(403, "PROJECTS_PERMISSION_MISSING",
@@ -4055,13 +4061,16 @@ def authorize(request, verifier=None, admin=False, now=None, caller=None, provid
             return finish("AUTH_REQUIRED", "GITHUB_AUTH_REQUIRED",
                           "ACP needs GitHub authentication before it can verify this repository.",
                           auth=evidence.get("auth") or {"provider": "github", "method": "device_or_oauth"})
-        if reason == "GITHUB_INSTALLATION_REMOVED" or (known.get("installed") and not evidence.get("installed")):
+        if reason == "GITHUB_INSTALLATION_REMOVED" or (known.get("installed") and evidence.get("installed") is False):
             return finish("REVERIFY_REQUIRED", "GITHUB_INSTALLATION_REMOVED",
                           "ACP could previously verify this repository through GitHub and can no longer do so. "
                           "The policy still applies; protected actions are refused until verification returns.")
         if reason == "GITHUB_PERMISSION_MISSING":
             return finish("REVERIFY_REQUIRED", "GITHUB_PERMISSION_MISSING",
                           "ACP's GitHub credential can no longer read this repository.")
+        if reason == "SOURCE_UNVERIFIED":
+            return finish("REVERIFY_REQUIRED", "SOURCE_UNVERIFIED",
+                          f"ACP could not verify this repository just now: {evidence.get('error')}.")
         if known.get("verified_at"):
             return finish("REVERIFY_REQUIRED", "SOURCE_UNVERIFIED",
                           "Independent verification is unavailable for a repository ACP has verified before.")
@@ -5950,8 +5959,10 @@ def github_evidence(claim, context=None, policy=None, known=None):
     else:
         try:
             entry = owner_installation(owner)
-        except Exception:
-            entry = None
+        except Exception as exc:
+            found["error"] = f"GitHub did not list the App's installations ({type(exc).__name__})"
+            found["reason"] = "SOURCE_UNVERIFIED"
+            return found
         found["installed"] = bool(entry)
         if not entry:
             found["error"] = "the GitHub App is not installed on this owner"
@@ -7238,11 +7249,26 @@ def issue_spend_grant(body, now=None):
             "existing": not stored["created"]}
 
 
-def claim_ci_job(body, caller, now, ledger, mint=clone_token):
+CI_LANDED_LOOKUPS = 10  # GitHub reads one claim may spend on finding closed pull requests
+
+
+def commit_pull_states(owner, name, sha):
+    """The states of the pull requests GitHub associates with a commit."""
+    pulls = repo_api(owner, f"/repos/{owner}/{name}/commits/{sha}/pulls")
+    if not isinstance(pulls, list):
+        raise ValueError("GitHub's pull request list is not a list")
+    return [pull["state"] for pull in pulls]
+
+
+def claim_ci_job(body, caller, now, ledger, mint=clone_token, pull_states=commit_pull_states):
     """POST /internal/ci-jobs/claim: a runner takes the oldest job it can run (its labels, its tools, its
     repositories), with a lease of the gate's timeout plus a grace period. A runner whose credential says
     `clone: acp` also gets a clone token for that one repository, minted before the job is claimed: a job ACP
-    cannot give source for stays queued, and does not hold up the ones behind it."""
+    cannot give source for stays queued, and does not hold up the ones behind it.
+
+    A `pull_request` job nobody needs any more is closed instead of handed out: its gate has passed on that tree
+    since it was queued, or every pull request of its commit is closed. `pre_merge` and `release` jobs always run,
+    because a policy may accept only a runner's own result."""
     if not caller or caller.get("kind") != "runner":
         raise TargetError(403, "RUNNER_REQUIRED", "Only a runner credential claims CI jobs.",
                           remedy="The owner issues one: scripts/policy-admin.py caller NAME --kind runner --label linux.")
@@ -7256,13 +7282,26 @@ def claim_ci_job(body, caller, now, ledger, mint=clone_token):
     if ledger is None:
         raise TargetError(503, "REPORT_STORE_UNAVAILABLE", "This ACP deployment has no shared store.")
     ledger.ci_job_requeue_expired(now)
-    uncovered = {}
+    uncovered, lookups = {}, CI_LANDED_LOOKUPS
     for job in ledger.ci_job_candidates(labels):
         if not caller_covers(caller, job["resource_owner"], job["resource_name"]):
             continue
         if not set(job.get("requires") or []) <= tools:
             continue
         repository, clone = (job["resource_owner"], job["resource_name"]), None
+        if job["reason"] == "pull_request":
+            if ledger.ci_result_lookup(*repository, job["tree_sha"], job["gate_name"], job["toolchain_digest"]):
+                ledger.ci_job_drop(job["job_id"], "ALREADY_PASSED", now)
+                continue
+            if lookups:
+                lookups -= 1
+                try:
+                    states = pull_states(*repository, job["sha"])
+                except (GatewayError, OSError, ValueError, KeyError, TypeError):
+                    states, lookups = [], 0                  # GitHub can't say, so the job runs
+                if states and all(state == "closed" for state in states):
+                    ledger.ci_job_drop(job["job_id"], "PULL_REQUEST_CLOSED", now)
+                    continue
         if caller.get("clone") == "acp":
             if repository in uncovered:
                 continue

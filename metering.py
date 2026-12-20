@@ -1660,6 +1660,10 @@ def evaluate_local(action, claim, context, caller, limits, ledger, now, request_
 RESERVATION_MOVES = frozenset({("reserved", "submitted"), ("reserved", "released"), ("submitted", "released")})
 
 
+# Why a claim closed a queued job instead of handing it out; queuing the same commit and gate again reopens these.
+CI_JOB_UNNEEDED = ("ALREADY_PASSED", "PULL_REQUEST_CLOSED")
+
+
 class MemoryLedger:
     """The ledger contract, in process. The file backend has no shared ledger and does not use this;
     tests and single-process tools do."""
@@ -1698,7 +1702,8 @@ class MemoryLedger:
         return dict(rows[0]) if rows else None
 
     def ci_job_insert(self, job):
-        if job["job_id"] in self.ci_jobs:
+        old = self.ci_jobs.get(job["job_id"])
+        if old and not (old["state"] == "cancelled" and old["outcome"] in CI_JOB_UNNEEDED):
             return False
         self.ci_jobs[job["job_id"]] = dict(job)
         return True
@@ -1722,6 +1727,11 @@ class MemoryLedger:
             return False
         job.update(state="cancelled", outcome="CANCELLED", lease_until=None, updated_at=now)
         return True
+
+    def ci_job_drop(self, job_id, outcome, now):
+        job = self.ci_jobs.get(job_id)
+        if job and job["state"] == "queued":
+            job.update(state="cancelled", outcome=outcome, updated_at=now)
 
     def ci_job_requeue_expired(self, now, max_attempts=3):
         for job in self.ci_jobs.values():

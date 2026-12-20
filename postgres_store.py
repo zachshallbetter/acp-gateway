@@ -17,7 +17,7 @@ import threading
 
 import certifi
 from db_migrations import applied_history, classify
-from metering import RESERVATION_MOVES, reservation_spend
+from metering import CI_JOB_UNNEEDED, RESERVATION_MOVES, reservation_spend
 
 
 class StorageError(RuntimeError):
@@ -1105,14 +1105,18 @@ class PostgresStore:
         return out
 
     def ci_job_insert(self, job):
-        """Queue a job; False when the same repository, commit and gate is already queued (idempotent)."""
+        """Queue a job; False when the same repository, commit and gate is already queued (idempotent). A job a claim
+        closed as unneeded is queued afresh: a merge can require a runner's own result, or a pull request reopen."""
         values = [job[c] if c != "requires" else json.dumps(job[c]) for c in self._CI_JOB_COLUMNS]
         for column in ("lease_until", "created_at", "updated_at"):
             i = self._CI_JOB_COLUMNS.index(column)
             values[i] = _timestamp(values[i]) if values[i] is not None else None
         cursor = self.connection.execute(
             "INSERT INTO ci_jobs (" + ", ".join(self._CI_JOB_COLUMNS) + ") VALUES ("
-            + ", ".join(["%s"] * len(values)) + ") ON CONFLICT (job_id) DO NOTHING", values)
+            + ", ".join(["%s"] * len(values)) + ") ON CONFLICT (job_id) DO UPDATE SET "
+            + ", ".join(f"{c}=EXCLUDED.{c}" for c in self._CI_JOB_COLUMNS if c != "job_id")
+            + " WHERE ci_jobs.state='cancelled' AND ci_jobs.outcome = ANY(%s)",
+            (*values, list(CI_JOB_UNNEEDED)))
         return cursor.rowcount == 1
 
     def ci_job_get(self, job_id):
@@ -1131,6 +1135,12 @@ class PostgresStore:
         return self.connection.execute(
             "UPDATE ci_jobs SET state='cancelled', outcome='CANCELLED', lease_until=NULL, updated_at=%s "
             "WHERE job_id=%s AND state IN ('queued', 'claimed')", (_timestamp(now), job_id)).rowcount == 1
+
+    def ci_job_drop(self, job_id, outcome, now):
+        """Close a queued job nobody needs any more (CI_JOB_UNNEEDED)."""
+        self.connection.execute(
+            "UPDATE ci_jobs SET state='cancelled', outcome=%s, updated_at=%s WHERE job_id=%s AND state='queued'",
+            (outcome, _timestamp(now), job_id))
 
     def ci_job_requeue_expired(self, now, max_attempts=3):
         """Claimed jobs whose lease ran out go back to the queue, or fail after max_attempts."""

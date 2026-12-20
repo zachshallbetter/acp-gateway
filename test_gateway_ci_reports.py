@@ -37,6 +37,11 @@ class Posts:
 TREE = "f" * 40
 
 
+def claim_job(*args, **kwargs):
+    """A claim where GitHub lists no pull request for any commit."""
+    return gateway.claim_ci_job(*args, **{"pull_states": lambda *a: [], **kwargs})
+
+
 def report(payload, caller=LANE, ledger=None, head=SHA, post=None, tree=TREE):
     return gateway.report_ci(payload, caller, NOW, metering.MemoryLedger() if ledger is None else ledger,
                              lambda owner, name, ref: head, post or Posts(), lambda owner, name, sha: tree)
@@ -313,23 +318,95 @@ def test_a_gate_already_passed_on_the_tree_is_not_queued_and_a_newer_commit_supe
 def test_a_runner_claims_only_what_its_labels_tools_and_repositories_allow():
     ledger = metering.MemoryLedger()
     enqueue(ledger)
-    assert gateway.claim_ci_job({"labels": ["macos"], "tools": []}, MAC, NOW, ledger)["job"] is None, \
+    assert claim_job({"labels": ["macos"], "tools": []}, MAC, NOW, ledger)["job"] is None, \
         "the mac gate requires xcode"
-    mac = gateway.claim_ci_job({"labels": ["macos"], "tools": ["xcode"]}, MAC, NOW, ledger)["job"]
+    mac = claim_job({"labels": ["macos"], "tools": ["xcode"]}, MAC, NOW, ledger)["job"]
     assert mac["gate_name"] == "mac" and mac["tree_sha"] == TREE
-    linux = gateway.claim_ci_job({}, RUNNER, NOW, ledger)
+    linux = claim_job({}, RUNNER, NOW, ledger)
     assert linux["job"]["gate_name"] == "fast" and linux["lease_until"] == NOW + 20 * 60 + 300
-    assert gateway.claim_ci_job({}, RUNNER, NOW, ledger)["job"] is None, "nothing left for linux"
+    assert claim_job({}, RUNNER, NOW, ledger)["job"] is None, "nothing left for linux"
     for caller, body_, code in ((LANE, {}, "RUNNER_REQUIRED"), (RUNNER, {"labels": ["gpu"]}, "LABEL_NOT_PERMITTED")):
         try:
-            gateway.claim_ci_job(body_, caller, NOW, ledger)
+            claim_job(body_, caller, NOW, ledger)
         except gateway.TargetError as exc:
             assert exc.code == code, exc.code
         else:
             raise AssertionError(code)
     outsider = dict(RUNNER, id="other", repos=["Someone-Else/*"])
     enqueue(ledger, sha=SHA2, tree="e" * 40)
-    assert gateway.claim_ci_job({}, outsider, NOW, ledger)["job"] is None, "a runner sees only its repositories"
+    assert claim_job({}, outsider, NOW, ledger)["job"] is None, "a runner sees only its repositories"
+
+
+FAST_ONLY = {"formatVersion": 1, "gates": [CI_DOC["gates"][0]]}
+
+
+def claim_with(ledger, states):
+    """A linux claim where GitHub answers `states` for every commit's pull requests; returns (job, commits asked)."""
+    asked = []
+
+    def pull_states(owner, name, sha):
+        asked.append(sha)
+        if isinstance(states, Exception):
+            raise states
+        return states
+    return gateway.claim_ci_job({}, RUNNER, NOW, ledger, pull_states=pull_states)["job"], asked
+
+
+def outcomes(ledger):
+    return [(j["state"], j["outcome"]) for j in ledger.ci_jobs.values()]
+
+
+def test_a_gate_that_passed_after_it_was_queued_is_closed_not_run():
+    ledger = metering.MemoryLedger()
+    enqueue(ledger, doc=FAST_ONLY)
+    with env(**CHECKS):
+        fresh()
+        report(body(name="fast"), ledger=ledger)
+    assert claim_with(ledger, ["open"]) == (None, []), "GitHub is not asked about a gate that already passed"
+    assert outcomes(ledger) == [("cancelled", "ALREADY_PASSED")]
+
+    failed = metering.MemoryLedger()
+    enqueue(failed, doc=FAST_ONLY)
+    with env(**CHECKS):
+        fresh()
+        report(body(name="fast", exit_code=1), ledger=failed)
+    assert claim_with(failed, ["open"])[0], "a failure is not a pass"
+
+
+def test_a_commit_whose_pull_requests_are_all_closed_is_not_run():
+    for states, runs in ((["closed"], False), (["closed", "closed"], False), (["closed", "open"], True),
+                         (["open"], True), ([], True), (TimeoutError(), True), (ValueError("x"), True),
+                         (gateway.UpstreamError(502, "X", "x"), True)):
+        ledger = metering.MemoryLedger()
+        enqueue(ledger, doc=FAST_ONLY)
+        job, asked = claim_with(ledger, states)
+        assert (job is not None) is runs and asked == [SHA], (states, job)
+        assert outcomes(ledger) == ([("claimed", None)] if runs else [("cancelled", "PULL_REQUEST_CLOSED")]), states
+
+
+def test_a_merge_or_release_job_always_runs_and_a_closed_job_can_be_queued_again():
+    for reason in ("pre_merge", "release"):
+        ledger = metering.MemoryLedger()
+        enqueue(ledger, doc=FAST_ONLY)
+        assert claim_with(ledger, ["closed"])[0] is None
+        doc = {"formatVersion": 1, "gates": [dict(CI_DOC["gates"][0], when=[reason])]}
+        out = gateway.enqueue_ci_jobs(OWNER, REPO, "refs/heads/feature", SHA, reason, ledger,
+                                      lambda *a: doc, lambda *a: TREE, NOW + 1)
+        assert [j["gate"] for j in out["queued"]] == ["fast"], out
+        with env(**CHECKS):
+            fresh()
+            report(body(name="fast"), ledger=ledger)
+        job, asked = claim_with(ledger, ["closed"])
+        assert job and job["reason"] == reason and asked == [], (reason, job, asked)
+
+
+def test_one_claim_asks_github_a_bounded_number_of_times():
+    ledger = metering.MemoryLedger()
+    for n in range(gateway.CI_LANDED_LOOKUPS + 2):
+        gateway.enqueue_ci_jobs(OWNER, REPO, f"refs/heads/b{n}", f"{n:040x}", "pull_request", ledger,
+                                lambda *a: FAST_ONLY, lambda *a, n=n: f"{n:040x}", NOW + n)
+    job, asked = claim_with(ledger, ["closed"])
+    assert job and len(asked) == gateway.CI_LANDED_LOOKUPS, (job, len(asked))
 
 
 def test_an_expired_lease_requeues_the_job_and_a_third_loss_fails_it():
@@ -337,17 +414,17 @@ def test_an_expired_lease_requeues_the_job_and_a_third_loss_fails_it():
     enqueue(ledger, doc={"formatVersion": 1, "gates": [CI_DOC["gates"][0]]})
     now = NOW
     for attempt in range(3):
-        job = gateway.claim_ci_job({}, RUNNER, now, ledger)["job"]
+        job = claim_job({}, RUNNER, now, ledger)["job"]
         assert job is not None, attempt
         now += 20 * 60 + 301
-    assert gateway.claim_ci_job({}, RUNNER, now, ledger)["job"] is None
+    assert claim_job({}, RUNNER, now, ledger)["job"] is None
     assert next(iter(ledger.ci_jobs.values()))["outcome"] == "RUNNER_LOST"
 
 
 def test_a_runner_reports_its_claimed_job_and_the_result_is_marked_run():
     ledger = metering.MemoryLedger()
     enqueue(ledger)
-    job = gateway.claim_ci_job({}, RUNNER, NOW, ledger)["job"]
+    job = claim_job({}, RUNNER, NOW, ledger)["job"]
     payload = body(job_id=job["job_id"], exit_code=1)
     with env(**CHECKS):
         fresh()
@@ -382,14 +459,14 @@ def test_a_coordinator_cancels_stale_jobs_and_their_runner_is_refused_at_report(
     ledger = metering.MemoryLedger()
     enqueue(ledger)
     fast, mac = (next(j["job_id"] for j in ledger.ci_jobs.values() if j["gate_name"] == g) for g in ("fast", "mac"))
-    held = gateway.claim_ci_job({}, RUNNER, NOW, ledger)["job"]
+    held = claim_job({}, RUNNER, NOW, ledger)["job"]
     assert held["job_id"] == fast
     out = gateway.cancel_ci_jobs({"repository": {"owner": OWNER, "name": REPO}, "job_ids": [fast, mac, "0" * 64]},
                                  LANE, NOW, ledger)
     assert out["cancelled"] == sorted([fast, mac]) and out["unchanged"][0]["job_id"] == "0" * 64, out
     again = gateway.cancel_ci_jobs({"repository": {"owner": OWNER, "name": REPO}, "job_ids": [fast]}, LANE, NOW, ledger)
     assert again["unchanged"] == [{"job_id": fast, "why": "already cancelled"}], again
-    assert gateway.claim_ci_job({"labels": ["macos"], "tools": ["xcode"]}, MAC, NOW, ledger)["job"] is None
+    assert claim_job({"labels": ["macos"], "tools": ["xcode"]}, MAC, NOW, ledger)["job"] is None
     with env(**CHECKS):
         fresh()
         try:
@@ -418,7 +495,7 @@ def test_a_coordinator_cancels_stale_jobs_and_their_runner_is_refused_at_report(
 def test_a_runner_keeps_running_only_a_job_it_still_holds():
     ledger = metering.MemoryLedger()
     enqueue(ledger, doc={"formatVersion": 1, "gates": [CI_DOC["gates"][0]]})
-    job = gateway.claim_ci_job({}, RUNNER, NOW, ledger)["job"]
+    job = claim_job({}, RUNNER, NOW, ledger)["job"]
     assert gateway.ci_job_state({"job_id": job["job_id"]}, RUNNER, ledger)["run"] is True
     assert gateway.ci_job_state({"job_id": job["job_id"]}, dict(RUNNER, id="titan-2"), ledger)["run"] is False
     ledger.ci_job_requeue_expired(NOW + 20 * 60 + 301)
@@ -495,7 +572,7 @@ def test_a_claim_carries_a_read_only_token_for_its_one_repository_and_nothing_re
     before, errors = len(gateway.AUDIT), io.StringIO()
     with patch("gateway.installation_for", return_value="77"), contextlib.redirect_stderr(errors), \
             patch("gateway.app_api", side_effect=github_mint(sent=sent)):
-        out = gateway.claim_ci_job({}, CLONER, NOW, ledger)
+        out = claim_job({}, CLONER, NOW, ledger)
     assert sent == [("POST", "/app/installations/77/access_tokens",
                      {"repositories": [out["job"]["resource_name"]], "permissions": {"contents": "read"}})], sent
     assert out["clone"] == {"token": CLONE_TOKEN, "expires_at": "2026-12-18T13:00:00Z",
@@ -511,7 +588,7 @@ def test_a_runner_that_does_not_ask_gets_no_token():
     ledger = metering.MemoryLedger()
     enqueue(ledger)
     with patch("gateway.app_api", side_effect=AssertionError("GitHub must not be asked")):
-        out = gateway.claim_ci_job({}, RUNNER, NOW, ledger)
+        out = claim_job({}, RUNNER, NOW, ledger)
     assert out["job"] and "clone" not in out, out
 
 
@@ -520,7 +597,7 @@ def test_a_job_without_source_stays_queued_and_does_not_block_the_next_one():
         return HTTPError("https://api.github.com/x", code, "no", {}, io.BytesIO(b"{}"))
     ledger = metering.MemoryLedger()
     enqueue(ledger, doc={"formatVersion": 1, "gates": [CI_DOC["gates"][0]]})
-    claim = lambda: gateway.claim_ci_job({}, CLONER, NOW, ledger)  # noqa: E731
+    claim = lambda: claim_job({}, CLONER, NOW, ledger)  # noqa: E731
     state = lambda: [j["state"] for j in ledger.ci_jobs.values()]  # noqa: E731
     with patch("gateway.installation_for", return_value="77"), patch("gateway.install_url", return_value=None):
         for failure, code in ((http(422), "CLONE_NOT_COVERED"), (http(404), "CLONE_NOT_COVERED"),
@@ -541,7 +618,7 @@ def test_a_job_without_source_stays_queued_and_does_not_block_the_next_one():
             if name.lower() == REPO.lower():
                 raise gateway.TargetError(409, "CLONE_NOT_COVERED", "x")
             return {"token": CLONE_TOKEN, "expires_at": "later", "repository": f"{owner}/{name}"}
-        out = gateway.claim_ci_job({}, CLONER, NOW + 2, ledger, mint=mint)
+        out = claim_job({}, CLONER, NOW + 2, ledger, mint=mint)
         assert out["job"]["resource_name"] == "second", out
     assert sorted(state()) == ["claimed", "queued"]
 

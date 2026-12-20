@@ -713,9 +713,24 @@ class PostgresStoreTests(unittest.TestCase):
                 self.assertEqual(store.ci_job_get("3" * 64)["outcome"], "CANCELLED")
                 store.ci_job_requeue_expired(1_800_000_500.0)
                 self.assertEqual(store.ci_job_get("3" * 64)["state"], "cancelled", "a cancelled job is not requeued")
+                self.assertFalse(store.ci_job_insert(three), "an explicit cancel is not undone by queuing again")
+                store.ci_job_drop("2" * 64, "ALREADY_PASSED", 1_800_000_501.0)
+                self.assertEqual(store.ci_job_get("2" * 64)["state"], "done", "only a queued job is dropped")
+                four = {**base, "job_id": "4" * 64, "sha": "e" * 40, "gate_name": "fast", "ref": "refs/heads/landed"}
+                self.assertTrue(store.ci_job_insert(four))
+                store.ci_job_drop("4" * 64, "ALREADY_PASSED", 1_800_000_502.0)
+                dropped = store.ci_job_get("4" * 64)
+                self.assertEqual((dropped["state"], dropped["outcome"]), ("cancelled", "ALREADY_PASSED"))
+                self.assertTrue(store.ci_job_insert({**four, "reason": "pre_merge", "created_at": 1_800_000_503.0}))
+                again = store.ci_job_get("4" * 64)
+                self.assertEqual((again["state"], again["outcome"], again["reason"], again["requires"],
+                                  again["created_at"]), ("queued", None, "pre_merge", ["docker"], 1_800_000_503.0))
+                self.assertFalse(store.ci_job_insert(four), "a queued job is still queued once")
+                store.ci_job_cancel("4" * 64, 1_800_000_504.0)
                 listed = store.ci_jobs_list("Example-Org", "widget")
                 self.assertEqual({j["job_id"]: j["state"] for j in listed}, {"1" * 64: "cancelled", "2" * 64: "done",
-                                                                          "3" * 64: "cancelled"})
+                                                                          "3" * 64: "cancelled",
+                                                                          "4" * 64: "cancelled"})
         finally:
             with psycopg.connect(DSN) as connection:
                 connection.execute("DELETE FROM ci_jobs")

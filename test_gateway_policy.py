@@ -432,6 +432,26 @@ def test_losing_the_installation_asks_for_reverification():
     assert out["decision"] != "QUARANTINE"
 
 
+def test_a_failed_installation_lookup_is_not_reported_as_a_removal():
+    claim = request("git.remote.update")
+    slug = {"owner": OWNER, "name": REPO}
+    seen = {"installed": True, "verified_at": 1.0}
+    listed = [{"login": "someone-else"}]
+    for answer, reason, installed in (({"side_effect": TimeoutError()}, "SOURCE_UNVERIFIED", None),
+                                      ({"return_value": listed}, "GITHUB_INSTALLATION_REMOVED", False)):
+        with patch.object(gateway, "configured", return_value=True), patch.object(gateway, "installations", **answer):
+            found = gateway.github_evidence(slug, known=seen)
+        assert (found["reason"], found["installed"], found["available"]) == (reason, installed, False), found
+        for verified_before in (True, False):
+            fresh()
+            with env():
+                if verified_before:
+                    gateway.authorize(claim, verifier=verifier())
+                out = gateway.authorize(claim, verifier=lambda *a, **k: found)
+            assert (out["decision"], out["reason"]) == ("REVERIFY_REQUIRED", reason), out
+            assert ("reinstall" in out["remedy"]) is (reason == "GITHUB_INSTALLATION_REMOVED"), out["remedy"]
+
+
 def test_an_owner_never_verified_is_denied_not_reverified():
     fresh()
     with env():

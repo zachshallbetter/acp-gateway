@@ -43,7 +43,10 @@ ACP queues a project's gates (`.agents/project/ci.json`) as jobs for internal ru
 - **Claimed** by a runner (`POST /internal/ci-jobs/claim {labels, tools}`): the oldest job whose `runner` is one of
   the credential's labels, whose `requires` the runner's tools cover, in a repository the credential covers. The
   lease is the gate's timeout plus five minutes; an expired lease returns the job to the queue, and a third loss
-  fails it (`RUNNER_LOST`).
+  fails it (`RUNNER_LOST`). A `pull_request` job nobody needs any more is closed instead of handed out:
+  `ALREADY_PASSED` when its gate has passed on that tree since it was queued, `PULL_REQUEST_CLOSED` when GitHub
+  lists only closed or merged pull requests for its commit. If GitHub can't answer, the job runs. Queuing the same
+  commit again reopens it. `pre_merge` and `release` jobs always run.
 - **Cloned** with the runner's own Git access, or, for a credential issued with `--clone acp`, with the claim's
   `clone: {token, expires_at, repository}`: a GitHub App token that reads the contents of that one repository and
   expires within the hour (`https://x-access-token:TOKEN@github.com/OWNER/NAME.git`). ACP audits that it issued one
