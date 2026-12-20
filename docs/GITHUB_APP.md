@@ -25,8 +25,8 @@ grant that drifts from the definition is visible without opening GitHub.
 
 ## What it may do, and why
 
-Every permission is **read** except three. `checks` is **write** for one call: posting the
-`ACP local gate` check run for a CI result. `contents` and `pull_requests` are **write** for one
+Every permission is **read** except three. `checks` is **write** for two check
+runs: `ACP local gate` for a CI result and `ACP authorization: <branch>` for a verified capability. `contents` and `pull_requests` are **write** for one
 flow the owner starts: when the owner chooses Add for a repository in ACP Console, ACP commits the
 bootstrap installer's files to the `acp/bootstrap` branch and opens its pull request
 ([OPERATIONS.md](OPERATIONS.md#enrollment-offers)). The gateway writes nothing else to GitHub: board
@@ -43,7 +43,7 @@ that hasn't accepted the write permissions still works for everything else; Add 
 | `organization_projects` | read | ProjectsV2 boards owned by an organization | `project_context()`, `project_list()` |
 | `actions` | read | workflow runs per day for a governed repository — posture evidence that a build budget is being spent | `providers.github_runs_per_day()` |
 | `checks` | read | check runs on a branch head, by app — what one push sets off | `providers.github_check_runs()` |
-| `checks` | write | the `ACP local gate` check run on a reported or runner-run commit (#150, #158) | `gateway.post_ci_check()` |
+| `checks` | write | the `ACP local gate` check run on a reported or runner-run commit (#150, #158), and the `ACP authorization: <branch>` check run | `gateway.post_check_run()` |
 | `contents` | write | blobs, a tree, a commit and the `acp/bootstrap` ref for an adoption the owner chose | `gateway.open_adoption_pr()` |
 | `pull_requests` | write | the adoption's pull request, or the open one from an earlier attempt | `gateway.open_adoption_pr()` |
 | `contents` | read | the repositories an installation can see, and whether each carries `.agents/acp/VERSION` | `gateway.enrollment_listing()` |

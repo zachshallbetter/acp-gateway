@@ -908,7 +908,7 @@ PROJECT_PERMISSIONS = ("organization_projects", "projects")
 # What the App should hold -- and all it should hold. github-app/manifest.json is
 # the same set (test_github_app.py keeps the two equal); docs/GITHUB_APP.md says
 # which call needs which. Read-only on purpose, with one exception: checks is write so ACP can post the
-# `ACP local gate` check run for a CI result (#150). The gateway writes nothing else to GitHub.
+# `ACP local gate` check run for a CI result (#150) and the `ACP authorization` check run for a verified capability.
 APP_PERMISSIONS = {
     "metadata": "read",               # GET /repos/{o}/{n}: repository identity
     "contents": "write",              # notice file, git refs, compare (read); the bootstrap adoption branch (write)
@@ -916,7 +916,7 @@ APP_PERMISSIONS = {
     "pull_requests": "write",         # pull-request items on a board (read); the bootstrap adoption PR (write)
     "organization_projects": "read",  # ProjectsV2 on an organization
     "actions": "read",                # workflow runs per day: posture evidence for metered builds
-    "checks": "write",                # check runs on a branch head (read), and the ACP local gate result (write)
+    "checks": "write",                # check runs on a branch head (read), and ACP's own check runs (write)
 }
 _LEVEL = {"none": 0, "read": 1, "write": 2, "admin": 3}
 
@@ -7764,20 +7764,68 @@ def merge_ci_refusal(policy, owner, name, ref, sha, ledger, read_ci, tree_of, no
                             "head and report it, then merge again.", ci={"tree": tree, "missing": missing + wrong_source})
 
 
-def post_ci_check(row):
-    """Post one completed `ACP local gate` check run for a report with the ACP App's installation token for the
-    repository's owner (the App's one write permission, checks)."""
-    owner, name = row["resource_owner"], row["resource_name"]
+def post_check_run(owner, name, body):
+    """Create one check run with the ACP App's installation token for the repository's owner. Returns its id."""
     token = installation_token(owner)["token"]
+    request = Request(f"https://api.github.com/repos/{owner}/{name}/check-runs", method="POST",
+                      data=json.dumps(body).encode(),
+                      headers={"Authorization": "token " + token, "Accept": "application/vnd.github+json",
+                               "User-Agent": "acp-gateway", "Content-Type": "application/json"})
+    with urlopen(request, timeout=10) as response:
+        run = json.load(response)
+    if not isinstance(run.get("id"), int) or isinstance(run["id"], bool) or run["id"] <= 0:
+        raise ValueError("the check run response has no id")
+    return run["id"]
 
-    def call(path, auth, method="GET", body=None):
-        request = Request("https://api.github.com" + path, method=method,
-                          data=json.dumps(body).encode() if body is not None else None,
-                          headers={"Authorization": auth, "Accept": "application/vnd.github+json",
-                                   "User-Agent": "acp-gateway", "Content-Type": "application/json"})
-        with urlopen(request, timeout=10) as response:
-            return json.load(response)
 
+CAPABILITY_CHECK_PREFIX = "ACP authorization: "
+
+
+def capability_check(body, caller, post=None, now=None):
+    """POST /internal/capability-check: verify a protected-ref capability and post a passing check run for it.
+
+    The check names the branch and sits on the authorized commit, so a branch rule that requires it, from this App,
+    refuses a push ACP did not allow. Nothing is posted unless the capability is valid now."""
+    if not isinstance(body, dict) or set(body) != {"capability_token"}:
+        raise TargetError(400, "INVALID_REQUEST", "Send {\"capability_token\": \"...\"}.",
+                          remedy="No other field is accepted: the repository, branch and commit come from the capability.")
+    checked = verify_capability(body["capability_token"], now)
+    if not checked["valid"]:
+        raise TargetError(403, "CAPABILITY_REFUSED", f"The capability is not valid: {checked['reason']}.",
+                          remedy="Ask /internal/authorize for this exact update again and send the new capability at once.",
+                          capability_reason=checked["reason"])
+    capability = checked["capability"]
+    scope = capability.get("scope") or {}
+    ref, sha = scope.get("ref") or "", scope.get("new_sha") or ""
+    if (capability.get("kind") != "operation" or capability.get("operation") != "git.protected_ref.update"
+            or not ref.startswith("refs/heads/") or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha)):
+        raise TargetError(403, "CAPABILITY_REFUSED", "The capability does not authorize a branch update to one commit.",
+                          remedy="Send the capability from an ALLOW for git.protected_ref.update on a branch.",
+                          capability_reason="AUTHORIZED_ACTION_MISMATCH")
+    owner, _, name = capability["resource"].partition("/")
+    require_caller_covers(caller, owner, name)
+    if not configured():
+        raise TargetError(503, "CHECKS_UNAVAILABLE", "The ACP GitHub App is not configured, so no check can be posted.",
+                          remedy="The owner sets " + " and ".join(CHECKS_SETTINGS) + " on this deployment.")
+    check_name = CAPABILITY_CHECK_PREFIX + ref.removeprefix("refs/heads/")
+    summary = (f"ACP verified a capability for this exact update.\n\n- Branch: `{ref}`\n- Commit: `{sha}`\n"
+               f"- From: `{scope.get('old_sha')}`\n- Policy: {capability.get('policy_id')} "
+               f"version {capability.get('policy_version')}\n- Issued: {capability.get('issued_at')}")
+    try:
+        check_run_id = (post or post_check_run)(owner, name, {
+            "name": check_name, "head_sha": sha, "status": "completed", "conclusion": "success",
+            "external_id": capability["jti"], "output": {"title": "Authorized by ACP", "summary": summary}})
+    except (GatewayError, HTTPError, OSError, ValueError, KeyError) as exc:
+        raise UpstreamError(502, "CHECK_NOT_POSTED", f"GitHub refused or did not answer ({type(exc).__name__}).",
+                            remedy="Ask for the update again and retry. If it repeats, the owner checks that the ACP App "
+                                   "is installed on this repository with checks: write.") from None
+    return {"posted": True, "check_run_id": check_run_id, "check": check_name, "repository": f"{owner}/{name}",
+            "ref": ref, "sha": sha}
+
+
+def post_ci_check(row):
+    """Post one completed `ACP local gate` check run for a report on its exact commit."""
+    owner, name = row["resource_owner"], row["resource_name"]
     passed = row["exit_code"] == 0
     summary = ((f"Run by ACP's runner {row['caller_id']} for a job ACP queued on {row['sha'][:12]}.\n\n"
                 if row.get("source") == "run" else
@@ -7787,13 +7835,10 @@ def post_ci_check(row):
                f"- Duration: {row['duration_seconds']:.0f}s\n- Machine: {row['machine_id']}\n"
                f"- Log SHA-256: `{row['log_sha256']}`" + (f"\n- Register receipt: {row['receipt_id']}"
                                                          if row.get("receipt_id") else ""))
-    run = call(f"/repos/{owner}/{name}/check-runs", "token " + token, "POST",
-               {"name": CI_CHECK_NAME, "head_sha": row["sha"], "status": "completed",
-                "conclusion": "success" if passed else "failure", "external_id": row["record_key"],
-                "output": {"title": "Local gate passed" if passed else "Local gate failed", "summary": summary}})
-    if not isinstance(run.get("id"), int) or isinstance(run["id"], bool) or run["id"] <= 0:
-        raise ValueError("the check run response has no id")
-    return run["id"]
+    return post_check_run(owner, name, {
+        "name": CI_CHECK_NAME, "head_sha": row["sha"], "status": "completed",
+        "conclusion": "success" if passed else "failure", "external_id": row["record_key"],
+        "output": {"title": "Local gate passed" if passed else "Local gate failed", "summary": summary}})
 
 
 ENDPOINTS = {
@@ -7811,6 +7856,7 @@ ENDPOINTS = {
     "POST /internal/authorize": "authorization decision for one action against the governing policy",
     "POST /internal/dns/consume": "spend one DNS capability for the exact pending provider mutation",
     "POST /internal/verify-capability": "check a capability at the protected boundary",
+    "POST /internal/capability-check": "verify a protected-ref capability and post it as a check run on its commit",
     "POST /internal/recovery/complete": "report the outcome of an authorized recovery operation",
     "POST /internal/recover": "administrative containment and recovery (administrative credential)",
     "GET /internal/security-state?owner=&name=": "containment state of one resource (administrative credential)",
@@ -8235,7 +8281,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return integrity_view(owner, name)
             raise TargetError(404, "NOT_FOUND", f"No route {route}.", endpoints=ENDPOINTS)
         if route in ("/internal/authorize", "/internal/recover", "/internal/recovery/complete",
-                     "/internal/dns/consume", "/internal/verify-capability", "/internal/report", "/internal/ci-report",
+                     "/internal/dns/consume", "/internal/verify-capability", "/internal/capability-check", "/internal/report",
+                     "/internal/ci-report",
                      "/internal/ci-jobs/claim", "/internal/ci-jobs/enqueue", "/internal/ci-jobs/cancel",
                      "/internal/ci-jobs/state", "/internal/deploy",
                      "/internal/integrity/snapshot", "/internal/subagent/release", "/internal/budget/grant",
@@ -8350,6 +8397,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     raise TargetError(400, "INVALID_REQUEST", "Send {\"capability_token\": \"...\"}.",
                                       remedy="No other field is accepted.")
                 self.reply(200, verify_capability(body.get("capability_token")))
+                return
+            if route == "/internal/capability-check":
+                self.reply(200, capability_check(self.json_body(), caller_for(self)))
                 return
             if route == "/internal/recovery/complete":
                 self.reply(200, complete_recovery(self.json_body()))

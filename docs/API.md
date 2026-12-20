@@ -27,6 +27,7 @@ The public routes are rate limited per client address; see
 |---|---|
 | `POST /internal/authorize` | A decision for one action against the governing policy. See [AUTHORIZATION.md](AUTHORIZATION.md). |
 | `POST /internal/verify-capability` | Check a capability at the protected boundary. See [CONTAINMENT.md](CONTAINMENT.md#capabilities-and-revocation). |
+| `POST /internal/capability-check` | Verify a `git.protected_ref.update` capability and post `ACP authorization: <branch>` on its commit. See [CONTAINMENT.md](CONTAINMENT.md#requiring-a-capability-on-github). |
 | `POST /internal/report` | Submit telemetry. It records evidence and never authorizes. See [TELEMETRY.md](TELEMETRY.md). |
 | `POST /internal/integrity/snapshot` | Report observed workspace state against the protected manifest. See [INTEGRITY.md](INTEGRITY.md). |
 | `POST /internal/recovery/complete` | Report the outcome of an authorized recovery operation. |

@@ -136,6 +136,29 @@ It returns `valid` plus a reason: `EXPIRED`, `REVOKED`, `CONSUMED`,
 version is never decremented or reused, so a capability minted before an
 incident stays dead after it.
 
+## Requiring a capability on GitHub
+
+A branch can refuse any push ACP did not allow, whatever the agent does or skips:
+
+1. Install the ACP App on the repository with `checks: write`.
+2. In the branch's ruleset, require the status check `ACP authorization: <branch>` (for `main`,
+   `ACP authorization: main`) and choose the ACP App as its source, so no other app or token can supply it.
+   Block force pushes and deletions, and allow no bypass.
+3. Push with `scripts/ff-merge.py --post-check`, or do the same by hand: ask for `git.protected_ref.update`,
+   send the `capability_token` to `POST /internal/capability-check`, then push that commit.
+
+ACP posts the check only while the capability is valid, on the exact `new_sha` it names. An expired, revoked or
+altered capability, or one for another action, gets `403 CAPABILITY_REFUSED` and no check.
+
+What this does not cover:
+
+- A repository admin can change the ruleset, and a deploy credential can deploy without touching the branch.
+  Keep both away from agents.
+- The check stays on the commit. A capability expires within the hour at most, but GitHub keeps accepting that
+  commit on that branch afterwards, including after a containment that began once the check was posted.
+- It covers fast-forward pushes. Squash and rebase merges create a commit ACP has not seen, so use
+  `ff-merge.py` instead of the merge button.
+
 ## Local quarantine hardening
 
 A `QUARANTINE` response carries a `quarantine.local_configuration` payload for

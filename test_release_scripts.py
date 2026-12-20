@@ -125,6 +125,32 @@ class FFMergeTests(unittest.TestCase):
         context = asked.call_args.args[5]
         self.assertEqual(context, {**scope, "work_item": "owner/repo#1"})
 
+    def test_the_authorization_check_is_posted_before_the_push(self):
+        update = self.update()
+        scope = {k: update[k] for k in ("ref", "old_sha", "new_sha")}
+
+        def authorize(*args, on_capability):
+            on_capability("cap")
+            return allow("git.protected_ref.update", **scope)
+
+        def check(token, capability):
+            self.assertEqual((token, capability, self.repos.remote_main()), ("token", "cap", update["old_sha"]))
+            return {"posted": True}
+        with patch.object(acp_ops, "authorize", authorize), patch.object(acp_ops, "capability_check", check), \
+                patch("sys.stdout", io.StringIO()) as printed:
+            ff.merge(self.repos.clone, update, "token", "owner/repo#1", post_check=True)
+        self.assertEqual(self.repos.remote_main(), update["new_sha"])
+        self.assertNotIn("cap\"", printed.getvalue())
+
+    def test_a_check_that_cannot_be_posted_stops_the_push(self):
+        update = self.update()
+        scope = {k: update[k] for k in ("ref", "old_sha", "new_sha")}
+        with patch.object(acp_ops, "authorize", return_value=allow("git.protected_ref.update", **scope)), \
+                patch("sys.stdout", io.StringIO()):
+            with self.assertRaisesRegex(Stop, "nothing was pushed"):
+                ff.merge(self.repos.clone, update, "token", "owner/repo#1", post_check=True)
+        self.assertEqual(self.repos.remote_main(), update["old_sha"])
+
     def test_a_refusal_or_a_different_scope_leaves_the_ref_alone(self):
         update = self.update()
         refused = {"decision": "AUTH_REQUIRED", "reason": "OWNER_REQUIRED", "remedy": "ask the owner"}

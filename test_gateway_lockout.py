@@ -502,6 +502,89 @@ def test_the_capability_boundary_is_reachable_over_http():
         assert status == 400, body
 
 
+SHA = "d" * 40
+
+
+def ref_capability(now=900.0, action="git.protected_ref.update", ref="refs/heads/main", sha=SHA, kind="operation"):
+    body, token = gateway.build_capability(kind, {"actor_id": "a"}, {"owner": "Example-Org", "name": "widget"},
+                                           {"policy_id": "p", "version": 3}, action,
+                                           {"ref": ref, "old_sha": "c" * 40, "new_sha": sha}, now, [], ttl=60)
+    return token
+
+
+APP = {"ACP_GITHUB_APP_ID": "1", "ACP_GITHUB_PRIVATE_KEY": "unused"}
+ANY = {"kind": "shared", "id": "shared", "repos": None}
+
+
+def test_a_valid_capability_posts_one_check_on_the_exact_commit_and_branch():
+    fresh()
+    posted = []
+    with contained_env(**APP):
+        out = gateway.capability_check({"capability_token": ref_capability()}, ANY,
+                                       post=lambda *a: posted.append(a) or 41, now=901.0)
+    assert out == {"posted": True, "check_run_id": 41, "check": "ACP authorization: main",
+                   "repository": "example-org/widget", "ref": "refs/heads/main", "sha": SHA}, out
+    (owner, name, body), = posted
+    assert (owner, name, body["name"], body["head_sha"], body["conclusion"]) == \
+        ("example-org", "widget", "ACP authorization: main", SHA, "success"), posted
+
+
+def test_no_check_is_posted_for_a_capability_that_does_not_authorize_this_update():
+    fresh()
+    narrow = {"kind": "lane", "id": "l", "repos": ["example-org/other"]}
+    with contained_env(**APP):
+        good = ref_capability()
+        cases = [({"capability_token": good}, ANY, 2000.0, "EXPIRED"),
+                 ({"capability_token": good[:-1] + ("0" if good[-1] != "0" else "1")}, ANY, 901.0, "SIGNATURE_INVALID"),
+                 ({"capability_token": ref_capability(action="git.remote.update")}, ANY, 901.0, "AUTHORIZED_ACTION_MISMATCH"),
+                 ({"capability_token": ref_capability(ref="refs/tags/v1")}, ANY, 901.0, "AUTHORIZED_ACTION_MISMATCH"),
+                 ({"capability_token": ref_capability(sha="def456")}, ANY, 901.0, "AUTHORIZED_ACTION_MISMATCH"),
+                 ({"capability_token": good}, narrow, 901.0, None),
+                 ({"capability_token": good, "sha": "e" * 40}, ANY, 901.0, None)]
+        for body, caller, now, reason in cases:
+            try:
+                gateway.capability_check(body, caller, post=lambda *a: (_ for _ in ()).throw(AssertionError("posted")),
+                                         now=now)
+            except gateway.TargetError as exc:
+                assert exc.status in (400, 403) and (reason is None or reason in repr(exc.__dict__)), (reason, exc.__dict__)
+            else:
+                raise AssertionError((reason, "was accepted"))
+
+
+def test_a_capability_revoked_by_containment_posts_no_check():
+    fresh()
+    with contained_env(**APP):
+        token = ref_capability()
+        with patch.object(gateway, "security_version", return_value=1):
+            try:
+                gateway.capability_check({"capability_token": token}, ANY, post=lambda *a: 1, now=901.0)
+            except gateway.TargetError as exc:
+                assert "REVOKED" in repr(exc.__dict__), exc.__dict__
+            else:
+                raise AssertionError("a revoked capability posted a check")
+
+
+def test_a_github_failure_posting_the_check_is_reported_not_claimed():
+    fresh()
+
+    def down(*a):
+        raise OSError("timed out")
+    with contained_env(**APP):
+        try:
+            gateway.capability_check({"capability_token": ref_capability()}, ANY, post=down, now=901.0)
+        except gateway.UpstreamError as exc:
+            assert exc.status == 502, exc.__dict__
+        else:
+            raise AssertionError("a failed post was reported as posted")
+
+
+def test_the_capability_check_is_reachable_over_http():
+    fresh()
+    with contained_env(), Served() as served:
+        status, body = served.post({"capability_token": "nonsense"}, path="/internal/capability-check")
+    assert status == 403 and body["error"] == "CAPABILITY_REFUSED" and body["remedy"], body
+
+
 # ---- containment state, and the store itself -------------------------------
 def test_administrative_status_and_the_state_endpoint_need_the_admin_credential():
     fresh()

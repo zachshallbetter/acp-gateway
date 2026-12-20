@@ -79,8 +79,9 @@ can take itself, or the one owner action that unblocks it.
 
 - **It is not in the push path.** ACP decides; it does not proxy git. A client
   that never asks can still push with the credentials it holds. Enforcement
-  comes from a cooperating client, or from a check outside the agent (branch
-  protection, a server-side hook, a deploy gate that verifies an ACP capability).
+  comes from a cooperating client, or from a check outside the agent. On GitHub, a
+  branch can [require ACP's authorization check](docs/CONTAINMENT.md#requiring-a-capability-on-github);
+  deploys have no such gate yet.
 - **It never repairs.** Containment freezes protected actions; it never
   force-pushes, deletes or rewrites anything to "fix" a violation.
 - **It does not change provider settings.** Billing, spend caps and build

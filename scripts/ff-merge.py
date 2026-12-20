@@ -2,7 +2,7 @@
 """Fast-forward a protected branch to a reviewed revision under an exact ACP ALLOW.
 
     scripts/ff-merge.py --work-item OWNER/NAME#N [--rev REV] [--ref refs/heads/main]
-                        [--remote origin] [--token-account ACP_GATEWAY_TOKEN] [--dry-run]
+                        [--remote origin] [--token-account ACP_GATEWAY_TOKEN] [--post-check] [--dry-run]
 
 REV (default HEAD) must already be on GitHub as the tip of a branch, usually its pull request's,
 and must descend from the remote's current REF. The script asks ACP for a
@@ -48,16 +48,25 @@ def plan(checkout: Path, remote: str, ref: str, rev: str) -> dict:
     return {"owner": owner, "name": name, "remote": remote, "ref": ref, "old_sha": old, "new_sha": new}
 
 
-def merge(checkout: Path, update: dict, token: str, work_item: str) -> dict:
-    """Ask ACP for this exact update and push it at once. Returns the decision."""
+def merge(checkout: Path, update: dict, token: str, work_item: str, post_check: bool = False) -> dict:
+    """Ask ACP for this exact update and push it at once. Returns the decision.
+
+    With post_check, ACP first posts the branch's authorization check on the commit, which a branch that
+    requires the check needs before GitHub accepts the push."""
+    capability: list[str] = []
     context = {"ref": update["ref"], "old_sha": update["old_sha"], "new_sha": update["new_sha"],
                "work_item": work_item}
     decision = acp_ops.authorize(token, update["owner"], update["name"], "git.protected_ref.update",
                                  update["new_sha"], context, f"fast-forward {update['ref']} for {work_item}",
-                                 AGENT_ID)
+                                 AGENT_ID, on_capability=capability.append)
     print(json.dumps({"step": "authorize", **decision}))
     acp_ops.require_allow(decision, "git.protected_ref.update", ref=update["ref"],
                           old_sha=update["old_sha"], new_sha=update["new_sha"])
+    if post_check:
+        if not capability:
+            raise Stop("ACP allowed the update but issued no capability (no signing key is configured), so the "
+                       "authorization check cannot be posted; nothing was pushed")
+        print(json.dumps({"step": "check", **acp_ops.capability_check(token, capability[0])}))
     push = acp_ops.run("git", "push", "--porcelain", update["remote"], f"{update['new_sha']}:{update['ref']}",
                        cwd=checkout)
     if push.returncode != 0:
@@ -73,6 +82,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ref", default="refs/heads/main")
     parser.add_argument("--remote", default="origin")
     parser.add_argument("--token-account", default="ACP_GATEWAY_TOKEN")
+    parser.add_argument("--post-check", action="store_true",
+                        help="post ACP's authorization check on the commit first, for a branch that requires it")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     checkout = Path.cwd()
@@ -82,7 +93,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.dry_run:
             return 0
         print(json.dumps({"step": "harness", "allowed_by": acp_ops.harness_gate(update["name"])}))
-        merge(checkout, update, acp_ops.bearer(args.token_account), args.work_item)
+        merge(checkout, update, acp_ops.bearer(args.token_account), args.work_item, args.post_check)
     except Stop as exc:
         print(f"ff-merge: {exc}", file=sys.stderr)
         return 1

@@ -287,4 +287,5 @@ changes nothing. `--skip-railway` releases to Vercel only.
 `scripts/ff-merge.py --work-item OWNER/NAME#N [--rev REV]` is the merge step on its own,
 for any governed repository whose `main` ACP guards: it refuses a revision that
 is not published or not a fast-forward, asks ACP for the exact update, and
-pushes it at once, never with `--force`.
+pushes it at once, never with `--force`. `--post-check` posts ACP's authorization check on the
+commit first, for a branch that [requires it](CONTAINMENT.md#requiring-a-capability-on-github).

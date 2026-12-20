@@ -118,8 +118,9 @@ def harness_gate(repo_name: str) -> str:
 
 
 def authorize(token: str, owner: str, name: str, action: str, head_sha: str, context: dict, summary: str,
-              agent_id: str) -> dict:
-    """One POST /internal/authorize. Returns the decision fields worth printing (never a token)."""
+              agent_id: str, on_capability=None) -> dict:
+    """One POST /internal/authorize. Returns the decision fields worth printing (never a token).
+    `on_capability` receives the capability token, for a caller that must present it."""
     body = {"action": action, "agent_id": agent_id,
             "repository_claim": {"owner": owner, "name": name,
                                  "remote_url": f"https://github.com/{owner}/{name}.git", "head_sha": head_sha},
@@ -141,17 +142,18 @@ def authorize(token: str, owner: str, name: str, action: str, head_sha: str, con
                    f"{detail.get('remedy', '')}".rstrip())
     except (urllib.error.URLError, TimeoutError, ValueError) as exc:
         raise Stop(f"ACP could not be reached ({type(exc).__name__}); nothing was changed")
+    if on_capability is not None and decision.get("capability_token"):
+        on_capability(decision["capability_token"])
     return {key: decision.get(key) for key in DECISION_FIELDS}
 
 
-def deploy(token: str, owner: str, name: str, sha: str, target: str, reason: str) -> dict:
-    """One POST /internal/deploy: ACP decides the build and creates the Vercel deployment. Returns its answer."""
-    body = {"repository": {"owner": owner, "name": name}, "sha": sha, "target": target, "reason": reason}
-    request = urllib.request.Request(GATEWAY + "/internal/deploy", data=json.dumps(body).encode(),
+def _post(token: str, route: str, body: dict, timeout: float, purpose: str) -> dict:
+    """One authenticated POST to ACP. Returns its answer; a refusal or an outage is a Stop naming the remedy."""
+    request = urllib.request.Request(GATEWAY + route, data=json.dumps(body).encode(),
                                      headers={"Authorization": "Bearer " + token,
                                               "Content-Type": "application/json"})
     try:
-        with urlopen(request, timeout=90) as response:
+        with urlopen(request, timeout=timeout) as response:
             return json.load(response)
     except urllib.error.HTTPError as exc:
         try:
@@ -161,7 +163,19 @@ def deploy(token: str, owner: str, name: str, sha: str, target: str, reason: str
         raise Stop(f"ACP answered {exc.code} {detail.get('error', '')}: {detail.get('detail', '')} "
                    f"{detail.get('remedy', '')}".rstrip())
     except (urllib.error.URLError, TimeoutError, ValueError) as exc:
-        raise Stop(f"ACP could not be reached ({type(exc).__name__}) to start the build")
+        raise Stop(f"ACP could not be reached ({type(exc).__name__}) {purpose}")
+
+
+def capability_check(token: str, capability: str) -> dict:
+    """One POST /internal/capability-check: ACP posts the branch's authorization check on the allowed commit."""
+    return _post(token, "/internal/capability-check", {"capability_token": capability}, 30,
+                 "to post the authorization check")
+
+
+def deploy(token: str, owner: str, name: str, sha: str, target: str, reason: str) -> dict:
+    """One POST /internal/deploy: ACP decides the build and creates the Vercel deployment. Returns its answer."""
+    body = {"repository": {"owner": owner, "name": name}, "sha": sha, "target": target, "reason": reason}
+    return _post(token, "/internal/deploy", body, 90, "to start the build")
 
 
 def require_allow(decision: dict, action: str, **exact: str) -> None:
