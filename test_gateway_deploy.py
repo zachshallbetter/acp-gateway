@@ -45,7 +45,29 @@ class Vercel:
         return dict(MADE)
 
 
-def deploy(payload, caller, vercel, provide=None, ledger=None, projects=None, environments=(), config=None):
+class Gate:
+    """The project's ACP check on Vercel: `check` is the definition, `passed` the deployments already approved."""
+
+    def __init__(self, check=None, passed=(), fail=None):
+        self.check, self.passed, self.fail, self.sent = check, set(passed), fail, []
+
+    def definition(self, project_id, team_id=None):
+        if isinstance(self.check, Exception):
+            raise self.check
+        return self.check
+
+    def run(self, deployment_id, check_id, team_id=None):
+        return {"id": "run_1", "passed": deployment_id in self.passed}
+
+    def approve(self, deployment_id, check_id, external_id, team_id=None):
+        if self.fail:
+            raise self.fail
+        self.sent.append((deployment_id, check_id))
+        return "run_1"
+
+
+def deploy(payload, caller, vercel, provide=None, ledger=None, projects=None, environments=(), config=None, gate=None):
+    gate = gate or Gate()
     ledger = ledger if ledger is not None else metering.MemoryLedger()
     projects = projects or {"prj_widget": PROJECT}
     with patch.object(providers, "github_json_file", lambda *a, **k: config), \
@@ -54,6 +76,9 @@ def deploy(payload, caller, vercel, provide=None, ledger=None, projects=None, en
             patch.object(providers, "vercel_custom_environments", lambda pid, team_id=None: list(environments)), \
             patch.object(providers, "vercel_find_deployment", vercel.find), \
             patch.object(providers, "vercel_create_deployment", vercel.create), \
+            patch.object(providers, "vercel_deploy_check", gate.definition), \
+            patch.object(providers, "vercel_check_run", gate.run), \
+            patch.object(providers, "vercel_pass_check", gate.approve), \
             patch.object(gateway, "github_evidence", verifier()), \
             patch.object(gateway, "provider_evidence", provide or evidence()):
         return gateway.request_deploy(payload, caller, now=NOW, ledger=ledger), ledger
@@ -520,6 +545,99 @@ def test_not_metered_names_the_linked_project_and_the_signing_key():
             exc = refused(lambda: deploy(body(), LANE, Vercel()), 409, "PROVIDER_NOT_METERED")
         assert exc.remedy.count("ACP_POLICY_SIGNING_KEY=pistachio://ACP_POLICY_SIGNING_KEY pistachio run") == 1 \
             and "must be set" not in exc.remedy, "a command that supplies the key says nothing more"
+
+
+# ---- production held until ACP approves it (#252) ---------------------------
+CHECK = {"id": "chk_1", "problem": None}
+PRODUCTION = body(target="production", ref=None)
+HELD = {"deployment_id": "dpl_held", "url": "https://widget-held.vercel.app", "state": "READY", "inspector_url": None}
+
+
+def unmerged(action, policy_body, claim, context):
+    return {**evidence()(action, policy_body, claim, context),
+            "release": {"sha": SHA, "branch": "main", "merged": False, "checks": {"failed": [], "pending": []},
+                        "production": []}}
+
+
+def test_an_allowed_production_deploy_passes_the_check_on_that_deployment():
+    with env():
+        fresh()
+        gate = Gate(CHECK)
+        out, _ = deploy(PRODUCTION, COORDINATOR, Vercel(), gate=gate)
+    assert gate.sent == [("dpl_new", "chk_1")], gate.sent
+    assert out["deployments"][0]["authorization"] == {"state": "approved", "check_run_id": "run_1"}, out
+
+
+def test_a_held_deployment_acp_did_not_make_is_released_only_by_a_full_decision_and_not_rebuilt():
+    with env():
+        fresh()
+        gate, vercel = Gate(CHECK), Vercel(live=HELD)
+        refusal, _ = deploy(PRODUCTION, COORDINATOR, vercel, provide=unmerged, gate=gate)
+        lane, _ = deploy(PRODUCTION, LANE, vercel, gate=gate)
+        assert gate.sent == [], "a refused deploy passed the check"
+        out, _ = deploy(PRODUCTION, COORDINATOR, vercel, gate=gate)
+    assert refusal["reason"] == "NOT_ON_PRODUCTION_BRANCH" and lane["reason"] == "OWNER_REQUIRED", (refusal, lane)
+    assert refusal["deployments"][0]["authorization"]["state"] == "held", refusal
+    assert out["decision"] == "ALLOW" and gate.sent == [("dpl_held", "chk_1")] and vercel.created == [], out
+    assert out["deployments"][0]["authorization"]["state"] == "approved", out
+
+
+def test_an_approved_deployment_is_returned_without_deciding_again():
+    with env():
+        fresh()
+        gate = Gate(CHECK, passed=["dpl_held"])
+        out, ledger = deploy(PRODUCTION, COORDINATOR, Vercel(live=HELD), gate=gate)
+    assert out["reason"] == "ALREADY_DEPLOYED" and gate.sent == [], out
+    assert out["deployments"][0]["authorization"]["state"] == "approved", out
+    assert ledger.ledger_count(metering.budget_day(NOW), ["hosted_build"]) == 0
+
+
+def test_a_capability_that_no_longer_verifies_leaves_the_deployment_held():
+    for reason in ("REVOKED", "CAPABILITY_SIGNING_UNCONFIGURED"):
+        with env(), patch.object(gateway, "verify_capability", lambda *a: {"valid": False, "reason": reason}):
+            fresh()
+            gate = Gate(CHECK)
+            out, _ = deploy(PRODUCTION, COORDINATOR, Vercel(), gate=gate)
+        assert gate.sent == [] and out["deployments"][0]["authorization"]["state"] == "held", out
+        assert reason in out["deployments"][0]["authorization"]["detail"], out
+    other = {"operation": "hosted_build", "resource": f"{OWNER}/{REPO}".lower(), "jti": "j",
+             "scope": {"trigger": "acp_deploy", "ref": "refs/heads/main", "new_sha": "e" * 40}}
+    with env(), patch.object(gateway, "verify_capability", lambda *a: {"valid": True, "capability": other}):
+        fresh()
+        gate = Gate(CHECK)
+        out, _ = deploy(PRODUCTION, COORDINATOR, Vercel(), gate=gate)
+    assert gate.sent == [] and "AUTHORIZED_ACTION_MISMATCH" in out["deployments"][0]["authorization"]["detail"], out
+
+
+def test_a_check_vercel_did_not_record_is_reported_held_not_approved():
+    with env():
+        fresh()
+        gate = Gate(CHECK, fail=providers.ProviderError("vercel", "UNAVAILABLE", "HTTP 500"))
+        out, _ = deploy(PRODUCTION, COORDINATOR, Vercel(), gate=gate)
+    held = out["deployments"][0]["authorization"]
+    assert out["decision"] == "ALLOW" and held["state"] == "held" and "HTTP 500" in held["detail"] and held["remedy"], out
+
+
+def test_an_unusable_or_unreadable_check_is_never_passed_and_never_stops_the_build():
+    for check in ({"id": "chk_1", "problem": "its source is GitHub, which Vercel matches by name only"},
+                  providers.ProviderError("vercel", "UNAVAILABLE", "HTTP 403")):
+        with env():
+            fresh()
+            gate, vercel = Gate(check), Vercel()
+            out, _ = deploy(PRODUCTION, COORDINATOR, vercel, gate=gate)
+        assert len(vercel.created) == 1 and gate.sent == [], out
+        assert out["deployments"][0]["authorization"]["state"] == "unknown", out
+
+
+def test_a_preview_or_a_project_without_the_check_is_unchanged():
+    with env():
+        fresh()
+        gate = Gate(CHECK)
+        preview, _ = deploy(body(), LANE, Vercel(), gate=gate)
+        fresh()
+        plain, _ = deploy(PRODUCTION, COORDINATOR, Vercel(), gate=Gate())
+    assert gate.sent == [] and "authorization" not in preview["deployments"][0], preview
+    assert "authorization" not in plain["deployments"][0], plain
 
 
 if __name__ == "__main__":

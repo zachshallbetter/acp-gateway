@@ -63,7 +63,7 @@ database once a deployment has one; the matching variables only seed it. See
 | `ACP_DATABASE_POOL_MAX` | no | Database connections per instance: default 1 on Vercel (at most 2) and 2 elsewhere (at most 4). |
 | `ACP_DATABASE_TIMEOUT_SECONDS` | no | Seconds to wait for a pooled connection or to connect, 1 to 15, default 5. |
 | `ACP_CALLERS` | no | Signed per-caller credentials: lane and coordinator token hashes, each scoped to repositories. Unset and not stored: every caller is the shared bearer. Seeds the database like `ACP_POLICY`. |
-| `ACP_VERCEL_TOKEN` | for Vercel evidence | Vercel token ACP reads projects and deployments with. Only GETs are sent. |
+| `ACP_VERCEL_TOKEN` | for Vercel evidence | Vercel token ACP reads projects and deployments with, creates deployments for `POST /internal/deploy`, and passes the `ACP authorization` check on the production ones it approved. |
 | `ACP_VERCEL_TEAM_ID` | no | Default Vercel team. A policy's `metered.providers.vercel.team_id` names the team its projects belong to and takes precedence, so projects in several teams can be metered. The token must reach every such team. |
 | `ACP_RAILWAY_TOKEN` | for Railway evidence | Railway token for the fixed read-only project and usage-limit queries. |
 | `ACP_GRANT_COMMAND_PREFIX` | no | How refusals that a grant would clear tell agents to run `scripts/policy-admin.py`. Defaults to `.venv/bin/python scripts/policy-admin.py`. |
@@ -123,4 +123,4 @@ old and new both work is not supported today. Multi-tenant hosting, where one de
 must not act as each other, needs per-person identity; this token model does not provide it.
 
 Metered builds also need a signed budget policy (`scripts/policy-admin.py budget-policy`) and the
-read-only provider tokens (`ACP_VERCEL_TOKEN`, `ACP_RAILWAY_TOKEN`).
+provider tokens (`ACP_VERCEL_TOKEN`, `ACP_RAILWAY_TOKEN`).

@@ -159,6 +159,38 @@ What this does not cover:
 - It covers fast-forward pushes. Squash and rebase merges create a commit ACP has not seen, so use
   `ff-merge.py` instead of the merge button.
 
+## Requiring approval of a production deployment
+
+A Vercel project can hold every production deployment until ACP approves it, however the deployment was started:
+
+1. Meter the project in the repository's policy, and keep automatic aliasing of production on in Vercel.
+2. The owner adds one check to the project, named exactly `ACP authorization`:
+
+   ```bash
+   vercel api "/v2/projects/<project id>/checks?teamId=<team id>" -X POST \
+     -F name="ACP authorization" -F requires=none -F blocks=deployment-alias
+   ```
+
+   It applies to production only, and Vercel keeps the production domains on the previous deployment until it
+   passes. Do not choose GitHub as its source: Vercel matches those by name, so another token could supply one.
+3. Deploy with `POST /internal/deploy` (`target: production`). ACP makes its usual decision (a coordinator, a merged
+   commit, green CI, not older than production, within budget), verifies the capability it issued, and passes the
+   check on that one deployment.
+
+A deployment something else started stays held. Asking `POST /internal/deploy` for the same commit decides on it and,
+when allowed, releases it without building again; it counts as one hosted build. Each deployment in the answer
+carries `authorization.state`: `approved`, `held`, or `unknown` when ACP could not read the check or the check would
+not protect the project, with the reason.
+
+What this does not cover:
+
+- Anyone who can deploy to the project in Vercel can force a promotion, roll back, or change the check. Keep Vercel
+  credentials away from agents.
+- The check stays passed on that deployment, including after a containment that begins later.
+- The deployment's own URL works while it is held; only the production domains wait. Previews are not held.
+- The build has already run, and been paid for, when Vercel holds a deployment ACP did not start. Keep
+  `git.deploymentEnabled: false` as well.
+
 ## Local quarantine hardening
 
 A `QUARANTINE` response carries a `quarantine.local_configuration` payload for

@@ -64,8 +64,9 @@ class _RefuseRedirect(HTTPRedirectHandler):
 _OPENER = build_opener(_RefuseRedirect)
 
 
-def _fetch(provider, url, token, body=None):
-    """One bounded HTTPS call to an allowlisted host. Returns parsed JSON."""
+def _fetch(provider, url, token, body=None, method=None):
+    """One bounded HTTPS call to an allowlisted host. Returns parsed JSON. A call with a body is a POST unless
+    `method` says otherwise."""
     parts = urlsplit(url)
     if parts.scheme != "https" or parts.hostname not in ALLOWED_HOSTS:
         raise ProviderError(provider, "UNAVAILABLE", "host is not allowlisted")
@@ -80,7 +81,7 @@ def _fetch(provider, url, token, body=None):
         headers["Content-Type"] = "application/json"
     if parts.hostname == "api.github.com":
         headers["Accept"] = "application/vnd.github+json"
-    request = Request(url, data=data, method="POST" if data is not None else "GET", headers=headers)
+    request = Request(url, data=data, method=method or ("POST" if data is not None else "GET"), headers=headers)
     try:
         with _OPENER.open(request, timeout=TIMEOUT_SECONDS) as response:
             raw = response.read(MAX_RESPONSE_BYTES + 1)
@@ -275,10 +276,12 @@ def vercel_deployment_sha(id_or_url, team_id=None, fetch=_fetch):
 
 def vercel_production_sha(project_id, team_id=None, fetch=_fetch):
     """The commit the project's current production deployment was built from, or None when there is none or it
-    came from a folder upload (GET /v6/deployments, newest READY production deployment). Never cached."""
+    came from a folder upload (GET /v6/deployments, newest READY production deployment). One Vercel holds back
+    (STAGED: never served production, such as one a check blocks) is not what production runs. Never cached."""
     raw = fetch("vercel", _vercel_url("/v6/deployments", team_id, projectId=project_id, target="production",
-                                      state="READY", limit=1), _vercel_token(team_id))
-    rows = _need("vercel", raw, "deployments", list, "deployments")
+                                      state="READY", limit=20), _vercel_token(team_id))
+    rows = [r for r in _need("vercel", raw, "deployments", list, "deployments")
+            if _need("vercel", r, "readySubstate", str, "deployments[]", optional=True) != "STAGED"]
     return _deployment_sha(rows[0], "deployments[]") if rows else None
 
 
@@ -399,6 +402,67 @@ def vercel_create_deployment(project, sha, branch, target, team_id=None, fetch=_
     if why:
         raise DeploymentOutOfScope(made, why)
     return made
+
+
+# The Vercel check that holds a production deployment until ACP approves it (#252).
+DEPLOY_CHECK_NAME = "ACP authorization"
+
+
+def vercel_deploy_check(project_id, team_id=None, fetch=_fetch):
+    """The project's ACP check (GET /v2/projects/{id}/checks): {"id", "problem"}, or None when it has none.
+
+    `problem` says why the check would not hold a deployment for ACP, or could be passed by someone else. Vercel
+    matches a check sourced from GitHub by its name, so any token that can set a commit status could supply it.
+    Never cached."""
+    raw = fetch("vercel", _vercel_url(f"/v2/projects/{quote(project_id, safe='')}/checks", team_id),
+                _vercel_token(team_id))
+    named = [c for c in _need("vercel", raw, "checks", list, "checks")
+             if _need("vercel", c, "name", str, "checks[]") == DEPLOY_CHECK_NAME
+             and not _need("vercel", c, "deletedAt", (int, float), "checks[]", optional=True)]
+    if not named:
+        return None
+    check, problem = named[0], None
+    targets = _need("vercel", check, "targets", list, "checks[]")
+    if len(named) > 1:
+        problem = f"the project has {len(named)} checks with this name"
+    elif _need("vercel", check, "sourceKind", str, "checks[]") == "git-provider":
+        problem = "its source is GitHub, which Vercel matches by name only"
+    elif _need("vercel", check, "blocks", str, "checks[]") != "deployment-alias":
+        problem = f"it blocks {check['blocks']}, not deployment-alias"
+    elif "production" not in targets and "all" not in targets:
+        problem = "it does not apply to production"
+    return {"id": _need("vercel", check, "id", str, "checks[]"), "problem": problem}
+
+
+def vercel_check_run(deployment_id, check_id, team_id=None, fetch=_fetch):
+    """This deployment's newest run of one check as {"id", "passed"}, or None (GET .../check-runs). Never cached."""
+    raw = fetch("vercel", _vercel_url(f"/v2/deployments/{quote(deployment_id, safe='')}/check-runs", team_id),
+                _vercel_token(team_id))
+    runs = [r for r in _need("vercel", raw, "runs", list, "check-runs")
+            if _need("vercel", r, "checkId", str, "runs[]", optional=True) == check_id]
+    if not runs:
+        return None
+    run = max(runs, key=lambda r: _need("vercel", r, "createdAt", (int, float), "runs[]"))
+    return {"id": _need("vercel", run, "id", str, "runs[]"),
+            "passed": run.get("status") == "completed" and run.get("conclusion") == "succeeded"}
+
+
+def vercel_pass_check(deployment_id, check_id, external_id, team_id=None, fetch=_fetch):
+    """Complete this deployment's run of one check as succeeded, creating the run when Vercel has not. Returns its
+    id only once Vercel's answer says it succeeded."""
+    runs = f"/v2/deployments/{quote(deployment_id, safe='')}/check-runs"
+    run = vercel_check_run(deployment_id, check_id, team_id, fetch)
+    if run is None:
+        made = fetch("vercel", _vercel_url(runs, team_id), _vercel_token(team_id), body={"checkId": check_id})
+        run = {"id": _need("vercel", made, "id", str, "check-run"), "passed": False}
+    if run["passed"]:
+        return run["id"]
+    done = fetch("vercel", _vercel_url(f"{runs}/{quote(run['id'], safe='')}", team_id), _vercel_token(team_id),
+                 body={"status": "completed", "conclusion": "succeeded", "externalId": external_id,
+                       "conclusionText": "Authorized by ACP"}, method="PATCH")
+    if (done.get("id"), done.get("status"), done.get("conclusion")) != (run["id"], "completed", "succeeded"):
+        raise ProviderError("vercel", "DIVERGED", "Vercel did not record the check run as succeeded")
+    return run["id"]
 
 
 def vercel_deployments_per_day(project_id, days=7, now=None, fetch=_fetch, team_id=None):

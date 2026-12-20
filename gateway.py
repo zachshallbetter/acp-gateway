@@ -6983,7 +6983,8 @@ def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
         if spend.get("answer"):
             return {**spend["answer"], "target": target, "sha": sha, "deployments": found}
         found += spend["submitted"]
-    if len(found) == len(projects):
+    gates = _deploy_gates(projects, found, team) if target == "production" else {}
+    if len(found) == len(projects) and not any(d.get("authorization", {}).get("state") == "held" for d in found):
         return {"decision": "ALLOW", "reason": "ALREADY_SUBMITTED" if (spend or {}).get("submitted")
                 else "ALREADY_DEPLOYED", "target": target, "sha": sha, "deployments": found}
     bounds = {pid: item["bound"] for pid, item in (spend or {}).get("items", {}).items()}
@@ -7061,7 +7062,78 @@ def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
         deployments.append({"project": project["name"], "project_id": project["id"], "existing": False, **made,
                             **({"spend_reserved_usd_cents": metering.cents(bounds[project["id"]]["micro_usd"])}
                                if key else {})})
+    _release_deployments(gates, deployments, decision, owner, name, ref, sha, team, now, transaction)
     return {**decision, "target": target, "sha": sha, "deployments": deployments}
+
+
+# ------------------------------------------------------------------ production deploy gate (#252)
+
+def _held(detail):
+    return {"state": "held", "detail": detail,
+            "remedy": "Ask for this deploy again with the same commit: ACP decides again and releases the deployment "
+                      "Vercel already has, without building it again."}
+
+
+def _deploy_gates(projects, found, team):
+    """The ACP check of each project that has one, as {project_id: check id}, and on each deployment in `found`
+    whether that check already passed. A check ACP cannot read or use never stops a build: Vercel holds the
+    deployment, and the answer says why."""
+    gates = {}
+    existing = {d["project_id"]: d for d in found}
+    for project in projects:
+        deployment = existing.get(project["id"])
+        try:
+            check = providers.vercel_deploy_check(project["id"], team)
+            if check is None:
+                continue
+            gates[project["id"]] = check
+            if deployment and not check["problem"]:
+                run = providers.vercel_check_run(deployment["deployment_id"], check["id"], team)
+                deployment["authorization"] = {"state": "approved", "check_run_id": run["id"]} \
+                    if run and run["passed"] else _held("Vercel holds this deployment until ACP approves it.")
+        except providers.ProviderError as exc:
+            gates[project["id"]] = {"id": None, "problem": f"ACP could not read it ({exc.kind}: {exc.detail})"}
+        if deployment and gates[project["id"]]["problem"]:
+            deployment["authorization"] = _unusable_gate(gates[project["id"]])
+    return gates
+
+
+def _unusable_gate(gate):
+    return {"state": "unknown", "detail": f"ACP did not use the project's `{providers.DEPLOY_CHECK_NAME}` check: "
+                                          f"{gate['problem']}.",
+            "remedy": "The owner corrects the check in Vercel (docs/CONTAINMENT.md, Requiring approval of a "
+                      "production deployment), then this deploy is asked for again."}
+
+
+def _release_deployments(gates, deployments, decision, owner, name, ref, sha, team, now, transaction):
+    """Pass the ACP check on each deployment this decision covers, once the capability it issued verifies. Anything
+    else leaves the deployment held: it exists, so the answer reports it rather than failing the request."""
+    waiting = [d for d in deployments if d["project_id"] in gates
+               and d.get("authorization", {}).get("state") != "approved"]
+    if not waiting:
+        return
+    with transaction():
+        checked = verify_capability(decision.get("capability_token"), now)
+    capability = checked.get("capability") or {}
+    scope = capability.get("scope") or {}
+    refused = None if checked["valid"] else checked["reason"]
+    if not refused and (capability.get("operation"), capability.get("resource"), scope.get("trigger"),
+                        scope.get("ref"), scope.get("new_sha")) != \
+            ("hosted_build", f"{owner}/{name}".lower(), "acp_deploy", ref, sha):
+        refused = "AUTHORIZED_ACTION_MISMATCH"
+    for deployment in waiting:
+        gate = gates[deployment["project_id"]]
+        if gate["problem"]:
+            deployment["authorization"] = _unusable_gate(gate)
+        elif refused:
+            deployment["authorization"] = _held(f"ACP's capability for this deploy is not valid: {refused}.")
+        else:
+            try:
+                run_id = providers.vercel_pass_check(deployment["deployment_id"], gate["id"], capability["jti"], team)
+                deployment["authorization"] = {"state": "approved", "check_run_id": run_id}
+            except providers.ProviderError as exc:
+                deployment["authorization"] = _held(f"ACP allowed this deploy, but Vercel did not record the check "
+                                                    f"({exc.kind}: {exc.detail}).")
 
 
 # ------------------------------------------------------------------ dollar cap on ACP deploys (#215)

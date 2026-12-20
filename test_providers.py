@@ -90,7 +90,7 @@ class Fake:
     def __init__(self, routes):
         self.routes, self.calls = routes, []
 
-    def __call__(self, provider, url, token, body=None):
+    def __call__(self, provider, url, token, body=None, method=None):
         assert token, "a provider call was made without a credential"
         self.calls.append((provider, url, body["query"].split("(")[0].split()[-1] if body else None))
         for needle, response in self.routes.items():
@@ -1008,6 +1008,75 @@ def test_a_production_cli_deploy_reads_where_its_commit_stands_against_productio
             seen = production_deploy(release_routes("identical", GREEN, order=order))
             assert seen["release"]["production"] == [{"project_id": "prj_widget", "sha": PRODUCTION_SHA,
                                                       "order": order}], seen["release"]
+
+
+def test_a_deployment_vercel_holds_back_is_not_what_production_runs():
+    rows = [{"uid": "dpl_held", "readySubstate": "STAGED", "meta": {"githubCommitSha": "9" * 40}},
+            {"uid": "dpl_live", "readySubstate": "PROMOTED", "meta": {"githubCommitSha": PRODUCTION_SHA}}]
+    with creds():
+        assert providers.vercel_production_sha("prj_widget", None, Fake({"/v6/": {"deployments": rows}})) == PRODUCTION_SHA
+        assert providers.vercel_production_sha("prj_widget", None, Fake({"/v6/": {"deployments": rows[:1]}})) is None
+
+
+# ---- the ACP check on a production deployment (#252) -----------------------
+CHECK = {"id": "chk_1", "name": "ACP authorization", "sourceKind": "webhook", "blocks": "deployment-alias",
+         "targets": ["production"]}
+
+
+def test_the_projects_acp_check_is_found_and_one_that_would_not_protect_it_is_named():
+    def read(*checks):
+        return providers.vercel_deploy_check("prj_widget", "team_a", Fake({"/v2/projects/prj_widget/checks": {
+            "checks": list(checks), "availableNativeChecks": []}}))
+    with creds():
+        assert read(CHECK) == {"id": "chk_1", "problem": None}
+        assert read({**CHECK, "targets": ["all"]})["problem"] is None
+        assert read() is None and read({**CHECK, "name": "lint"}) is None and read({**CHECK, "deletedAt": 5}) is None
+        for change, word in (({"sourceKind": "git-provider"}, "GitHub"), ({"blocks": "none"}, "blocks none"),
+                             ({"targets": ["preview"]}, "production")):
+            assert word in read({**CHECK, **change})["problem"], change
+        assert "2 checks" in read(CHECK, {**CHECK, "id": "chk_2"})["problem"]
+
+
+class Runs:
+    """Vercel's check runs of one deployment: GET lists, POST creates, PATCH completes."""
+
+    def __init__(self, runs=(), patched=None):
+        self.runs, self.patched, self.sent = list(runs), patched or {}, []
+
+    def __call__(self, provider, url, token, body=None, method=None):
+        path = url.split("?")[0].removeprefix("https://api.vercel.com/v2/deployments/dpl_1/check-runs")
+        self.sent.append((method or ("POST" if body is not None else "GET"), path, body))
+        if method == "PATCH":
+            return {"id": path.lstrip("/"), **{k: body[k] for k in ("status", "conclusion")}, **self.patched}
+        return {"id": "run_new", "checkId": body["checkId"]} if body else {"runs": self.runs}
+
+
+def test_passing_the_check_completes_this_deployments_run_and_creates_a_missing_one():
+    waiting = {"id": "run_1", "checkId": "chk_1", "createdAt": 1, "status": "queued"}
+    other = {"id": "run_x", "checkId": "chk_other", "createdAt": 9, "status": "completed", "conclusion": "succeeded"}
+    done = {**waiting, "status": "completed", "conclusion": "succeeded"}
+    with creds():
+        seen = Runs([waiting, other])
+        assert providers.vercel_pass_check("dpl_1", "chk_1", "jti", None, seen) == "run_1"
+        assert [c[:2] for c in seen.sent] == [("GET", ""), ("PATCH", "/run_1")] and \
+            seen.sent[1][2]["conclusion"] == "succeeded" and seen.sent[1][2]["externalId"] == "jti", seen.sent
+        seen = Runs([other])
+        assert providers.vercel_pass_check("dpl_1", "chk_1", "jti", None, seen) == "run_new"
+        assert [c[0] for c in seen.sent] == ["GET", "POST", "PATCH"], seen.sent
+        seen = Runs([done])
+        assert providers.vercel_pass_check("dpl_1", "chk_1", "jti", None, seen) == "run_1" and len(seen.sent) == 1
+        assert providers.vercel_check_run("dpl_1", "chk_1", None, Runs([done, {**waiting, "id": "run_2",
+               "createdAt": 2}])) == {"id": "run_2", "passed": False}, "a newer run replaces an older pass"
+
+
+def test_a_check_run_vercel_does_not_confirm_is_not_reported_as_passed():
+    with creds():
+        try:
+            providers.vercel_pass_check("dpl_1", "chk_1", "jti", None, Runs(patched={"conclusion": "timeout"}))
+        except providers.ProviderError as exc:
+            assert exc.kind == "DIVERGED", exc.kind
+        else:
+            raise AssertionError("an unconfirmed check was reported as passed")
 
 
 def test_a_redeploy_ships_the_named_deployments_commit_not_the_checkout():
