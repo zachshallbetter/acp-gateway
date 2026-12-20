@@ -205,7 +205,7 @@ NORMAL` is distinct from containment or an administrator-only recovery.
 | --- | --- | --- |
 | `MISSING_REF_CONTEXT` | Supply the listed `missing` fields. For creation, confirm the ref is absent and use the zero `old_sha`; retain the exact action, ref, and target revision. | Requesting agent |
 | `STALE_REF_STATE` | Re-read the exact remote ref and reconcile its observed revision before requesting authorization again. Never overwrite a ref that appeared during creation. | Requesting agent |
-| `FAST_FORWARD_UNVERIFIED` | Verify the remote ref and target. Creation additionally requires the target to be on the default branch. Make one corrected request; if evidence remains unavailable, hand its `request_id` and ref/SHA pair to the ACP operator. | Requesting agent, then ACP operator |
+| `FAST_FORWARD_UNVERIFIED` | Verify the remote ref and target. Creation additionally requires the target to be on the default branch. For an annotated tag, `new_sha` is the tag object's id: publish that object to `refs/acp/<id>` first, under its own `git.remote.update`, and ACP checks the commit it names. Make one corrected request; if evidence remains unavailable, hand its `request_id` and ref/SHA pair to the ACP operator. | Requesting agent, then ACP operator |
 | `REVISION_NOT_PUBLISHED` | Independently check the target; publish a local candidate only through a separately authorized branch push, then request the original protected effect again. | Requesting agent |
 | `RECOVERY_AUTHORIZATION_REQUIRED` | Give the owner the `policy-admin.py recover` command in the remedy, then request again with the ID it prints. | Owner |
 

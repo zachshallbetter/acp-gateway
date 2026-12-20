@@ -4144,7 +4144,9 @@ def authorize(request, verifier=None, admin=False, now=None, caller=None, provid
                           expected_ref=context["ref"], expected_revision=context["new_sha"],
                           remedy="Requesting agent: read the exact remote ref and verify new_sha on GitHub. "
                           "For creation, confirm absence, keep the zero old_sha, and verify new_sha is on "
-                          "the default branch; for an update, supply the current remote old_sha. Request "
+                          "the default branch; for an annotated tag, first publish the tag object to "
+                          "refs/acp/<its id> under its own git.remote.update, so ACP can read the commit it "
+                          "names; for an update, supply the current remote old_sha. Request "
                           "authorization once after those checks. If verification still fails, give the "
                           "ACP operator this request_id and the ref/SHA pair to inspect provider access. "
                           "Local E0/E1 work may continue; the protected effect still needs a fresh ALLOW.")
@@ -5935,6 +5937,18 @@ GITHUB_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,100}")
 NEW_REF_SHA = "0" * 40  # the old_sha git reports for a ref that does not exist yet
 
 
+def annotated_tag_commit(owner, name, ref, sha):
+    """The commit the annotated tag object `sha` names, read from GitHub. Raises ValueError unless the object is the
+    tag `ref` creates and it names a commit."""
+    tag = repo_api(owner, f"/repos/{owner}/{name}/git/tags/{sha}")
+    target = tag.get("object") or {}
+    if tag.get("sha") != sha or f"refs/tags/{tag.get('tag')}" != ref:
+        raise ValueError(f"the tag object is not the one {ref} names")
+    if target.get("type") != "commit" or not metering.FULL_SHA.match(target.get("sha") or ""):
+        raise ValueError("the tag object does not name a commit")
+    return target["sha"]
+
+
 def github_evidence(claim, context=None, policy=None, known=None):
     """Independently confirm a repository claim, read-only and best effort.
 
@@ -6005,16 +6019,28 @@ def github_evidence(claim, context=None, policy=None, known=None):
         # Creating a ref replaces no history, so it counts as a fast-forward only when the ref does not
         # exist yet and new_sha is already on the default branch; anything else stays elevated.
         if ref_absent and found["repository"]["default_branch"]:
-            try:
+            def on_default_branch(commit):
                 compared = repo_api(owner, f"/repos/{owner}/{name}/compare/"
-                                           f"{found['repository']['default_branch']}...{context['new_sha']}"
+                                           f"{found['repository']['default_branch']}...{commit}"
                                            f"{providers.COMPARE_STATUS_ONLY}")
-                found["fast_forward"] = compared.get("status") in ("behind", "identical")
+                return compared.get("status") in ("behind", "identical")
+            try:
+                try:
+                    found["fast_forward"] = on_default_branch(context["new_sha"])
+                except HTTPError as exc:
+                    if exc.code != 404 or not ref.startswith("refs/tags/"):
+                        raise
+                    # GitHub compares commits only, so an annotated tag is checked by the commit it names.
+                    found["fast_forward"] = on_default_branch(
+                        annotated_tag_commit(owner, name, ref, context["new_sha"]))
                 found["ref_created"] = True
             except HTTPError as exc:
                 found["fast_forward"] = None
                 if exc.code == 404:
                     found["error"] = "GitHub returned HTTP 404 for the default-branch comparison; target publication is unverified"
+            except ValueError as exc:
+                found["fast_forward"] = None
+                found["error"] = str(exc)[:200]
             except Exception:
                 found["fast_forward"] = None
         else:

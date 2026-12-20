@@ -320,6 +320,8 @@ def creation_api(ref_exists=False, status="behind", compare_code=None):
             if compare_code:
                 raise HTTPError(path, compare_code, "error", {}, None)
             return {"status": status}
+        if "/git/tags/" in path:
+            raise HTTPError(path, 404, "Not Found", {}, None)
         return {"owner": {"login": OWNER}, "name": REPO, "default_branch": "main"}
     return api, calls
 
@@ -366,6 +368,51 @@ def test_a_new_ref_with_a_failed_comparison_does_not_claim_the_target_is_unpubli
     found = creation_evidence(api)
     assert found["fast_forward"] is None and "fast_forward_unknown" not in found, found
     assert "default-branch comparison" in found["error"], found
+
+
+def test_an_annotated_tag_is_verified_by_the_commit_github_says_it_names():
+    from urllib.error import HTTPError
+    tag, commit = "a" * 40, "c" * 40
+    context = {"ref": "refs/tags/v1.0.0", "old_sha": gateway.NEW_REF_SHA, "new_sha": tag}
+    good = {"sha": tag, "tag": "v1.0.0", "object": {"type": "commit", "sha": commit}}
+
+    def evidence(tag_object, status="behind", ref=context["ref"]):
+        def api(owner, path):
+            if f"/compare/main...{commit}" in path:
+                return {"status": status}
+            if path.endswith(f"/git/tags/{tag}") and tag_object is not None:
+                return tag_object
+            if any(part in path for part in ("/git/ref/", "/compare/", "/git/tags/")):
+                raise HTTPError(path, 404, "Not Found", {}, None)
+            return {"owner": {"login": OWNER}, "name": REPO, "default_branch": "main"}
+        with env(**{gateway.owner_env_name(OWNER): "token"}), patch.object(gateway, "repo_api", api):
+            return {**gateway.github_evidence({"owner": OWNER, "name": REPO}, dict(context, ref=ref)),
+                    "notice_sha256": NOTICE}
+
+    def decide(found):
+        fresh()
+        with env():
+            return gateway.authorize(request("git.protected_ref.update", context=dict(context)),
+                                     verifier=lambda *_: found)
+
+    out = decide(evidence(good))
+    assert out["decision"] == "ALLOW", out
+    assert out["authorized_action"] == {"action": "git.protected_ref.update", **context}, "bound to the tag object"
+
+    for status in ("ahead", "diverged"):
+        out = decide(evidence(good, status=status))
+        assert (out["decision"], out["reason"]) == ("DENY", "RECOVERY_AUTHORIZATION_REQUIRED"), (status, out)
+
+    for bad in (None, {**good, "tag": "v2.0.0"}, {**good, "sha": "b" * 40},
+                {**good, "object": {"type": "tag", "sha": commit}}, {**good, "object": {"type": "tree", "sha": commit}},
+                {**good, "object": {"type": "commit", "sha": "main"}}, {"sha": tag, "tag": "v1.0.0"}):
+        found = evidence(bad)
+        assert found["fast_forward"] is None and found["error"], (bad, found)
+        out = decide(found)
+        assert (out["decision"], out["reason"]) == ("REVERIFY_REQUIRED", "FAST_FORWARD_UNVERIFIED"), (bad, out)
+        assert "refs/acp/" in out["remedy"] and "capability_token" not in out, out
+
+    assert evidence(good, ref="refs/heads/v1.0.0")["fast_forward"] is None, "only a tag ref may name a tag object"
 
 
 def test_missing_ref_context_names_fields_and_preserves_the_creation_path():
