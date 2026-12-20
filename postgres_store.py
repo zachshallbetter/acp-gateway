@@ -1186,6 +1186,29 @@ class PostgresStore:
             (owner.lower(), name.lower(), tree_sha, gate_name, toolchain_digest)).fetchone()
         return None if row is None else {**row, "created_at": _epoch(row["created_at"])}
 
+    _RELEASE_DEPLOYMENT_COLUMNS = ("deployment_id", "project_id", "resource_owner", "resource_name", "tag", "sha",
+                                   "manifest_sha256", "archive_sha256", "request_id", "caller_kind", "caller_id",
+                                   "created_at")
+
+    def release_deployment_insert(self, row):
+        """Record a deployment ACP made from a release it checked (#258). Append-only, one row per deployment."""
+        values = [_timestamp(row[c]) if c == "created_at" else row[c] for c in self._RELEASE_DEPLOYMENT_COLUMNS]
+        self.connection.execute(
+            "INSERT INTO release_deployments (" + ", ".join(self._RELEASE_DEPLOYMENT_COLUMNS) + ") VALUES ("
+            + ", ".join(["%s"] * len(values)) + ")", values)
+
+    def release_deployment_get(self, deployment_id):
+        return self._ci_report_row(self.connection.execute(
+            "SELECT " + ", ".join(self._RELEASE_DEPLOYMENT_COLUMNS) + " FROM release_deployments "
+            "WHERE deployment_id=%s", (deployment_id,)).fetchone())
+
+    def release_deployments_list(self, project_id, limit=100):
+        """A project's uploaded releases, newest first."""
+        rows = self.connection.execute(
+            "SELECT " + ", ".join(self._RELEASE_DEPLOYMENT_COLUMNS) + " FROM release_deployments WHERE project_id=%s "
+            "ORDER BY created_at DESC, deployment_id LIMIT %s", (project_id, limit)).fetchall()
+        return [self._ci_report_row(r) for r in rows]
+
     _CI_SET_ASIDE_COLUMNS = ("record_key", "resource_owner", "resource_name", "reason", "caller_kind", "caller_id",
                              "created_at")
 

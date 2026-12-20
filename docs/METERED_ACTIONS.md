@@ -525,6 +525,47 @@ claims, `acp_deploy` names the branch ACP itself deploys, so it is production on
 a lane can ask for a preview, and production needs a coordinator and a merged commit with green CI.
 `/internal/authorize` refuses `acp_deploy` (counting a deployment nothing creates would spend budget).
 
+### Published releases
+
+A project that publishes ready-built releases can ship one without a build (#258). It takes two requests, each with
+its own decision on `production.deploy`:
+
+1. `POST /internal/deploy/release` uploads the release. ACP reads it from GitHub and creates a production deployment
+   with no production traffic. Test it at its own URL.
+2. `POST /internal/deploy/promote` moves production traffic to that deployment. `rollback: true` moves it back to an
+   earlier one.
+
+It is off until the owner lists the project: `policy-admin.py meter OWNER/NAME --vercel PRJ --vercel-release PRJ
+--apply` (`metered.providers.vercel.release_project_ids`, each also in `project_ids`). Turn it on only when every ACP
+host runs a version with this feature: an older one refuses the whole policy. The policy must also list
+`production.deploy`. Only the repository's coordinator or the owner may ask.
+
+The GitHub release holds exactly one `manifest.json` and one `.tar.gz`, and is neither a draft nor a pre-release.
+The manifest is `{"format": 1, "version", "commit", "files": {"<path>": "sha256:<hex>"}}`; other keys are the
+project's own. `output/` holds what `vercel build --prod --standalone` wrote. ACP uploads nothing unless:
+
+- the tag, `sha` and the manifest name the same commit, and the tag and manifest the same version;
+- the manifest's sha256 is the `manifest_sha256` in the request;
+- every file in the archive is in the manifest with that hash, and none is missing or extra;
+- the commit is merged into the production branch and its CI passed.
+
+Limits: 64 MiB packed, 192 MiB unpacked, 5000 files, regular files only, and 10 uploads per project and UTC day.
+Uploads do not count as hosted builds or against the dollar cap. Vercel still runs a short step to unpack each one,
+which it may bill.
+
+What this does not cover:
+
+- ACP proves the files are the ones the release names, not that they were built from the commit. Anyone who can
+  publish a release on the repository chooses its files. Signed releases would close that.
+- Vercel fixes a deployment's environment variables when it creates it. A promotion or a rollback brings back the
+  values from that moment.
+- Neither request touches a database. Check that the older version still works with the current schema before rolling
+  back.
+
+ACP records each deployment it uploads (`release_deployments`), and a forward promotion needs that record. A rollback
+needs none: it only brings back a deployment that production already ran, including one Vercel built from GitHub.
+
+### Preview-only projects
 
 A policy may also bind preview-only projects (`metered.providers.vercel.preview_project_ids`, at most five,
 none also in `project_ids`; `policy-admin.py meter … --vercel-preview PRJ`), such as a protected rehearsal

@@ -792,6 +792,16 @@ class PreviewProjectTests(unittest.TestCase):
                                                "team_id": "team_Test123"})
         self.assertNotIn("preview_project_ids", admin.explicit_providers(self.ns(["prj_site"], []))["vercel"])
 
+    def test_a_release_project_is_one_of_the_deploy_projects(self):
+        args = self.ns(["prj_site", "prj_docs"], [])
+        args.vercel_release = ["prj_site"]
+        self.assertEqual(admin.explicit_providers(args)["vercel"],
+                         {"project_ids": ["prj_site", "prj_docs"], "release_project_ids": ["prj_site"],
+                          "team_id": "team_Test123"})
+        args.vercel_release = ["prj_elsewhere"]
+        with self.assertRaises(SystemExit):
+            admin.explicit_providers(args)
+
     def test_a_preview_only_project_alone_is_refused(self):
         with self.assertRaises(SystemExit):
             admin.explicit_providers(self.ns([], ["prj_rehearsal"]))

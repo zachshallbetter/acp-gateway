@@ -150,7 +150,8 @@ production profile.
 |---|---|
 | `gateway.py` | The HTTP service: authentication, policy decisions, containment, capabilities, audit |
 | `metering.py` | Decisions for metered actions: budgets, pacing, grants, the deploy gate |
-| `providers.py` | Read-only evidence from GitHub, Vercel and Railway |
+| `providers.py` | Evidence from GitHub, Vercel and Railway, and the Vercel deployments ACP makes |
+| `releases.py` | Checks a published release package before ACP deploys it |
 | `posture.py` | The fleet posture report and its findings |
 | `postgres_store.py`, `db_migrations.py`, `migrations/` | Shared PostgreSQL state and its versioned migrations |
 | `api/index.py`, `vercel.json` | The Vercel adapter; `Dockerfile` is the container host |
@@ -171,7 +172,7 @@ for t in test_gateway.py test_gateway_access.py test_gateway_owners.py test_gate
          test_gateway_board_gate.py test_register_policy.py test_github_app.py \
          test_vercel_adapter.py test_gateway_metering.py test_providers.py \
          test_release_scripts.py test_policy_admin.py test_gateway_ci_reports.py \
-         test_gateway_ci_logs.py test_gateway_deploy.py test_gateway_spend.py; do
+         test_gateway_ci_logs.py test_gateway_deploy.py test_gateway_spend.py test_releases.py; do
   .venv/bin/python "$t" || break
 done
 ```

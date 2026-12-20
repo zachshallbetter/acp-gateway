@@ -7,7 +7,7 @@
     .venv/bin/python scripts/policy-admin.py grant OWNER/NAME --checkout DIR [--ref REF] [--apply]
     .venv/bin/python scripts/policy-admin.py repin OWNER/NAME --checkout DIR [--ref REF] [--apply]
     .venv/bin/python scripts/policy-admin.py unregister OWNER/NAME [--apply]
-    .venv/bin/python scripts/policy-admin.py meter OWNER/NAME [--vercel PRJ ... [--vercel-preview PRJ] [--vercel-team TEAM]] [--railway-project ID
+    .venv/bin/python scripts/policy-admin.py meter OWNER/NAME [--vercel PRJ ... [--vercel-preview PRJ] [--vercel-release PRJ] [--vercel-team TEAM]] [--railway-project ID
                      [--railway-service ID ...]] [--production-branch B] [--protect ACTION] [--apply]
     .venv/bin/python scripts/policy-admin.py protect OWNER/NAME ACTION [--apply]
     .venv/bin/python scripts/policy-admin.py dns-scope OWNER/NAME --team-id TEAM --domain DOMAIN [--apply]
@@ -746,8 +746,13 @@ def explicit_providers(args) -> dict:
     if getattr(args, "vercel_preview", None) and not args.vercel:
         raise SystemExit("error: --vercel-preview binds a preview-only project beside the --vercel projects "
                          "production deploys; name those too")
+    if set(getattr(args, "vercel_release", None) or []) - set(args.vercel or []):
+        raise SystemExit("error: --vercel-release lets ACP upload and promote releases on a project that --vercel "
+                         "also names; name it there too")
     if args.vercel:
         providers["vercel"] = {"project_ids": args.vercel,
+                               **({"release_project_ids": args.vercel_release}
+                                  if getattr(args, "vercel_release", None) else {}),
                                **({"preview_project_ids": args.vercel_preview}
                                   if getattr(args, "vercel_preview", None) else {}),
                                **({"team_id": args.vercel_team} if args.vercel_team else {})}
@@ -1101,6 +1106,9 @@ def main() -> int:
     meter.add_argument("--vercel-team", metavar="TEAM_ID", help="the Vercel team the projects belong to")
     meter.add_argument("--vercel-preview", action="append", default=[], metavar="PROJECT_ID",
                        help="a preview-only project: built only by a preview deploy that names it, never production")
+    meter.add_argument("--vercel-release", action="append", default=[], metavar="PROJECT_ID",
+                       help="one of the --vercel projects: ACP may also upload a published release there and promote "
+                            "it, without a build")
     meter.add_argument("--railway-project")
     meter.add_argument("--railway-service", action="append", default=[])
     meter.add_argument("--production-branch", action="append", default=[])

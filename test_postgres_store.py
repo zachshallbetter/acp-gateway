@@ -467,16 +467,16 @@ class PostgresStoreTests(unittest.TestCase):
     def test_runtime_accepts_only_additive_newer_migrations(self):
         with psycopg.connect(DSN) as connection:
             connection.execute("INSERT INTO schema_migrations (version, checksum, applied_at, additive) "
-                               "VALUES (21, %s, CURRENT_TIMESTAMP, true)", ("a" * 64,))
+                               "VALUES (22, %s, CURRENT_TIMESTAMP, true)", ("a" * 64,))
         try:
             postgres_store.validate_schema()             # a newer, additive migration: still runs
             with psycopg.connect(DSN) as connection:
-                connection.execute("UPDATE schema_migrations SET additive = false WHERE version = 21")
+                connection.execute("UPDATE schema_migrations SET additive = false WHERE version = 22")
             with self.assertRaises(postgres_store.StorageError):
                 postgres_store.validate_schema()         # not additive: refuses
         finally:
             with psycopg.connect(DSN) as connection:
-                connection.execute("DELETE FROM schema_migrations WHERE version = 21")
+                connection.execute("DELETE FROM schema_migrations WHERE version = 22")
         postgres_store.validate_schema()
 
     def test_applied_migration_records_whether_it_is_additive(self):
@@ -642,6 +642,38 @@ class PostgresStoreTests(unittest.TestCase):
                 connection.execute("ALTER TABLE ci_reports DISABLE TRIGGER ci_reports_append_only")
                 connection.execute("DELETE FROM ci_reports")
                 connection.execute("ALTER TABLE ci_reports ENABLE TRIGGER ci_reports_append_only")
+
+    def test_a_release_deployment_is_recorded_once_and_kept(self):
+        t = 1_800_000_000.0
+        row = {"deployment_id": "dpl_A1", "project_id": "prj_widget", "resource_owner": "example-org",
+               "resource_name": "widget", "tag": "v1.2.3", "sha": "a" * 40, "manifest_sha256": "b" * 64,
+               "archive_sha256": "c" * 64, "request_id": "0123456789abcdef", "caller_kind": "coordinator",
+               "caller_id": "coord", "created_at": t}
+        newer = {**row, "deployment_id": "dpl_B2", "created_at": t + 5}
+        try:
+            with postgres_store.transaction() as store:
+                for item in (row, newer, {**row, "deployment_id": "dpl_C3", "project_id": "prj_other"}):
+                    store.release_deployment_insert(item)
+            with postgres_store.transaction() as store:
+                self.assertEqual(store.release_deployment_get("dpl_A1"), row)
+                self.assertIsNone(store.release_deployment_get("dpl_none"))
+                self.assertEqual(store.release_deployments_list("prj_widget"), [newer, row])
+                self.assertEqual(store.release_deployments_list("prj_widget", 1), [newer])
+            for change in ({}, {"deployment_id": "dpl_D4", "caller_kind": "lane"}, {"deployment_id": "nope"},
+                           {"deployment_id": "dpl_D4", "sha": "short"}):
+                with self.subTest(change=change), self.assertRaises(postgres_store.StorageError):
+                    with postgres_store.transaction() as store:
+                        store.release_deployment_insert({**row, **change})
+            for statement in ("UPDATE release_deployments SET tag = 'v9'", "DELETE FROM release_deployments",
+                              "TRUNCATE release_deployments"):
+                with psycopg.connect(DSN) as connection, self.subTest(statement=statement):
+                    with self.assertRaises(psycopg.Error):
+                        connection.execute(statement)
+        finally:
+            with psycopg.connect(DSN) as connection:
+                connection.execute("ALTER TABLE release_deployments DISABLE TRIGGER release_deployments_append_only")
+                connection.execute("DELETE FROM release_deployments")
+                connection.execute("ALTER TABLE release_deployments ENABLE TRIGGER release_deployments_append_only")
 
     def test_a_failure_set_aside_is_kept_once_and_its_jobs_can_be_queued_again(self):
         t = 1_800_000_000.0
@@ -892,7 +924,7 @@ class PostgresStoreTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
-        self.assertEqual([version for version, *_ in migration_files()], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20])
+        self.assertEqual([version for version, *_ in migration_files()], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21])
         postgres_store.validate_schema()
 
 

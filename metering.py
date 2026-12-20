@@ -256,18 +256,24 @@ def validated_metered(raw, policy_id):
         # Preview-only projects (#228) build only on an explicit preview request that names them; a production
         # deploy, and a request that names no project, never reach them.
         preview = block.get("preview_project_ids", [])
+        # Projects that also take a published release ACP uploads and promotes without a build (#258).
+        release = block.get("release_project_ids", [])
         project_id = r"[A-Za-z0-9_.-]{1,100}"
         if not isinstance(ids, list) or not ids or len(ids) > 10 or \
                 not all(isinstance(i, str) and re.fullmatch(project_id, i) for i in ids) or \
                 not isinstance(preview, list) or len(preview) > 5 or \
                 not all(isinstance(i, str) and re.fullmatch(project_id, i) for i in preview) or \
                 len(set(preview)) != len(preview) or set(preview) & set(ids) or \
-                set(block) - {"project_ids", "preview_project_ids", "team_id"} or \
+                not isinstance(release, list) or not all(isinstance(i, str) for i in release) or \
+                len(set(release)) != len(release) or set(release) - set(ids) or \
+                set(block) - {"project_ids", "preview_project_ids", "release_project_ids", "team_id"} or \
                 (team is not None and not (isinstance(team, str) and re.fullmatch(r"team_[A-Za-z0-9]{1,64}", team))):
             raise ValueError(f"{policy_id}: metered.providers.vercel must be "
                              f"{{\"project_ids\": [...], \"preview_project_ids\": [...] (optional, at most 5, "
-                             f"none also in project_ids), \"team_id\": \"team_...\" (optional)}}")
+                             f"none also in project_ids), \"release_project_ids\": [...] (optional, each also in "
+                             f"project_ids), \"team_id\": \"team_...\" (optional)}}")
         clean["vercel"] = {"project_ids": ids, **({"preview_project_ids": preview} if preview else {}),
+                           **({"release_project_ids": release} if release else {}),
                            **({"team_id": team} if team else {})}
     if "railway" in providers:
         block = providers["railway"]
@@ -1688,6 +1694,7 @@ class MemoryLedger:
         self.rows, self.grants, self.leases, self.ci_reports, self.ci_jobs = {}, {}, {}, {}, {}
         self.ci_logs, self.refusals, self.enrollment = {}, {}, {}
         self.ci_set_asides = {}
+        self.release_deployments = {}
         self.reservations, self.settlements, self.spend_grants = {}, [], {}
 
     def ledger_get(self, key):
@@ -1718,6 +1725,20 @@ class MemoryLedger:
                        and r["record_key"] not in self.ci_set_asides),
                       key=lambda r: (-r["created_at"], r["record_key"]))
         return dict(rows[0]) if rows else None
+
+    def release_deployment_insert(self, row):
+        if row["deployment_id"] in self.release_deployments:
+            raise ValueError("a release deployment is recorded once")
+        self.release_deployments[row["deployment_id"]] = dict(row)
+
+    def release_deployment_get(self, deployment_id):
+        row = self.release_deployments.get(deployment_id)
+        return dict(row) if row else None
+
+    def release_deployments_list(self, project_id, limit=100):
+        rows = sorted((r for r in self.release_deployments.values() if r["project_id"] == project_id),
+                      key=lambda r: (-r["created_at"], r["deployment_id"]))
+        return [dict(r) for r in rows[:limit]]
 
     def ci_set_aside_get(self, key):
         row = self.ci_set_asides.get(key)

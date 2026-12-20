@@ -1,12 +1,13 @@
-"""Read-only provider evidence for metered actions: Vercel, Railway and GitHub Actions.
+"""Provider evidence for metered actions (Vercel, Railway and GitHub Actions), and the Vercel deployments ACP makes.
 
 ACP asks the providers two things. Would this push, deploy or merge start a paid
 build? And which settings make builds risky (deploys on every push, elastic
-machines, no spend cap, workflows without timeouts)? Nothing here writes to a
-provider.
+machines, no spend cap, workflows without timeouts)? The only writes are to
+Vercel, after an approval: creating a deployment, uploading a release, passing a
+check and moving production traffic.
 
 Every call goes to an allowlisted HTTPS host with a timeout, a response-size cap
-and no redirects. Every response is checked against the fields this module
+and no redirects, except the one GitHub answers a release download with. Every response is checked against the fields this module
 reads before it is used; a missing or mistyped field raises DIVERGED, and the
 caller fails closed. Provider tokens come from ACP's own environment and are
 never logged, returned or put in an error.
@@ -30,6 +31,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 import yaml
 
 ALLOWED_HOSTS = frozenset({"api.github.com", "api.vercel.com", "backboard.railway.com"})
+# Where GitHub redirects a release download. The signed address is the credential, so no token is sent there.
+RELEASE_HOSTS = frozenset({"release-assets.githubusercontent.com", "objects.githubusercontent.com"})
 TIMEOUT_SECONDS = 8
 MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_WORKFLOW_FILES = 40
@@ -38,6 +41,8 @@ MAX_PROJECT_PAGES = 25       # 500 projects per team
 SETTINGS_TTL = 600
 CAPACITY_TTL = 30            # live build activity: fresh enough to pace by, without a read per request
 RAILWAY_GRAPHQL = "https://backboard.railway.com/graphql/v2"
+TRANSFER_TIMEOUT_SECONDS = 60           # one release download or file upload
+UPLOAD_WORKERS = 8
 SCHEMA_VERSION = 1
 
 
@@ -62,6 +67,36 @@ class _RefuseRedirect(HTTPRedirectHandler):
 
 
 _OPENER = build_opener(_RefuseRedirect)
+
+
+class _Redirected(Exception):
+    def __init__(self, location):
+        super().__init__("redirected")
+        self.location = location
+
+
+class _CatchRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise _Redirected(newurl)
+
+
+_REDIRECT_OPENER = build_opener(_CatchRedirect)
+
+
+def _transfer(provider, request, cap, opener=None):
+    """The bytes one bounded call answers, for a release download or a file upload."""
+    try:
+        with (opener or _OPENER).open(request, timeout=TRANSFER_TIMEOUT_SECONDS) as response:
+            raw = response.read(cap + 1)
+    except (ProviderError, _Redirected):
+        raise
+    except HTTPError as exc:
+        raise ProviderError(provider, "UNAVAILABLE", f"HTTP {exc.code}") from None
+    except (URLError, TimeoutError, OSError) as exc:
+        raise ProviderError(provider, "UNAVAILABLE", type(exc).__name__) from None
+    if len(raw) > cap:
+        raise ProviderError(provider, "DIVERGED", "response exceeds the size cap")
+    return raw
 
 
 def _fetch(provider, url, token, body=None, method=None):
@@ -357,6 +392,10 @@ def vercel_deployment(deployment_id, team_id=None, fetch=_fetch):
     return _deployment_view(raw, "deployment")
 
 
+# The deployment metadata that marks an uploaded release. It is a label: only ACP's own record proves one.
+RELEASE_META = "acpRelease"
+
+
 def vercel_find_deployment(project_id, sha, target, team_id=None, fetch=_fetch, since=None):
     """The newest live deployment of `project_id` built from `sha` for `target` (production|preview|custom:<env
     id>), or None.
@@ -373,6 +412,8 @@ def vercel_find_deployment(project_id, sha, target, team_id=None, fetch=_fetch, 
     for row in _need("vercel", raw, "deployments", list, "deployments"):
         if _deployment_sha(row, "deployments[]") != sha:
             continue            # the filter is Vercel's; the commit is checked here as well
+        if (_need("vercel", row, "meta", dict, "deployments[]", optional=True) or {}).get(RELEASE_META):
+            continue            # an uploaded release waits for its own promotion; it is not a build of this commit
         found = _deployment_view(row, "deployments[]")
         # The list rows may leave projectId out; the query named the project, so only the environment is checked.
         found["project_id"] = found["project_id"] or project_id
@@ -471,6 +512,87 @@ def vercel_pass_check(deployment_id, check_id, external_id, team_id=None, fetch=
     if (done.get("id"), done.get("status"), done.get("conclusion")) != (run["id"], "completed", "succeeded"):
         raise ProviderError("vercel", "DIVERGED", "Vercel did not record the check run as succeeded")
     return run["id"]
+
+
+def vercel_upload_files(files, team_id=None, send=_transfer):
+    """Send each distinct file to Vercel (POST /v2/files) and return the list a deployment names them by. Vercel
+    checks each body against its SHA-1, and sending a file again is harmless, so a failed send is tried once more."""
+    token = _vercel_token(team_id)
+    if not token:
+        raise ProviderError("vercel", "UNAVAILABLE", "no credential is configured for this provider",
+                            missing_setting=CREDENTIAL_SETTINGS["vercel"])
+    digests = [hashlib.sha1(f["data"], usedforsecurity=False).hexdigest() for f in files]
+    url = _vercel_url("/v2/files", team_id)
+
+    def put(item):
+        digest_, data = item
+        request = Request(url, data=data, method="POST", headers={
+            "Authorization": "Bearer " + token, "Accept": "application/json", "User-Agent": "acp-gateway",
+            "Content-Type": "application/octet-stream", "x-now-digest": digest_, "x-now-size": str(len(data))})
+        try:
+            send("vercel", request, MAX_RESPONSE_BYTES)
+        except ProviderError as exc:
+            if re.fullmatch(r"HTTP 4(?!08|29)\d\d", exc.detail or ""):
+                raise                   # a definite refusal
+            time.sleep(0.5)
+            send("vercel", request, MAX_RESPONSE_BYTES)
+
+    with ThreadPoolExecutor(max_workers=UPLOAD_WORKERS) as pool:
+        list(pool.map(put, dict(zip(digests, (f["data"] for f in files))).items()))
+    return [{"file": ".vercel/" + f["path"], "sha": d, "size": len(f["data"]),
+             "mode": 0o100755 if f["executable"] else 0o100644} for f, d in zip(files, digests)]
+
+
+def vercel_create_release(project, sha, branch, tag, manifest_sha256, files, team_id=None, fetch=_fetch):
+    """Create a production deployment of uploaded build output that takes no traffic (POST /v13/deployments with
+    prebuilt, as `vercel deploy --prebuilt --prod --skip-domain` does) and return it once Vercel's answer shows it
+    is this project in production. githubCommitSha is how ACP reads back the commit production runs."""
+    raw = fetch("vercel", _vercel_url("/v13/deployments", team_id, prebuilt="1", skipAutoDetectionConfirmation="1"),
+                _vercel_token(team_id),
+                body={"name": project["name"], "project": project["id"], "target": "production", "version": 2,
+                      "autoAssignCustomDomains": False, "files": files,
+                      "meta": {"githubCommitSha": sha, "githubCommitRef": branch, RELEASE_META: tag,
+                               "acpManifestSha256": manifest_sha256}})
+    made = _deployment_view(raw, "deployment")
+    why = deployment_in_scope(made, project["id"], "production")
+    if why:
+        raise DeploymentOutOfScope(made, why)
+    return made
+
+
+def vercel_release_state(deployment_id, team_id=None, fetch=_fetch):
+    """One deployment with its commit and whether it has served production (GET /v13/deployments/{id}). `served` is
+    True only when Vercel says PROMOTED; a missing or other substate is not proof. Never cached."""
+    raw = fetch("vercel", _vercel_url("/v13/deployments/" + quote(deployment_id, safe=""), team_id),
+                _vercel_token(team_id))
+    view = _deployment_view(raw, "deployment")
+    return {**view, "sha": _deployment_sha(raw, "deployment"),
+            "served": _need("vercel", raw, "readySubstate", str, "deployment", optional=True) == "PROMOTED"}
+
+
+def vercel_promote(project_id, deployment_id, team_id=None, send=_transfer):
+    """Ask Vercel to point production traffic at a deployment (POST /v10/projects/{id}/promote/{id}). Vercel does it
+    after answering; vercel_promotion reads the result. Its answer has no body to check."""
+    token = _vercel_token(team_id)
+    if not token:
+        raise ProviderError("vercel", "UNAVAILABLE", "no credential is configured for this provider",
+                            missing_setting=CREDENTIAL_SETTINGS["vercel"])
+    path = f"/v10/projects/{quote(project_id, safe='')}/promote/{quote(deployment_id, safe='')}"
+    send("vercel", Request(_vercel_url(path, team_id), data=b"{}", method="POST", headers={
+        "Authorization": "Bearer " + token, "Accept": "application/json", "User-Agent": "acp-gateway",
+        "Content-Type": "application/json"}), MAX_RESPONSE_BYTES)
+
+
+def vercel_promotion(project_id, deployment_id, team_id=None, fetch=_fetch):
+    """Where the project's latest traffic move stands, when it is to this deployment: succeeded, failed or pending."""
+    raw = fetch("vercel", _vercel_url("/v9/projects/" + quote(project_id, safe=""), team_id), _vercel_token(team_id))
+    last = _need("vercel", raw, "lastAliasRequest", dict, "project", optional=True) or {}
+    if last.get("toDeploymentId") != deployment_id:
+        return "pending"                # not visible yet, or an earlier move is still the latest
+    status = _need("vercel", last, "jobStatus", str, "project.lastAliasRequest")
+    if status in ("succeeded", "skipped"):      # skipped: production already points there
+        return "succeeded"
+    return "failed" if status == "failed" else "pending"
 
 
 def vercel_deployments_per_day(project_id, days=7, now=None, fetch=_fetch, team_id=None):
@@ -1457,6 +1579,58 @@ def github_release_readiness(owner, name, sha, branch, token_for, fetch=_fetch):
                 ci_expected = any(workflow_runs_on(a, "push", branch, files)[0] for a in workflows)
     return {"sha": sha, "branch": branch, "merged": merged, "ci_expected": ci_expected,
             "checks": {"total": total, "pending": pending, "failed": failed}}
+
+
+def github_release(owner, name, tag, token_for, fetch=_fetch):
+    """A published release: the commit its tag names and its two files, {"commit", "manifest", "archive"} with each
+    file as {"id", "size", "sha256"}. Raises ProviderError; a release that is not shaped like one is DIVERGED."""
+    base = f"/repos/{quote(owner)}/{quote(name)}"
+    ref = _need("github", _github(f"{base}/git/ref/tags/{quote(tag, safe='')}", token_for, owner, fetch), "object",
+                dict, "tag")
+    if _need("github", ref, "type", str, "tag.object") == "tag":
+        ref = _need("github", _github(f"{base}/git/tags/{quote(_need('github', ref, 'sha', str, 'tag.object'))}",
+                                      token_for, owner, fetch), "object", dict, "tag")
+    if _need("github", ref, "type", str, "tag.object") != "commit":
+        raise ProviderError("github", "DIVERGED", "the tag does not name a commit")
+    raw = _github(f"{base}/releases/tags/{quote(tag, safe='')}", token_for, owner, fetch)
+    if _need("github", raw, "draft", bool, "release") or _need("github", raw, "prerelease", bool, "release"):
+        raise ProviderError("github", "DIVERGED", "the release is a draft or a pre-release")
+    files = {"manifest": [], "archive": []}
+    for asset in _need("github", raw, "assets", list, "release"):
+        label = _need("github", asset, "name", str, "assets[]")
+        kind = "manifest" if label == "manifest.json" else "archive" if label.endswith(".tar.gz") else None
+        if kind is None:
+            continue
+        digest_ = _need("github", asset, "digest", str, "assets[]", optional=True) or ""
+        if _need("github", asset, "state", str, "assets[]") != "uploaded" or \
+                not re.fullmatch(r"sha256:[0-9a-f]{64}", digest_):
+            raise ProviderError("github", "DIVERGED", f"GitHub has no finished upload with a sha256 for {label[:80]}")
+        files[kind].append({"id": _need("github", asset, "id", int, "assets[]"),
+                            "size": _need("github", asset, "size", int, "assets[]"), "sha256": digest_[7:]})
+    if len(files["manifest"]) != 1 or len(files["archive"]) != 1:
+        raise ProviderError("github", "DIVERGED", "the release needs one manifest.json and one .tar.gz")
+    return {"commit": _need("github", ref, "sha", str, "tag.object"), "manifest": files["manifest"][0],
+            "archive": files["archive"][0]}
+
+
+def github_release_file(owner, name, asset, cap, token_for, send=_transfer):
+    """One release file's bytes, checked against the size and sha256 GitHub lists. GitHub answers with a redirect to
+    its own download host, followed once and without ACP's token."""
+    if asset["size"] > cap:
+        raise ProviderError("github", "DIVERGED", f"a release file is larger than {cap // 1024 // 1024} MiB")
+    url = f"https://api.github.com/repos/{quote(owner)}/{quote(name)}/releases/assets/{asset['id']}"
+    headers = {"Accept": "application/octet-stream", "User-Agent": "acp-gateway"}
+    try:
+        raw = send("github", Request(url, headers={**headers, "Authorization": "Bearer " + token_for(owner)}), cap,
+                   _REDIRECT_OPENER)
+    except _Redirected as moved:
+        parts = urlsplit(moved.location)
+        if parts.scheme != "https" or parts.hostname not in RELEASE_HOSTS or parts.port not in (None, 443):
+            raise ProviderError("github", "UNAVAILABLE", "the download host is not allowlisted") from None
+        raw = send("github", Request(moved.location, headers=headers), cap)
+    if len(raw) != asset["size"] or hashlib.sha256(raw).hexdigest() != asset["sha256"]:
+        raise ProviderError("github", "DIVERGED", "a downloaded release file does not match GitHub's sha256")
+    return raw
 
 
 def github_actions_spend(owner, token_for, now=None, fetch=_fetch):

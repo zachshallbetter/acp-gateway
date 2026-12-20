@@ -29,6 +29,7 @@ import dns_authorization
 import postgres_store
 import posture
 import providers
+import releases
 
 # One page is 100 -- GitHub's maximum. MAX_PAGES bounds a runaway loop; hitting
 # it is reported as truncated rather than passed off as a complete board.
@@ -7194,6 +7195,326 @@ def _release_deployments(gates, deployments, decision, owner, name, ref, sha, te
                                                     f"({exc.kind}: {exc.detail}).")
 
 
+# ------------------------------------------------------------------ published releases (#258)
+
+RELEASE_UPLOAD_FIELDS = frozenset({"repository", "tag", "sha", "manifest_sha256", "project", "reason", "actor_id",
+                                   "agent_id", "session_id"})
+RELEASE_PROMOTE_FIELDS = frozenset({"repository", "deployment_id", "rollback", "reason", "actor_id", "agent_id",
+                                    "session_id"})
+RELEASE_UPLOADS_PER_DAY = 10            # per project and UTC day; hosted builds have their own budgets
+PROMOTION_WAIT_SECONDS = 20
+
+
+def _release_request(body, fields, shape):
+    """(owner, name, reason) of a release request, its other fields left to the caller. Values never appear in an
+    error."""
+    if not isinstance(body, dict) or set(body) - fields:
+        raise TargetError(400, "INVALID_REQUEST", f"Send {shape}.", remedy=f"Send only {', '.join(sorted(fields))}.")
+    repo = body.get("repository") if isinstance(body.get("repository"), dict) else {}
+    owner, name = repo.get("owner") or "", repo.get("name") or ""
+    if not isinstance(owner, str) or not isinstance(name, str) or name == "*" or \
+            not REPO_PATTERN_RE.match(f"{owner}/{name}"):
+        raise TargetError(400, "INVALID_REQUEST", "repository needs an owner and a name.", field="repository")
+    reason = body.get("reason")
+    if not isinstance(reason, str) or not 8 <= len(reason.strip()) <= 512:
+        raise TargetError(400, "INVALID_REQUEST", "reason is one sentence, 8 to 512 characters.", field="reason")
+    for field in ("actor_id", "agent_id", "session_id"):
+        if body.get(field) is not None and not (isinstance(body[field], str) and 0 < len(body[field]) <= 200):
+            raise TargetError(400, "INVALID_REQUEST", f"{field} is a short string.", field=field)
+    return owner, name, reason.strip()
+
+
+def _release_ledger(ledger):
+    """The shared ledger. It lives in the open transaction, so it is looked up in each one and never kept."""
+    return store_ledger() if ledger is DEFAULT_LEDGER else ledger
+
+
+def _release_scope(owner, name, caller, transaction, ledger):
+    """The signed policy's (projects, team, production branch) for releases, for a coordinator or the owner only."""
+    if not caller or caller.get("kind") not in metering.PRODUCTION_CALLERS or not caller_covers(caller, owner, name):
+        raise TargetError(403, "COORDINATOR_REQUIRED", f"Only {owner}/{name}'s coordinator or the owner uploads or "
+                          "promotes a release.", remedy="Ask your coordinator.")
+    with transaction():
+        shared = _release_ledger(ledger) is not None
+        registry = policy_registry()
+        record = match_policy(registry, {"owner": owner, "name": name}) if registry["error"] is None else None
+    if not shared:
+        raise TargetError(503, "REPORT_STORE_UNAVAILABLE", "This ACP deployment has no shared store.",
+                          remedy="Ask the ACP endpoint that runs on PostgreSQL.")
+    metered = ((record or {}).get("policy") or {}).get("metered") or {}
+    vercel = (metered.get("providers") or {}).get("vercel") or {}
+    projects = vercel.get("release_project_ids") or []
+    if not projects:
+        bound = " ".join(f"--vercel {p}" for p in vercel.get("project_ids") or ["PRJ"])
+        raise TargetError(403, "RELEASES_NOT_ENABLED", f"The policy for {owner}/{name} does not let ACP deploy "
+                          "published releases.", remedy=_policy_remedy(
+                              "The owner turns it on for one project",
+                              f"meter {owner}/{name} {bound} --vercel-release "
+                              f"{(vercel.get('project_ids') or ['PRJ'])[0]} --apply"))
+    return projects, vercel.get("team_id"), (metered.get("production_branches") or ["main"])[0]
+
+
+def _unreadable(what, exc):
+    return UpstreamError(502, "PROVIDER_EVIDENCE_UNAVAILABLE", f"ACP could not use {what} ({exc.kind}: {exc.detail}).",
+                         remedy="Retry in a minute if this was an outage. Nothing was changed.")
+
+
+def _release_answer(outcome, **extra):
+    """A refusal made from the evidence, in the shape every decision has."""
+    body = {"decision": outcome.decision, "reason": outcome.reason, "detail": outcome.detail, "remedy": outcome.remedy,
+            **{k: v for k, v in outcome.extra.items() if k in ("release", "retry_after")}, **extra}
+    return {k: v for k, v in body.items() if v is not None}
+
+
+def _decide_release(body, caller, owner, name, sha, branch, reason, now, transaction, ledger):
+    """ACP's decision on one production.deploy of `sha`, with its provider reads done before the transaction."""
+    request = {"agent_id": body.get("agent_id") or caller["id"],
+               "actor_id": body.get("actor_id") or "acp-caller:" + caller["id"],
+               "session_id": body.get("session_id") or "release-" + sha[:12], "action": "production.deploy",
+               "repository_claim": {"owner": owner, "name": name,
+                                    "remote_url": f"https://github.com/{owner}/{name}.git", "head_sha": sha},
+               "context": {"ref": "refs/heads/" + branch, "new_sha": sha, "reason": reason}}
+    memo = prefetch_authorize_evidence(json.dumps(request).encode()) if postgres_store.enabled() else {}
+    for attempt in range(SERIALIZATION_ATTEMPTS):
+        try:
+            with transaction():
+                return authorize(request, verifier=_from_memo(memo, "verify", github_evidence), now=now,
+                                 caller=caller, ledger=ledger)
+        except postgres_store.StorageError as exc:
+            if not postgres_store.serialization_failure(exc) or attempt + 1 == SERIALIZATION_ATTEMPTS:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
+def _linked_here(project, owner, name):
+    repo = project.get("repository")
+    if repo is not None and ((repo.get("owner") or "").lower(), (repo.get("name") or "").lower()) != \
+            (owner.lower(), name.lower()):
+        raise TargetError(409, "PROJECT_LINK_MISMATCH", f"Vercel project {project['name']} is linked to another "
+                          f"repository than {owner}/{name}.", remedy="Link the project to this repository in Vercel.")
+
+
+def upload_release(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDGER):
+    """POST /internal/deploy/release: put one published GitHub release on Vercel without building it (#258).
+
+    ACP reads the release from GitHub itself. The caller names the tag, the commit and the manifest's hash, and all
+    three must match what GitHub holds. The deployment is a production one that takes no traffic: moving traffic to
+    it is its own request and its own decision (promote_release)."""
+    now = time.time() if now is None else now
+    transaction = transaction or contextlib.nullcontext
+    owner, name, reason = _release_request(body, RELEASE_UPLOAD_FIELDS,
+                                           "{repository: {owner, name}, tag, sha, manifest_sha256, reason[, project]}")
+    tag, sha, manifest_sha256 = body.get("tag"), body.get("sha"), body.get("manifest_sha256")
+    if not isinstance(tag, str) or not releases.TAG.fullmatch(tag) or ".." in tag:
+        raise TargetError(400, "INVALID_REQUEST", "tag is the release's tag, such as v1.2.3.", field="tag")
+    if not isinstance(sha, str) or not metering.FULL_SHA.match(sha):
+        raise TargetError(400, "INVALID_REQUEST", "sha must be the full commit id the tag names.", field="sha")
+    if not isinstance(manifest_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", manifest_sha256):
+        raise TargetError(400, "INVALID_REQUEST", "manifest_sha256 is the lowercase sha256 of the release's "
+                          "manifest.json.", field="manifest_sha256")
+    allowed, team, branch = _release_scope(owner, name, caller, transaction, ledger)
+    selected = body.get("project")
+    if selected is None and len(allowed) == 1:
+        selected = allowed[0]
+    if selected not in allowed:
+        raise TargetError(400 if selected is None else 403, "PROJECT_NOT_BOUND",
+                          "project must name one Vercel project the policy lists for releases.", field="project")
+
+    def token_for(account):
+        return owner_token(account)[0]
+
+    try:
+        project = providers.vercel_project(selected, now, team_id=team, fresh=True)
+        release = providers.github_release(owner, name, tag, token_for)
+        ready = providers.github_release_readiness(owner, name, sha, branch, token_for)
+    except providers.ProviderError as exc:
+        raise _unreadable("the release or the project", exc)
+    _linked_here(project, owner, name)
+    if project.get("root_directory"):
+        raise TargetError(409, "RELEASE_UNSUPPORTED", "The Vercel project has a root directory, and ACP places a "
+                          "release's output only at the root.", remedy="Clear the project's root directory, or deploy "
+                          "from source with POST /internal/deploy.")
+    if release["commit"] != sha:
+        raise TargetError(409, "RELEASE_NOT_VERIFIED", f"Tag {tag} names another commit than sha.", field="sha",
+                          remedy="Read the release again and send the commit its tag names.")
+    refused = metering.release_refusal(ready, owner, name, [])
+    if refused:
+        return _release_answer(refused, tag=tag, sha=sha)
+    with transaction():
+        rows = _release_ledger(ledger).release_deployments_list(selected)
+    for row in rows:
+        if (row["sha"], row["tag"], row["manifest_sha256"]) == (sha, tag, manifest_sha256):
+            try:
+                live = providers.vercel_release_state(row["deployment_id"], team)
+            except providers.ProviderError as exc:
+                if exc.detail == "HTTP 404":
+                    continue            # removed from Vercel since: upload it again
+                raise _unreadable("the earlier upload", exc)
+            if live["state"] not in providers.DEAD_DEPLOYMENT_STATES:
+                return {"decision": "ALLOW", "reason": "ALREADY_UPLOADED", "tag": tag, "sha": sha,
+                        "deployment": {"project": project["name"], "existing": True, **live}}
+    today = sum(metering.budget_day(r["created_at"]) == metering.budget_day(now) for r in rows)
+    if today >= RELEASE_UPLOADS_PER_DAY:
+        return _release_answer(metering.Outcome(
+            "DENY", "RELEASE_UPLOAD_LIMIT", f"{project['name']} already took {today} release uploads today (UTC), and "
+            f"the limit is {RELEASE_UPLOADS_PER_DAY}.", "Upload it tomorrow. Promoting or rolling back still works."),
+            tag=tag, sha=sha)
+    try:
+        manifest = providers.github_release_file(owner, name, release["manifest"], releases.MAX_MANIFEST_BYTES,
+                                                 token_for)
+        releases.read_manifest(manifest, tag, sha, manifest_sha256)      # before the large download
+        archive = providers.github_release_file(owner, name, release["archive"], releases.MAX_ARCHIVE_BYTES,
+                                                token_for)
+        files = releases.open_package(archive, manifest, tag, sha, manifest_sha256)
+    except providers.ProviderError as exc:
+        raise _unreadable("the release's files", exc)
+    except releases.PackageError as exc:
+        raise TargetError(409, "RELEASE_NOT_VERIFIED", f"Release {tag} was refused: {exc}.",
+                          remedy="Publish a correct release. Nothing was sent to Vercel.")
+    del archive
+    decision = _decide_release(body, caller, owner, name, sha, branch, reason, now, transaction, ledger)
+    if decision.get("decision") != "ALLOW":
+        return {**decision, "tag": tag, "sha": sha}
+    try:
+        listed = providers.vercel_upload_files(files, team)
+        made = providers.vercel_create_release(project, sha, branch, tag, manifest_sha256, listed, team)
+    except providers.DeploymentOutOfScope as exc:
+        raise UpstreamError(502, "DEPLOY_OUT_OF_SCOPE", f"Vercel created deployment {exc.made['deployment_id']}, but "
+                            f"not as approved: {exc.detail}. ACP will not promote it.",
+                            remedy="The owner checks that deployment in Vercel.", unapproved_deployment=exc.made)
+    except providers.ProviderError as exc:
+        raise UpstreamError(502, "DEPLOY_NOT_CREATED", f"Vercel did not confirm the deployment ({exc.kind}: "
+                            f"{exc.detail}). Production is unchanged.",
+                            remedy="Ask again. If Vercel did create one, it takes no traffic and ACP won't promote it.")
+    with transaction():
+        _release_ledger(ledger).release_deployment_insert({
+            "deployment_id": made["deployment_id"], "project_id": selected, "resource_owner": owner.lower(),
+            "resource_name": name.lower(), "tag": tag, "sha": sha, "manifest_sha256": manifest_sha256,
+            "archive_sha256": release["archive"]["sha256"], "request_id": decision["request_id"],
+            "caller_kind": caller["kind"], "caller_id": caller["id"], "created_at": now})
+        emit_event("RELEASE_UPLOADED", now=now, request_id=decision["request_id"],
+                   resource_id=f"{owner}/{name}".lower(), actor_id=caller["id"], new_sha=sha,
+                   detail=f"{tag} as {made['deployment_id']} on {project['name']}, no traffic: {reason}")
+    return {**decision, "tag": tag, "sha": sha,
+            "deployment": {"project": project["name"], "existing": False, **made},
+            "next": "Production is unchanged. Test the deployment at its url, then POST /internal/deploy/promote."}
+
+
+def promote_release(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDGER, sleep=time.sleep):
+    """POST /internal/deploy/promote: move production traffic to one deployment (#258).
+
+    Forward, it must be a release ACP uploaded, whose commit is merged, green and not behind production. With
+    `rollback`, it must be a deployment Vercel says already served this project's production: that brings back code
+    production ran before, and never introduces any."""
+    now = time.time() if now is None else now
+    transaction = transaction or contextlib.nullcontext
+    owner, name, reason = _release_request(body, RELEASE_PROMOTE_FIELDS,
+                                           "{repository: {owner, name}, deployment_id, reason[, rollback]}")
+    deployment_id, rollback = body.get("deployment_id"), body.get("rollback", False)
+    if not isinstance(deployment_id, str) or not re.fullmatch(r"dpl_[A-Za-z0-9]{1,64}", deployment_id):
+        raise TargetError(400, "INVALID_REQUEST", "deployment_id is a Vercel deployment id (dpl_...).",
+                          field="deployment_id")
+    if not isinstance(rollback, bool):
+        raise TargetError(400, "INVALID_REQUEST", "rollback is true or false.", field="rollback")
+    allowed, team, branch = _release_scope(owner, name, caller, transaction, ledger)
+    with transaction():
+        record = _release_ledger(ledger).release_deployment_get(deployment_id)
+    try:
+        live = providers.vercel_release_state(deployment_id, team)
+        if live["project_id"] not in allowed:
+            raise TargetError(403, "PROJECT_NOT_BOUND", "That deployment is not on a Vercel project the policy lists "
+                              f"for {owner}/{name}'s releases.", field="deployment_id")
+        project = providers.vercel_project(live["project_id"], now, team_id=team, fresh=True)
+    except providers.ProviderError as exc:
+        raise _unreadable("that deployment", exc)
+    _linked_here(project, owner, name)
+    seen = {"deployment": {"project": project["name"], **live}, "rollback": rollback}
+    if live["environment"] != "production":
+        raise TargetError(409, "NOT_A_PRODUCTION_DEPLOYMENT", "Only a production deployment can take production "
+                          "traffic.", field="deployment_id", remedy="Upload the release (POST /internal/deploy/release).")
+    if live["state"] != "READY":
+        dead = live["state"] in providers.DEAD_DEPLOYMENT_STATES
+        return _release_answer(metering.Outcome(
+            "DENY" if dead else "REVERIFY_REQUIRED", "DEPLOYMENT_NOT_READY", f"The deployment is {live['state']}.",
+            "Upload the release again." if dead else "Ask again in 15 seconds.",
+            **({} if dead else {"retry_after": 15})), **seen)
+    if not live["sha"]:
+        raise TargetError(409, "DEPLOYMENT_COMMIT_UNKNOWN", "Vercel names no commit for that deployment, so ACP cannot "
+                          "say what it ships.", field="deployment_id")
+    if rollback:
+        if not live["served"]:
+            return _release_answer(metering.Outcome(
+                "DENY", "NEVER_IN_PRODUCTION", "A rollback goes back to a deployment that has already served "
+                "production, and Vercel does not say this one has.",
+                "Choose an earlier production deployment, or leave rollback out to promote a new release."), **seen)
+    else:
+        if not record or (record["project_id"], record["resource_owner"], record["resource_name"], record["sha"]) != \
+                (live["project_id"], owner.lower(), name.lower(), live["sha"]):
+            return _release_answer(metering.Outcome(
+                "DENY", "NOT_AN_ACP_RELEASE", "ACP did not upload that deployment from a release it checked, so it "
+                "won't move production forward to it.",
+                "Upload the release (POST /internal/deploy/release) and promote the deployment it returns. To go "
+                "back to one that already served production, send rollback: true."), **seen)
+
+        def token_for(account):
+            return owner_token(account)[0]
+
+        try:
+            ready = providers.github_release_readiness(owner, name, live["sha"], branch, token_for)
+            current = providers.vercel_production_sha(live["project_id"], team)
+            order = "first" if current == providers.NEVER_IN_PRODUCTION else "unknown" if not current else \
+                providers.github_commit_order(owner, name, current, live["sha"], token_for)
+        except providers.ProviderError as exc:
+            raise _unreadable("what production runs", exc)
+        ready["production"] = [{"project_id": live["project_id"], "sha": None if order == "first" else current,
+                                "order": order}]
+        refused = metering.release_refusal(ready, owner, name, [])
+        if refused:
+            if refused.reason == "DEPLOY_OLDER_THAN_PRODUCTION":
+                refused.remedy = "Promote a release of a newer commit. To go back on purpose, send rollback: true for " \
+                                 "a deployment that already served production."
+            return _release_answer(refused, **seen)
+    try:
+        gate = providers.vercel_deploy_check(live["project_id"], team)
+    except providers.ProviderError as exc:
+        raise _unreadable("the project's deployment checks", exc)
+    if gate and gate["problem"]:
+        raise TargetError(409, "DEPLOY_CHECK_UNUSABLE", f"The project's `{providers.DEPLOY_CHECK_NAME}` check cannot "
+                          f"be used: {gate['problem']}.", remedy="The owner corrects it in Vercel (docs/CONTAINMENT.md).")
+    decision = _decide_release(body, caller, owner, name, live["sha"], branch, reason, now, transaction, ledger)
+    if decision.get("decision") != "ALLOW":
+        return {**decision, **seen}
+    with transaction():
+        # Before the call, so a move whose answer is lost is still on record.
+        emit_event("RELEASE_ROLLBACK_REQUESTED" if rollback else "RELEASE_PROMOTION_REQUESTED", now=now,
+                   request_id=decision["request_id"], resource_id=f"{owner}/{name}".lower(), actor_id=caller["id"],
+                   new_sha=live["sha"], detail=f"production traffic of {project['name']} to {deployment_id}: {reason}")
+    status, problem = "pending", None
+    try:
+        if gate:
+            providers.vercel_pass_check(deployment_id, gate["id"], decision["request_id"], team)
+        providers.vercel_promote(live["project_id"], deployment_id, team)
+    except providers.ProviderError as exc:
+        problem = exc
+    for _ in range(PROMOTION_WAIT_SECONDS if problem is None else 1):
+        try:
+            status = providers.vercel_promotion(live["project_id"], deployment_id, team)
+        except providers.ProviderError:
+            pass                        # the move was sent; a failed read does not change what it did
+        if status != "pending" or problem is not None:
+            break
+        sleep(1)
+    if problem is not None and status != "succeeded" or status == "failed":
+        raise UpstreamError(502, "PROMOTION_FAILED" if status == "failed" else "PROMOTION_UNCONFIRMED",
+                            "Vercel reports that the move failed." if status == "failed" else
+                            f"Vercel did not confirm the move ({problem.kind}: {problem.detail}).",
+                            remedy="Check which deployment production runs before anything else. Asking again for the "
+                                   "same deployment is safe.", **seen)
+    return {**decision, **seen, "promotion": status,
+            **({"next": "Vercel accepted the move and has not finished it. Check production before relying on it."}
+               if status == "pending" else {})}
+
+
 # ------------------------------------------------------------------ dollar cap on ACP deploys (#215)
 
 SPEND_RECONCILE_LIMIT = 5          # settled per deploy request; the rest stay held at their bounds until the next
@@ -8015,6 +8336,10 @@ ENDPOINTS = {
     "POST /internal/deploy": "ACP creates a Vercel deployment of one commit (preview or production) as a metered "
                              "hosted build; rebuild: true builds an already deployed commit again; lane, coordinator "
                              "or owner",
+    "POST /internal/deploy/release": "put a published GitHub release on Vercel without building it; it takes no "
+                                     "traffic; coordinator or owner",
+    "POST /internal/deploy/promote": "move production traffic to an uploaded release, or back to a deployment that "
+                                     "already served production (rollback: true); coordinator or owner",
     "POST /internal/ci-jobs/claim": "a runner takes the oldest job its labels, tools and repositories allow",
     "GET /internal/ci-jobs?owner=&name=": "a repository's queued, running and finished CI jobs",
     "POST /internal/ci-logs?record_key=": "the reporter of a CI result sends its log (text/plain, at most 4 MiB, the "
@@ -8429,6 +8754,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                      "/internal/ci-report", "/internal/ci-results/set-aside",
                      "/internal/ci-jobs/claim", "/internal/ci-jobs/enqueue", "/internal/ci-jobs/cancel",
                      "/internal/ci-jobs/state", "/internal/deploy",
+                     "/internal/deploy/release", "/internal/deploy/promote",
                      "/internal/integrity/snapshot", "/internal/subagent/release", "/internal/budget/grant",
                      "/internal/budget/spend-grant",
                      "/internal/posture/refresh", "/internal/documents", "/internal/enrollment/claim",
@@ -8452,8 +8778,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if route == "/internal/posture/refresh" and postgres_store.enabled() and \
                 not getattr(self, "_db_transaction_active", False):
             return self.refresh_posture_request()
-        if route == "/internal/deploy":
-            return self.deploy_request()
+        deploys = {"/internal/deploy": request_deploy, "/internal/deploy/release": upload_release,
+                   "/internal/deploy/promote": promote_release}
+        if route in deploys:
+            return self.deploy_request(route, deploys[route])
         if postgres_store.enabled() and not getattr(self, "_db_transaction_active", False):
             # Read the body first: a stalled client must never hold a pool slot.
             self.buffer_body(route)
@@ -8590,15 +8918,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception as exc:
             self.upstream_failure(exc, "Retry the refresh.")
 
-    def deploy_request(self):
-        """POST /internal/deploy, which opens its own short transactions around its provider calls."""
+    def deploy_request(self, route, decide):
+        """The deploy routes, which open their own short transactions around their provider calls."""
         storage = postgres_store.transaction if postgres_store.enabled() else contextlib.nullcontext
         try:
             body = self.json_body()
             with storage():
                 caller = caller_for(self)
-                refuse_runner(caller, "/internal/deploy")
-            self._send_reply(200, request_deploy(body, caller, transaction=storage))
+                refuse_runner(caller, route)
+            self._send_reply(200, decide(body, caller, transaction=storage))
         except GatewayError as exc:
             self._send_reply(exc.status, exc.payload())
         except postgres_store.StorageError as exc:
@@ -8609,7 +8937,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception as exc:
             logging.getLogger("acp_gateway").warning("deploy failed: %s: %s", type(exc).__name__, scrub(str(exc)))
             self._send_reply(502, {"error": "UPSTREAM_FAILURE", "detail": type(exc).__name__,
-                                   "remedy": "Ask again: a deployment that started is reused, not built twice."})
+                                   "remedy": "Ask again: a deployment that started is reused, not built twice."
+                                   if route == "/internal/deploy" else
+                                   "Check in Vercel what production runs, then ask again."})
 
     def upstream_failure(self, exc, remedy):
         """Reply 502 for an unexpected failure. Its text can carry upstream detail, so only its type is
