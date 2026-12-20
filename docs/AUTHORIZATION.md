@@ -205,7 +205,7 @@ NORMAL` is distinct from containment or an administrator-only recovery.
 | --- | --- | --- |
 | `MISSING_REF_CONTEXT` | Supply the listed `missing` fields. For creation, confirm the ref is absent and use the zero `old_sha`; retain the exact action, ref, and target revision. | Requesting agent |
 | `STALE_REF_STATE` | Re-read the exact remote ref and reconcile its observed revision before requesting authorization again. Never overwrite a ref that appeared during creation. | Requesting agent |
-| `FAST_FORWARD_UNVERIFIED` | Verify the remote ref and target. Creation additionally requires the target to be on the default branch. For an annotated tag, `new_sha` is the tag object's id: publish that object to `refs/acp/<id>` first, under its own `git.remote.update`, and ACP checks the commit it names. Make one corrected request; if evidence remains unavailable, hand its `request_id` and ref/SHA pair to the ACP operator. | Requesting agent, then ACP operator |
+| `FAST_FORWARD_UNVERIFIED` | Verify the remote ref and target. Creation additionally requires the target to be on the default branch, except for a repository's first push. For an annotated tag, `new_sha` is the tag object's id: publish that object to `refs/acp/<id>` first, under its own `git.remote.update`, and ACP checks the commit it names. Make one corrected request; if evidence remains unavailable, hand its `request_id` and ref/SHA pair to the ACP operator. | Requesting agent, then ACP operator |
 | `REVISION_NOT_PUBLISHED` | Independently check the target; publish a local candidate only through a separately authorized branch push, then request the original protected effect again. | Requesting agent |
 | `RECOVERY_AUTHORIZATION_REQUIRED` | Give the owner the `policy-admin.py recover` command in the remedy, then request again with the ID it prints. | Owner |
 
@@ -244,6 +244,13 @@ git.remote.update          git.protected_ref.update   git.history.rewrite
 git.default_branch.change  repository.transfer        production.deploy
 credential.modify          policy.modify
 ```
+
+The first push of a repository's default branch counts as a fast-forward, since it
+overwrites nothing. ACP allows it when GitHub shows that the ref is the default
+branch and is absent, the repository has no branches, and `new_sha` is a commit it
+already holds (publish it to `refs/acp/<sha>` first; `acp push` does this). The
+commit may have parents. If any of those can't be confirmed, the answer is
+`FAST_FORWARD_UNVERIFIED`; a forced request is never treated as a first push.
 
 A fast-forward on a protected ref may be allowed once verified. These are
 elevated and need an explicit recovery authorization **as well as**

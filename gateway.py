@@ -4138,6 +4138,15 @@ def authorize(request, verifier=None, admin=False, now=None, caller=None, provid
                               "local only, obtain separate git.remote.update authorization to publish a "
                               "candidate branch, then request this exact protected-ref action again. "
                               "An approval for the candidate push does not approve the protected update.")
+            if evidence.get("first_branch"):
+                return finish("REVERIFY_REQUIRED", "FAST_FORWARD_UNVERIFIED",
+                              f"ACP could not confirm that this is the repository's first push: {evidence.get('error')}.",
+                              expected_ref=context["ref"], expected_revision=context["new_sha"],
+                              remedy="Requesting agent: publish new_sha to refs/acp/<new_sha> under its own "
+                              "git.remote.update (`acp push` does this), confirm on GitHub that the repository has no "
+                              "branches, keep the zero old_sha, and ask once more. If another branch exists, the "
+                              "default branch was deleted or never pushed: the owner decides what it should hold. "
+                              "Local work can continue.")
             return finish("REVERIFY_REQUIRED", "FAST_FORWARD_UNVERIFIED",
                           "ACP could not establish the requested ref transition from GitHub evidence. "
                           "A failed comparison alone does not establish that new_sha is unpublished.",
@@ -5949,6 +5958,31 @@ def annotated_tag_commit(owner, name, ref, sha):
     return target["sha"]
 
 
+def first_branch_problem(owner, name, ref, sha):
+    """Why creating `ref`, the default branch, is not a repository's first branch, or None when GitHub confirms that
+    it is: GitHub holds the commit, the repository has no branches, and the ref, read last, is still absent."""
+    base = f"/repos/{owner}/{name}"
+    try:
+        if repo_api(owner, f"{base}/git/commits/{sha}").get("sha") != sha:
+            return "GitHub did not return the commit new_sha names"
+        branches = repo_api(owner, f"{base}/branches?per_page=1")
+        if not isinstance(branches, list):
+            return "GitHub's branch list could not be read"
+        if branches:
+            return "the default branch is missing but the repository has other branches, so this is not its first push"
+    except HTTPError as exc:
+        return f"GitHub returned HTTP {exc.code} checking for a first push"
+    except Exception as exc:
+        return f"GitHub could not confirm a first push ({type(exc).__name__})"
+    try:
+        repo_api(owner, f"{base}/git/ref/{ref[len('refs/'):]}")
+    except HTTPError as exc:
+        return None if exc.code == 404 else f"GitHub returned HTTP {exc.code} re-reading {ref}"
+    except Exception as exc:
+        return f"GitHub could not confirm that {ref} is absent ({type(exc).__name__})"
+    return f"{ref} was created while ACP was checking"
+
+
 def github_evidence(claim, context=None, policy=None, known=None):
     """Independently confirm a repository claim, read-only and best effort.
 
@@ -6018,10 +6052,18 @@ def github_evidence(claim, context=None, policy=None, known=None):
     if context.get("old_sha") == NEW_REF_SHA and context.get("new_sha"):
         # Creating a ref replaces no history, so it counts as a fast-forward only when the ref does not
         # exist yet and new_sha is already on the default branch; anything else stays elevated.
-        if ref_absent and found["repository"]["default_branch"]:
+        default = found["repository"]["default_branch"]
+        if ref_absent and default and ref == f"refs/heads/{default}":
+            # The first push of the default branch: there is no branch to compare with, and none to overwrite.
+            problem = first_branch_problem(owner, name, ref, context["new_sha"])
+            found["fast_forward"] = None if problem else True
+            found["ref_created"] = problem is None
+            found["first_branch"] = True
+            found["error"] = problem or found["error"]
+        elif ref_absent and default:
             def on_default_branch(commit):
                 compared = repo_api(owner, f"/repos/{owner}/{name}/compare/"
-                                           f"{found['repository']['default_branch']}...{commit}"
+                                           f"{default}...{commit}"
                                            f"{providers.COMPARE_STATUS_ONLY}")
                 return compared.get("status") in ("behind", "identical")
             try:

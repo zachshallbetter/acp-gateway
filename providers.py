@@ -1174,7 +1174,8 @@ def github_workflows(owner, name, sha, token_for, fetch=_fetch, fallback_ref=Non
             # of one branch read its workflows once.
             return [dict(a, read_at=ref) for a in github_workflows(owner, name, head, token_for, fetch)]
         raise ProviderError("github_actions", "UNAVAILABLE",
-                            "neither the commit nor its branch is on GitHub, so its workflows cannot be read")
+                            "neither the commit nor its branch is on GitHub, so its workflows cannot be read; "
+                            "publish the commit to refs/acp/<sha> first (`acp push` does this), then ask again")
     if not exact:
         return results                               # a branch name moves; only a commit is cacheable
     return _cached(_CACHE, ("workflows", owner.lower(), name.lower(), sha), None, 0, lambda: results)
@@ -1189,7 +1190,7 @@ def _github_ref_sha(owner, name, ref, token_for, fetch):
         raw = _github(f"/repos/{quote(owner)}/{quote(name)}/commits?sha={quote(ref, safe='')}&per_page=1",
                       token_for, owner, fetch)
     except ProviderError as exc:
-        if exc.detail in ("HTTP 404", "HTTP 422"):
+        if exc.detail in ("HTTP 404", "HTTP 409", "HTTP 422"):    # 409: the repository has no commits yet
             return None
         raise
     if not isinstance(raw, list):
@@ -1208,7 +1209,7 @@ def github_commit_tree(owner, name, sha, token_for, fetch=_fetch):
     try:
         raw = _github(f"/repos/{quote(owner)}/{quote(name)}/git/commits/{quote(sha)}", token_for, owner, fetch)
     except ProviderError as exc:
-        if exc.detail in ("HTTP 404", "HTTP 422"):
+        if exc.detail in ("HTTP 404", "HTTP 409", "HTTP 422"):    # 409: the repository has no commits yet
             return None
         raise
     tree = _need("github_actions", _need("github_actions", raw, "tree", dict, "commit"), "sha", str, "commit.tree")

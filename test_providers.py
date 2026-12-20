@@ -800,6 +800,20 @@ def test_no_workflows_is_believed_only_for_a_commit_github_has():
         raise AssertionError("neither the commit nor a branch was readable, so the answer is unknown")
 
 
+def test_an_empty_repository_is_told_to_publish_the_commit_first():
+    def empty(path, *args, **kwargs):
+        raise providers.ProviderError("github_actions", "UNAVAILABLE", "HTTP 409" if "/commits" in path else "HTTP 404")
+    with patch.object(providers, "_github", empty), patch.object(providers, "_github_default_branch", lambda *a: "main"):
+        fresh()
+        assert providers.github_commit_tree("o", "r", "d" * 40, lambda owner: "t") is None
+        try:
+            providers.github_workflows("o", "r", "d" * 40, lambda owner: "t", fallback_ref="main")
+        except providers.ProviderError as exc:
+            assert "refs/acp/<sha>" in exc.detail and "409" not in exc.detail, exc.detail
+        else:
+            raise AssertionError("an unpublished commit's workflows are unknown, never none")
+
+
 def test_branch_rules_follow_vercels_glob_and_any_true_semantics():
     rules = lambda d: {"git": {"deploymentEnabled": d}}
     assert providers.vercel_branch_enabled(rules({"*": False, "main": True}), "fix/review") is True, \

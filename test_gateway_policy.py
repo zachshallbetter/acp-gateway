@@ -370,6 +370,66 @@ def test_a_new_ref_with_a_failed_comparison_does_not_claim_the_target_is_unpubli
     assert "default-branch comparison" in found["error"], found
 
 
+def first_push_evidence(branches=(), commit=200, ref_codes=(404, 404), ref="refs/heads/main", branch_code=None):
+    """Evidence for creating `ref` on a repository whose default branch is main. `ref_codes` answer successive reads."""
+    from urllib.error import HTTPError
+    codes, calls = list(ref_codes), []
+
+    def api(owner, path):
+        calls.append(path)
+        if "/git/ref/" in path:
+            code = codes.pop(0)
+            if code == 200:
+                return {"object": {"sha": "fff999"}}
+            raise HTTPError(path, code, "error", {}, None)
+        if "/git/commits/" in path:
+            if commit != 200:
+                raise HTTPError(path, commit, "error", {}, None)
+            return {"sha": "def456", "parents": [{"sha": "aaa111"}]}
+        if "/branches" in path:
+            if branch_code:
+                raise HTTPError(path, branch_code, "error", {}, None)
+            return [{"name": name} for name in branches]
+        if "/compare/" in path:
+            raise HTTPError(path, 404, "Not Found", {}, None)
+        return {"owner": {"login": OWNER}, "name": REPO, "default_branch": "main"}
+    with env(**{gateway.owner_env_name(OWNER): "token"}), patch.object(gateway, "repo_api", api):
+        return gateway.github_evidence({"owner": OWNER, "name": REPO},
+                                       {"ref": ref, "old_sha": gateway.NEW_REF_SHA, "new_sha": "def456"}), calls
+
+
+def test_the_first_push_of_the_default_branch_counts_as_a_fast_forward():
+    found, calls = first_push_evidence()
+    assert found["fast_forward"] is True and found["ref_created"] is True and not found["error"], found
+    assert "/git/ref/heads/main" in calls[-1], "the ref is read again last"
+    assert not any("/compare/" in path for path in calls), calls
+
+
+def test_a_first_push_is_refused_unless_github_confirms_every_condition():
+    for case in ({"branches": ("old",)}, {"commit": 404}, {"commit": 409}, {"branch_code": 500},
+                 {"ref_codes": (404, 200)}, {"ref_codes": (404, 500)}, {"ref_codes": (409, 404)},
+                 {"ref": "refs/heads/feature"}):
+        found, _ = first_push_evidence(**case)
+        assert found["fast_forward"] is None and not found.get("ref_created"), (case, found)
+
+
+def test_a_first_push_decision_allows_the_exact_ref_and_never_a_forced_one():
+    context = {"ref": "refs/heads/main", "old_sha": gateway.NEW_REF_SHA, "new_sha": "def456"}
+
+    def decide(evidence, **more):
+        fresh()
+        with env():
+            return gateway.authorize(request("git.protected_ref.update", context={**context, **more}),
+                                     verifier=verifier(**evidence))
+    out = decide({"fast_forward": True, "ref_created": True, "first_branch": True})
+    assert out["decision"] == "ALLOW" and out["authorized_action"] == {"action": "git.protected_ref.update", **context}, out
+    out = decide({"fast_forward": True, "ref_created": True, "first_branch": True}, force=True)
+    assert out["decision"] == "DENY" and "capability_token" not in out, out
+    out = decide({"first_branch": True, "error": "the repository has other branches"})
+    assert out["reason"] == "FAST_FORWARD_UNVERIFIED" and "other branches" in out["detail"], out
+    assert "refs/acp/<new_sha>" in out["remedy"] and "capability_token" not in out, out
+
+
 def test_an_annotated_tag_is_verified_by_the_commit_github_says_it_names():
     from urllib.error import HTTPError
     tag, commit = "a" * 40, "c" * 40
