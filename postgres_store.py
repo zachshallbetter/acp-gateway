@@ -17,7 +17,7 @@ import threading
 
 import certifi
 from db_migrations import applied_history, classify
-from metering import CI_JOB_UNNEEDED, RESERVATION_MOVES, reservation_spend
+from metering import CI_JOB_REQUEUABLE, RESERVATION_MOVES, reservation_spend
 
 
 class StorageError(RuntimeError):
@@ -1106,7 +1106,8 @@ class PostgresStore:
 
     def ci_job_insert(self, job):
         """Queue a job; False when the same repository, commit and gate is already queued (idempotent). A job a claim
-        closed as unneeded is queued afresh: a merge can require a runner's own result, or a pull request reopen."""
+        closed as unneeded is queued afresh: a merge can require a runner's own result, or a pull request reopen. So
+        is a job whose result was set aside."""
         values = [job[c] if c != "requires" else json.dumps(job[c]) for c in self._CI_JOB_COLUMNS]
         for column in ("lease_until", "created_at", "updated_at"):
             i = self._CI_JOB_COLUMNS.index(column)
@@ -1116,7 +1117,7 @@ class PostgresStore:
             + ", ".join(["%s"] * len(values)) + ") ON CONFLICT (job_id) DO UPDATE SET "
             + ", ".join(f"{c}=EXCLUDED.{c}" for c in self._CI_JOB_COLUMNS if c != "job_id")
             + " WHERE ci_jobs.state='cancelled' AND ci_jobs.outcome = ANY(%s)",
-            (*values, list(CI_JOB_UNNEEDED)))
+            (*values, list(CI_JOB_REQUEUABLE)))
         return cursor.rowcount == 1
 
     def ci_job_get(self, job_id):
@@ -1176,13 +1177,42 @@ class PostgresStore:
         return [self._ci_job_row(r) for r in rows]
 
     def ci_result_latest(self, owner, name, tree_sha, gate_name, toolchain_digest):
-        """The newest result (pass or fail) for this tree, gate and toolchain, or None."""
+        """The newest result (pass or fail) that was not set aside for this tree, gate and toolchain, or None."""
         row = self.connection.execute(
             "SELECT " + ", ".join(self._CI_REPORT_COLUMNS) + " FROM ci_reports WHERE resource_owner=%s AND "
-            "resource_name=%s AND tree_sha=%s AND gate_name=%s AND toolchain_digest IS NOT DISTINCT FROM %s "
+            "resource_name=%s AND tree_sha=%s AND gate_name=%s AND toolchain_digest IS NOT DISTINCT FROM %s AND "
+            "NOT EXISTS (SELECT 1 FROM ci_result_set_asides a WHERE a.record_key = ci_reports.record_key) "
             "ORDER BY created_at DESC, record_key LIMIT 1",
             (owner.lower(), name.lower(), tree_sha, gate_name, toolchain_digest)).fetchone()
         return None if row is None else {**row, "created_at": _epoch(row["created_at"])}
+
+    _CI_SET_ASIDE_COLUMNS = ("record_key", "resource_owner", "resource_name", "reason", "caller_kind", "caller_id",
+                             "created_at")
+
+    def ci_set_aside_get(self, key):
+        return self._ci_report_row(self.connection.execute(
+            "SELECT " + ", ".join(self._CI_SET_ASIDE_COLUMNS) + " FROM ci_result_set_asides WHERE record_key=%s",
+            (key,)).fetchone())
+
+    def ci_set_aside_insert(self, row):
+        """Record that a failed result was set aside, once; False when it already was."""
+        values = [_timestamp(row[c]) if c == "created_at" else row[c] for c in self._CI_SET_ASIDE_COLUMNS]
+        return self.connection.execute(
+            "INSERT INTO ci_result_set_asides (" + ", ".join(self._CI_SET_ASIDE_COLUMNS) + ") VALUES ("
+            + ", ".join(["%s"] * len(values)) + ") ON CONFLICT (record_key) DO NOTHING", values).rowcount == 1
+
+    def ci_set_asides_list(self, owner, name):
+        rows = self.connection.execute(
+            "SELECT " + ", ".join(self._CI_SET_ASIDE_COLUMNS) + " FROM ci_result_set_asides WHERE resource_owner=%s "
+            "AND resource_name=%s", (owner.lower(), name.lower())).fetchall()
+        return [self._ci_report_row(r) for r in rows]
+
+    def ci_jobs_set_aside(self, owner, name, tree_sha, gate_name, now):
+        """Close a tree's finished jobs for one gate so the gate can be queued again on the same commits."""
+        return self.connection.execute(
+            "UPDATE ci_jobs SET state='cancelled', outcome='RESULT_SET_ASIDE', updated_at=%s WHERE resource_owner=%s "
+            "AND resource_name=%s AND tree_sha=%s AND gate_name=%s AND state IN ('done', 'failed')",
+            (_timestamp(now), owner.lower(), name.lower(), tree_sha, gate_name)).rowcount
 
     def _ci_report_row(self, row):
         return None if row is None else {**row, "created_at": _epoch(row["created_at"])}

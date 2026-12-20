@@ -25,7 +25,8 @@ record and the check name who reported it. A result is keyed by what was tested:
 the command) and `gate.toolchain_sha256`, a digest of the declared toolchain. A squash merge or a
 rebase with the same tree is the same result, so it is answered from the record (`replayed: true`) and not
 run again; a toolchain change is a new result. One append-only row is kept per key (`ci_reports`), and a
-different exit code for the same key is refused (`CI_REPORT_CONFLICT`).
+different exit code for the same key is refused (`CI_REPORT_CONFLICT`) unless the failure was
+[set aside](#setting-a-failure-aside).
 `GET /internal/ci-results?owner=&name=&tree=&gate=&toolchain=` answers whether a pass exists, which
 `acp gate` asks before it runs. ACP then posts one completed
 `ACP local gate` check run through the checks-only App (see [GITHUB_APP.md](GITHUB_APP.md)); without it, or when
@@ -56,6 +57,7 @@ ACP queues a project's gates (`.agents/project/ci.json`) as jobs for internal ru
   was cancelled or its lease ran out, and the runner stops the gate and reports nothing.
 - **Reported** by that runner through `POST /internal/ci-report` with `gate.job_id`. The commit, tree and gate are
   the job's, the result is recorded as `source: run`, the check says it was run by ACP's runner, and the job is done.
+  A result refused as `CI_REPORT_CONFLICT` also ends the job (`outcome: conflict`), so it is not run again.
 - **Runner credentials** are issued by the owner: `scripts/policy-admin.py caller NAME --kind runner --label linux
   [--label gpu] [--clone acp] --repo OWNER/* --apply`. A runner credential reaches only claim, the job check, report, the
   results lookup and the log upload.
@@ -93,6 +95,24 @@ ACP queues a project's gates (`.agents/project/ci.json`) as jobs for internal ru
 - **Where.** Only the Vercel endpoint holds the Blob credential (`BLOB_READ_WRITE_TOKEN`); elsewhere uploads and
   reads answer `LOG_STORE_UNAVAILABLE`.
 
+## Setting a failure aside
+
+A failure the machine caused (a wrongly set up runner, say) would otherwise block its tree for good. The repository's
+coordinator or the owner can set that one result aside:
+
+```json
+POST /internal/ci-results/set-aside
+{"record_key": "<from ci-runs or the report>", "reason": "The runner's temp folder was not writable; fixed."}
+```
+
+- The failure keeps its row and stays in `ci-runs`, marked `set_aside: {by, at, reason}` (the `ci_result_set_asides`
+  table, append-only), and an event records it (`CI_RESULT_SET_ASIDE`). It still counts in the health figures.
+- It never counts as a pass. The gate must run again: the tree's finished jobs for it can be queued once more on the
+  same commit, and the next result is recorded beside the old one, under its own key. The failing check stays on
+  GitHub until then.
+- Lanes, runners and the shared bearer are refused (`COORDINATOR_REQUIRED`), as are a pass (`RESULT_PASSED`) and a
+  second attempt (`ALREADY_SET_ASIDE`). A flaky gate is not a machine failure: fix what makes it vary.
+
 ## Required CI before a production merge
 
 A repository's signed policy can require CI to pass on the tree being merged:
@@ -103,7 +123,7 @@ A repository's signed policy can require CI to pass on the tree being merged:
 
 - `ALLOW` continues to the usual merge checks when every required gate has a passing result, from an accepted
   source, for that tree and toolchain. A squash merge or rebase with the same tree needs no rerun.
-- `DENY CI_FAILED` when a required gate's newest result on the tree failed.
+- `DENY CI_FAILED` when a required gate's newest result on the tree failed and was not set aside.
 - `REVERIFY_REQUIRED CI_PENDING` (`retry_after` 60) when a required gate is queued or running. A missing gate is
   queued then as a `pre_merge` job for internal runners.
 - `DENY CI_REQUIRED` when a required gate has no accepted passing result and none is pending or can be queued:

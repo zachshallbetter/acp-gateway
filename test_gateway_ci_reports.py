@@ -741,6 +741,143 @@ def test_a_production_merge_through_authorize_waits_for_required_ci_then_allows(
         assert out["decision"] == "ALLOW", out
 
 
+def run_job(ledger, sha=SHA, exit_code=0, now=NOW, post=None):
+    """Queue, claim and report one `fast` job for a commit of TREE, as a runner does."""
+    enqueue(ledger, sha=sha, now=now)
+    job = claim_job({}, RUNNER, now, ledger)["job"]
+    assert job and job["sha"] == sha and job["gate_name"] == "fast", job
+    out = gateway.report_ci(body(sha=sha, job_id=job["job_id"], exit_code=exit_code), RUNNER, now, ledger,
+                            lambda *a: None, post or Posts(), lambda *a: None)
+    return job["job_id"], out
+
+
+def set_aside(ledger, key, caller=COORDINATOR, reason="The runner's temp folder was not writable.", now=NOW + 1):
+    return gateway.set_ci_result_aside({"record_key": key, "reason": reason}, caller, now, ledger)
+
+
+def test_a_job_whose_result_is_refused_as_a_conflict_ends_and_is_never_run_again():
+    ledger = metering.MemoryLedger()
+    with env(**CHECKS):
+        fresh()
+        _, failed = run_job(ledger, exit_code=1)
+        enqueue(ledger, sha=SHA2)                                        # a new commit with the same tree
+        job = claim_job({}, RUNNER, NOW, ledger)["job"]
+        try:
+            gateway.report_ci(body(sha=SHA2, job_id=job["job_id"], exit_code=0), RUNNER, NOW, ledger,
+                              lambda *a: None, Posts(), lambda *a: None)
+        except gateway.TargetError as exc:
+            assert exc.status == 409 and exc.code == "CI_REPORT_CONFLICT" and exc.context["flaky"], exc.detail
+            assert exc.context["record_key"] == failed["record_key"], exc.context
+        else:
+            raise AssertionError("the first result stands")
+        ended = ledger.ci_job_get(job["job_id"])
+        assert (ended["state"], ended["outcome"], ended["lease_until"]) == ("done", "conflict", None), ended
+        assert claim_job({}, RUNNER, NOW + 7 * 86400, ledger)["job"] is None, "it is never requeued"
+        assert ledger.ci_job_get(job["job_id"])["state"] == "done"
+        assert ledger.ci_report_get(failed["record_key"])["exit_code"] == 1, "the first result still stands"
+
+
+def test_a_failure_set_aside_stays_in_the_history_and_the_gate_must_run_again_on_the_same_commit():
+    ledger = metering.MemoryLedger()
+    policy = {"required_ci": {"gates": ["fast"], "sources": ["run"]}}
+
+    def merge(now):
+        return gateway.merge_ci_refusal(policy, OWNER, REPO, "refs/heads/main", SHA, ledger, lambda *a: CI_DOC,
+                                        lambda *a: TREE, now)
+    with env(**CHECKS):
+        fresh()
+        job_id, failed = run_job(ledger, exit_code=1)
+        assert merge(NOW).reason == "CI_FAILED"
+        assert enqueue(ledger)["queued"] == [], "a finished job is not queued again by itself"
+        events = []
+        with patch.object(gateway, "emit_event", lambda kind, **f: events.append((kind, f))):
+            out = set_aside(ledger, failed["record_key"], reason="  The temp folder\nwas not writable. ")
+        assert out["set_aside"] and out["jobs_reopened"] == 1 and "not passed" in out["next"], out
+        assert out["reason"] == "The temp folder was not writable." and out["by"]["kind"] == "coordinator", out
+        assert events[0][0] == "CI_RESULT_SET_ASIDE" and events[0][1]["actor_id"] == COORDINATOR["id"], events
+        assert ledger.ci_result_lookup(OWNER, REPO, TREE, "fast", None) is None, "nothing passed"
+        refusal = merge(NOW + 2)
+        assert refusal.reason == "CI_PENDING", refusal                    # the merge itself queued the gate again
+        view = gateway.ci_runs_view({"owner": OWNER, "name": REPO}, LANE, ledger, NOW + 2)
+        assert [r["set_aside"]["reason"] for r in view["runs"]] == [out["reason"]], view
+        assert view["runs"][0]["conclusion"] == "failure" and view["runs"][0]["queued_seconds"] is None, view
+        assert [(p["job_id"], p["state"]) for p in view["pending"] if p["gate"] == "fast"] == [(job_id, "queued")], "the rerun is visible"
+        job = claim_job({}, RUNNER, NOW + 3, ledger)["job"]
+        assert job["job_id"] == job_id, job
+        post = Posts(202)
+        again = gateway.report_ci(dict(body(job_id=job_id, exit_code=0), ref="refs/heads/main"), RUNNER, NOW + 4,
+                                  ledger, lambda *a: None, post, lambda *a: None)
+        assert again["conclusion"] == "success" and not again["replayed"], again
+        assert again["record_key"] != failed["record_key"] and len(post.rows) == 1, "a new check is posted"
+        assert merge(NOW + 5) is None
+        assert ledger.ci_report_get(failed["record_key"])["exit_code"] == 1, "the failure is kept"
+        runs = gateway.ci_runs_view({"owner": OWNER, "name": REPO}, LANE, ledger, NOW + 5)["runs"]
+        assert [(r["conclusion"], bool(r["set_aside"])) for r in runs] == [("success", False), ("failure", True)], runs
+
+
+def test_a_rerun_that_fails_blocks_again_and_can_be_set_aside_in_its_turn():
+    ledger = metering.MemoryLedger()
+    with env(**CHECKS):
+        fresh()
+        first = report(body(name="fast", exit_code=1), ledger=ledger)
+        set_aside(ledger, first["record_key"])
+        second = report(body(name="fast", exit_code=1), ledger=ledger)
+        assert second["record_key"] != first["record_key"] and not second["replayed"], second
+        refused("CI_REPORT_CONFLICT", body(name="fast", exit_code=0), ledger=ledger)
+        set_aside(ledger, second["record_key"], now=NOW + 2)
+        third = report(body(name="fast", exit_code=0), ledger=ledger)
+        assert len({first["record_key"], second["record_key"], third["record_key"]}) == 3
+        refused("CI_REPORT_CONFLICT", body(name="fast", exit_code=1), ledger=ledger)
+        assert report(body(name="fast", exit_code=0), ledger=ledger)["replayed"]
+
+
+def test_only_a_covering_coordinator_or_the_owner_sets_aside_a_failure_once_and_never_a_pass():
+    ledger = metering.MemoryLedger()
+    with env(**CHECKS):
+        fresh()
+        failed = report(body(name="fast", exit_code=1), ledger=ledger)["record_key"]
+        passed = report(body(name="full", exit_code=0), ledger=ledger)["record_key"]
+    elsewhere = dict(COORDINATOR, repos=["Someone-Else/*"])
+    for kwargs, code in (({"caller": None}, "COORDINATOR_REQUIRED"), ({"caller": LANE}, "COORDINATOR_REQUIRED"),
+                         ({"caller": RUNNER}, "COORDINATOR_REQUIRED"), ({"caller": elsewhere}, "RESULT_NOT_FOUND"),
+                         ({"key": "0" * 64}, "RESULT_NOT_FOUND"), ({"key": "short"}, "INVALID_REQUEST"),
+                         ({"key": passed}, "RESULT_PASSED"), ({"reason": "flaky"}, "INVALID_REQUEST"),
+                         ({"reason": "x" * 501}, "INVALID_REQUEST"), ({"reason": None}, "INVALID_REQUEST")):
+        try:
+            set_aside(ledger, **{"key": failed, **kwargs})
+        except gateway.TargetError as exc:
+            assert exc.code == code and exc.remedy, (code, exc.code)
+        else:
+            raise AssertionError(code)
+    assert ledger.ci_set_asides == {}, "a refusal records nothing"
+    assert set_aside(ledger, failed, caller={"kind": "owner", "id": "owner", "repos": None})["by"]["kind"] == "owner"
+    try:
+        set_aside(ledger, failed)
+    except gateway.TargetError as exc:
+        assert exc.code == "ALREADY_SET_ASIDE"
+    else:
+        raise AssertionError("the first record stands")
+    assert ledger.ci_set_aside_get(failed)["caller_kind"] == "owner"
+
+
+def test_over_http_a_coordinator_sets_a_failure_aside_and_a_lane_cannot():
+    from test_gateway_metering import Served, callers_doc
+    token, route = "set-aside-token-0123456789abcdef", "/internal/ci-results/set-aside"
+    ledger = metering.MemoryLedger()
+    with env(**CHECKS):
+        fresh()
+        key = report(body(name="fast", exit_code=1), ledger=ledger)["record_key"]
+    sent = {"record_key": key, "reason": "The runner's disk was full."}
+    for kind, status, code in (("lane", 403, "COORDINATOR_REQUIRED"), ("coordinator", 200, None)):
+        with env(ACP_CALLERS=callers_doc(token, kind=kind)), patch.object(gateway, "store_ledger", lambda: ledger):
+            fresh()
+            with Served() as served:
+                got, answer = served.call(route, token, body=sent)
+                assert (got, answer.get("error")) == (status, code), answer
+                assert served.call(route, token)[0] == 405
+    assert "POST " + route in gateway.ENDPOINTS and route not in gateway.RUNNER_ROUTES
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:

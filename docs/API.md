@@ -46,6 +46,7 @@ The public routes are rate limited per client address; see
 | `POST /internal/posture/refresh` | Re-read the providers. Owner or coordinator credential. |
 | `POST /internal/ci-report` | Record a gate result for a branch head and post it as a check run. Lane, coordinator or owner credential. See [CI.md](CI.md). |
 | `GET /internal/ci-results?owner=&name=&tree=&gate=&toolchain=` | Whether a pass exists for that tree, gate and toolchain. |
+| `POST /internal/ci-results/set-aside` | Set one failed result aside because the machine caused it: `{record_key, reason}`. The gate must run again; nothing passes. Coordinator or owner credential. See [CI.md](CI.md#setting-a-failure-aside). |
 | `POST /internal/ci-jobs/enqueue` | Queue a branch head's gates. Lane, coordinator or owner credential. |
 | `POST /internal/ci-jobs/state` | A runner asks whether it still holds the job it runs; `run: false` means stop. Runner credential. |
 | `POST /internal/ci-jobs/cancel` | Cancel up to 50 queued or claimed jobs of one repository by id. Lane, coordinator or owner credential. |
@@ -122,7 +123,7 @@ not `-f`, which throws it away).
 | `POLICY_INVALID` | 503 | The policy configuration will not load. Protected actions fail closed until it does. |
 | `ADMIN_AUTHORIZATION_REQUIRED` | 403 | Containment, recovery and security state need `X-ACP-Admin-Authorization`, not the gateway bearer. |
 | `ADMIN_REQUIRED` | 403 | Signed documents and budget grants need the administrative credential. |
-| `COORDINATOR_REQUIRED` | 403 | Refreshing provider evidence needs a coordinator or the owner. |
+| `COORDINATOR_REQUIRED` | 403 | Refreshing provider evidence, or setting a CI failure aside, needs a coordinator or the owner. |
 | `CALLER_NOT_PERMITTED` | 403 | The caller's credential does not cover that repository, or the full coverage audit was asked for without a coordinator, owner or admin credential. |
 | `CLONE_NOT_COVERED` | 409 | ACP's GitHub App cannot read the repository of the only claimable job, which stays queued. |
 | `CLONE_TOKEN_UNAVAILABLE` | 502 | GitHub did not return a read-only token for exactly the job's repository; the job stays queued. |
@@ -131,8 +132,9 @@ not `-f`, which throws it away).
 | `REPOSITORY_NOT_GOVERNED` | 404 | No active policy governs the repository named in a CI request or a grant. |
 | `JOB_NOT_FOUND` / `JOB_NOT_CLAIMED` / `JOB_MISMATCH` | 404 / 409 | A CI job report names a job that does not exist, is not claimed by this runner, or does not match the report. |
 | `REVISION_MISMATCH` | 409 | The reported `sha` is not the head of `ref` on GitHub. |
-| `CI_REPORT_CONFLICT` | 409 | A different exit code was already recorded for the same tree, gate and toolchain. `flaky: true` when it failed and now passes; the failure stands. |
+| `CI_REPORT_CONFLICT` | 409 | A different exit code was already recorded for the same tree, gate and toolchain. `flaky: true` when it failed and now passes; the failure stands unless it is set aside. A runner's job ends either way. |
 | `RESULT_NOT_FOUND` | 404 | No CI result the caller covers has that `record_key`. |
+| `RESULT_PASSED` / `ALREADY_SET_ASIDE` | 409 | Only a failure can be set aside, and only once. |
 | `NOT_THE_REPORTER` / `LOG_DIGEST_MISMATCH` | 403 / 409 | A log comes only from whoever reported the result, and only as the bytes its `log_sha256` names. |
 | `LOG_STORE_UNAVAILABLE` | 503 | This endpoint holds no Blob credential; send logs to the Vercel endpoint. |
 | `LOG_STORE_REFUSED` / `LOG_STORE_DIVERGED` | 502 | The Blob store refused, answered without a private URL, or holds a log that no longer matches its digest. |

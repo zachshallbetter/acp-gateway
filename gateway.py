@@ -6530,6 +6530,14 @@ def ci_result_key(owner, name, tree_sha, gate):
                                gate.get("toolchain_sha256") or "")
 
 
+def ci_open_key(ledger, key):
+    """Where a gate's next result is recorded: its own key, or, when the failure there was set aside, one derived
+    from it. The failure keeps its row and its key."""
+    while ledger.ci_set_aside_get(key):
+        key = metering.record_key("ci_result_after", key)
+    return key
+
+
 def report_ci(body, caller, now, ledger, head_sha_of, post_check, tree_of=None):
     """Record a local gate result for the exact commit at a branch head, and post it as a check run.
 
@@ -6592,15 +6600,21 @@ def report_ci_job(owner, name, ref, sha, gate, caller, now, ledger, post_check):
         raise TargetError(409, "JOB_MISMATCH", "The report names a different repository, ref or commit than the job.",
                           remedy="Send the job's repository, ref and sha exactly.")
     gate = dict(gate, name=job["gate_name"], toolchain_sha256=gate.get("toolchain_sha256") or job.get("toolchain_digest"))
-    out = record_ci_result(owner, name, ref, sha, job["tree_sha"], gate, caller, now, ledger, post_check,
-                           source="run", job_id=job["job_id"])
+    try:
+        out = record_ci_result(owner, name, ref, sha, job["tree_sha"], gate, caller, now, ledger, post_check,
+                               source="run", job_id=job["job_id"])
+    except TargetError as exc:
+        if exc.code == "CI_REPORT_CONFLICT":
+            # The job ran and its answer is final; left claimed, it would be requeued and refused again.
+            ledger.ci_job_finish(job["job_id"], "done", "conflict", now)
+        raise
     ledger.ci_job_finish(job["job_id"], "done", "success" if gate["exit_code"] == 0 else "failure", now)
     return out
 
 
 def record_ci_result(owner, name, ref, sha, tree, gate, caller, now, ledger, post_check, source="reported",
                      job_id=None):
-    key = ci_result_key(owner, name, tree, gate)
+    key = ci_open_key(ledger, ci_result_key(owner, name, tree, gate))
     row = ledger.ci_report_get(key)
     replayed = row is not None
     if row is not None and row["exit_code"] != gate["exit_code"]:
@@ -6609,7 +6623,10 @@ def record_ci_result(owner, name, ref, sha, tree, gate, caller, now, ledger, pos
                           f"{row['exit_code']}; a result is never overwritten."
                           + (" It failed and now passes on the same tree, so the gate is flaky; the failure stands."
                              if row["exit_code"] != 0 and gate["exit_code"] == 0 else ""),
-                          remedy="Fix the cause (for a flaky gate, what makes it vary) and report the new tree's run.",
+                          remedy="Fix the cause (for a flaky gate, what makes it vary) and report the new tree's run."
+                                 + (" If the machine and not the code failed, the repository's coordinator or the "
+                                    "owner can set the failure aside (POST /internal/ci-results/set-aside), and the "
+                                    "gate runs again." if row["exit_code"] != 0 else ""), record_key=key,
                           flaky=row["exit_code"] != 0 and gate["exit_code"] == 0)
     if row is None:
         row = {"record_key": key, "resource_owner": owner.lower(), "resource_name": name.lower(), "ref": ref,
@@ -6667,6 +6684,47 @@ def ci_result_view(query, caller, ledger):
                                                 "reported_by": {"kind": row["caller_kind"], "id": row["caller_id"]},
                                                 "duration_seconds": row["duration_seconds"],
                                                 "check_run_id": row.get("check_run_id")}}
+
+
+def set_ci_result_aside(body, caller, now, ledger):
+    """POST /internal/ci-results/set-aside: the repository's coordinator or the owner sets one failure aside because
+    the machine, not the code, caused it. The failure stays in the history with who, when and why. Nothing passes
+    because of it: the gate has to run again, and its next result is recorded beside the old one."""
+    if not isinstance(body, dict) or set(body) != {"record_key", "reason"}:
+        raise TargetError(400, "INVALID_REQUEST", "Send {record_key, reason}.",
+                          remedy="GET /internal/ci-runs?owner=&name= lists each result's record_key.")
+    key, reason = _ci_log_key(body["record_key"]), body["reason"]
+    reason = redact_log(" ".join(reason.split()))[0] if isinstance(reason, str) else ""
+    if not 10 <= len(reason) <= 500:
+        raise TargetError(400, "INVALID_REQUEST", "reason must be 10 to 500 characters.", field="reason",
+                          remedy="Say what was wrong with the machine; it is kept with the result.")
+    if not caller or caller.get("kind") not in ("coordinator", "owner"):
+        raise TargetError(403, "COORDINATOR_REQUIRED",
+                          "Only the repository's coordinator or the owner sets a CI failure aside.",
+                          remedy="Ask your coordinator, with the result's record_key and what was wrong.")
+    if ledger is None:
+        raise TargetError(503, "REPORT_STORE_UNAVAILABLE", "This ACP deployment has no shared store.",
+                          remedy="Ask the ACP endpoint that runs on PostgreSQL.")
+    row = ledger.ci_report_get(key)
+    if row is None or not caller_covers(caller, row["resource_owner"], row["resource_name"]):
+        raise TargetError(404, "RESULT_NOT_FOUND", "No CI result your credential covers has that record_key.",
+                          remedy="GET /internal/ci-runs?owner=&name= lists each result's record_key.")
+    if row["exit_code"] == 0:
+        raise TargetError(409, "RESULT_PASSED", "That result passed; only a failure can be set aside.",
+                          remedy="Nothing to do: a pass stands.")
+    if not ledger.ci_set_aside_insert({"record_key": key, "resource_owner": row["resource_owner"],
+                                       "resource_name": row["resource_name"], "reason": reason,
+                                       "caller_kind": caller["kind"], "caller_id": caller["id"], "created_at": now}):
+        raise TargetError(409, "ALREADY_SET_ASIDE", "That failure was already set aside; the first record stands.",
+                          remedy="Run the gate again.")
+    reopened = ledger.ci_jobs_set_aside(row["resource_owner"], row["resource_name"], row["tree_sha"],
+                                        row["gate_name"], now) if row.get("gate_name") else 0
+    slug = f"{row['resource_owner']}/{row['resource_name']}"
+    emit_event("CI_RESULT_SET_ASIDE", now=now, resource_id=slug, actor_id=caller["id"],
+               detail=f"{row.get('gate_name') or row['command'][:60]} on {row['sha'][:12]} ({key[:12]}): {reason}")
+    return {"set_aside": True, "record_key": key, "repository": slug, "gate": row.get("gate_name"), "sha": row["sha"],
+            "reason": reason, "by": {"kind": caller["kind"], "id": caller["id"]}, "jobs_reopened": reopened,
+            "next": "The gate has not passed. Queue it again (POST /internal/ci-jobs/enqueue) or run it and report it."}
 
 
 CI_JOB_REASONS = ("pull_request", "pre_merge", "release")
@@ -7695,9 +7753,15 @@ def ci_runs_view(query, caller, ledger, now):
         raise TargetError(503, "REPORT_STORE_UNAVAILABLE", "This ACP deployment has no shared store.",
                           remedy="Ask the ACP endpoint that runs on PostgreSQL.")
     jobs = {j["job_id"]: j for j in ledger.ci_jobs_list(owner, name, limit=100)}
+    asides = {a["record_key"]: a for a in ledger.ci_set_asides_list(owner, name)}
     runs = []
     for row in ledger.ci_reports_list(owner, name, sha):
-        job = jobs.pop(row["job_id"], None) if row.get("job_id") else None
+        job = jobs.get(row.get("job_id"))
+        if job and job["created_at"] > row["created_at"]:
+            job = None                   # queued again since this result was set aside: not the job that gave it
+        if job:
+            del jobs[job["job_id"]]
+        aside = asides.get(row["record_key"])
         log = ledger.ci_log_get(row["record_key"])
         started = row["created_at"] - row["duration_seconds"]
         runs.append({"record_key": row["record_key"], "gate": row.get("gate_name") or row["command"][:60],
@@ -7708,6 +7772,9 @@ def ci_runs_view(query, caller, ledger, now):
                      "reason": job["reason"] if job else None,
                      "by": {"kind": row["caller_kind"], "id": row["caller_id"], "machine": row["machine_id"]},
                      "check_run_id": row.get("check_run_id"),
+                     "set_aside": None if aside is None else {
+                         "by": {"kind": aside["caller_kind"], "id": aside["caller_id"]}, "at": aside["created_at"],
+                         "reason": aside["reason"]},
                      "log": None if log is None else {
                          "expired": now >= log["expires_at"], "redactions": log["redactions"],
                          "read": f"GET /internal/ci-logs?record_key={row['record_key']}"}})
@@ -7731,7 +7798,7 @@ def ci_health(ledger, now, days=CI_HEALTH_DAYS):
         repo["results"] += 1
         repo["passed"] += row["exit_code"] == 0
         job = jobs.get(row.get("job_id") or "")
-        if job:
+        if job and job["created_at"] <= row["created_at"]:
             repo["queued"].append(max(0.0, row["created_at"] - row["duration_seconds"] - job["created_at"]))
         gate = row.get("gate_name") or row["command"][:60]
         repo["gates"][gate] = max(repo["gates"].get(gate, 0.0), row["duration_seconds"])
@@ -7808,7 +7875,10 @@ def merge_ci_refusal(policy, owner, name, ref, sha, ledger, read_ci, tree_of, no
         return metering.Outcome("DENY", "CI_FAILED",
                                 f"Required CI failed on {sha[:12]}: {', '.join(failed)}.",
                                 "Fix it, push, and merge the head whose required gates pass "
-                                f"(`.agents/acp/acp gate {failed[0]}`).", ci={"tree": tree, "failed": failed})
+                                f"(`.agents/acp/acp gate {failed[0]}`). If the machine and not the code failed, the "
+                                "repository's coordinator or the owner can set the failure aside "
+                                "(POST /internal/ci-results/set-aside), and the gate runs again.",
+                                ci={"tree": tree, "failed": failed})
     queued = []
     if missing or wrong_source:
         gates_doc = {**(doc or {}), "gates": [dict(g, when=["pre_merge"]) for g in _ci_gates(doc)
@@ -7939,6 +8009,8 @@ ENDPOINTS = {
                                                                     "toolchain",
     "POST /internal/ci-jobs/enqueue": "queue a branch head's gates from its ci.json; lane, coordinator or owner",
     "POST /internal/ci-jobs/state": "a runner asks whether it still holds the job it runs (run: false means stop)",
+    "POST /internal/ci-results/set-aside": "set a CI failure the machine caused aside, with a reason, so the gate can "
+                                           "run again; coordinator or owner",
     "POST /internal/ci-jobs/cancel": "cancel a repository's queued or claimed jobs by id; lane, coordinator or owner",
     "POST /internal/deploy": "ACP creates a Vercel deployment of one commit (preview or production) as a metered "
                              "hosted build; rebuild: true builds an already deployed commit again; lane, coordinator "
@@ -8354,7 +8426,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise TargetError(404, "NOT_FOUND", f"No route {route}.", endpoints=ENDPOINTS)
         if route in ("/internal/authorize", "/internal/recover", "/internal/recovery/complete",
                      "/internal/dns/consume", "/internal/verify-capability", "/internal/capability-check", "/internal/report",
-                     "/internal/ci-report",
+                     "/internal/ci-report", "/internal/ci-results/set-aside",
                      "/internal/ci-jobs/claim", "/internal/ci-jobs/enqueue", "/internal/ci-jobs/cancel",
                      "/internal/ci-jobs/state", "/internal/deploy",
                      "/internal/integrity/snapshot", "/internal/subagent/release", "/internal/budget/grant",
@@ -8452,6 +8524,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             if route == "/internal/ci-jobs/state":
                 self.reply(200, ci_job_state(self.json_body(), caller_for(self), store_ledger()))
+                return
+            if route == "/internal/ci-results/set-aside":
+                self.reply(200, set_ci_result_aside(self.json_body(), caller_for(self), time.time(), store_ledger()))
                 return
             if route == "/internal/ci-jobs/cancel":
                 self.reply(200, cancel_ci_jobs(self.json_body(), caller_for(self), time.time(), store_ledger()))

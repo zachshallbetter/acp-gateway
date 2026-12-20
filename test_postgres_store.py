@@ -467,16 +467,16 @@ class PostgresStoreTests(unittest.TestCase):
     def test_runtime_accepts_only_additive_newer_migrations(self):
         with psycopg.connect(DSN) as connection:
             connection.execute("INSERT INTO schema_migrations (version, checksum, applied_at, additive) "
-                               "VALUES (20, %s, CURRENT_TIMESTAMP, true)", ("a" * 64,))
+                               "VALUES (21, %s, CURRENT_TIMESTAMP, true)", ("a" * 64,))
         try:
             postgres_store.validate_schema()             # a newer, additive migration: still runs
             with psycopg.connect(DSN) as connection:
-                connection.execute("UPDATE schema_migrations SET additive = false WHERE version = 20")
+                connection.execute("UPDATE schema_migrations SET additive = false WHERE version = 21")
             with self.assertRaises(postgres_store.StorageError):
                 postgres_store.validate_schema()         # not additive: refuses
         finally:
             with psycopg.connect(DSN) as connection:
-                connection.execute("DELETE FROM schema_migrations WHERE version = 20")
+                connection.execute("DELETE FROM schema_migrations WHERE version = 21")
         postgres_store.validate_schema()
 
     def test_applied_migration_records_whether_it_is_additive(self):
@@ -642,6 +642,67 @@ class PostgresStoreTests(unittest.TestCase):
                 connection.execute("ALTER TABLE ci_reports DISABLE TRIGGER ci_reports_append_only")
                 connection.execute("DELETE FROM ci_reports")
                 connection.execute("ALTER TABLE ci_reports ENABLE TRIGGER ci_reports_append_only")
+
+    def test_a_failure_set_aside_is_kept_once_and_its_jobs_can_be_queued_again(self):
+        t = 1_800_000_000.0
+        failed = {"record_key": "f" * 64, "resource_owner": "example-org", "resource_name": "widget",
+                  "ref": "refs/heads/feature", "sha": "a" * 40, "command": "make test", "exit_code": 1,
+                  "duration_seconds": 12.5, "log_sha256": "c" * 64, "machine_id": "mac-1", "receipt_id": None,
+                  "caller_kind": "runner", "caller_id": "mac-1", "check_run_id": None, "created_at": t,
+                  "tree_sha": "b" * 40, "gate_name": "fast", "toolchain_digest": None, "source": "run",
+                  "job_id": "1" * 64}
+        passed = {**failed, "record_key": "e" * 64, "gate_name": "full", "exit_code": 0, "job_id": None}
+        aside = {"record_key": "f" * 64, "resource_owner": "example-org", "resource_name": "widget",
+                 "reason": "The runner's disk was full.", "caller_kind": "coordinator", "caller_id": "coord-acp",
+                 "created_at": t + 10}
+        job = {"job_id": "1" * 64, "resource_owner": "example-org", "resource_name": "widget",
+               "ref": "refs/heads/feature", "sha": "a" * 40, "tree_sha": "b" * 40, "gate_name": "fast",
+               "command": "make test", "runner": "linux", "requires": [], "timeout_minutes": 10,
+               "toolchain_digest": None, "reason": "pull_request", "state": "queued", "attempts": 0,
+               "claimed_by": None, "lease_until": None, "outcome": None, "created_at": t, "updated_at": t}
+        other = {**job, "job_id": "2" * 64, "gate_name": "full"}
+        latest = ("Example-Org", "widget", "b" * 40, "fast", None)
+        try:
+            with postgres_store.transaction() as store:
+                for row in (failed, passed):
+                    store.ci_report_insert(row)
+                for row in (job, other):
+                    store.ci_job_insert(row)
+                    store.ci_job_finish(row["job_id"], "done", "failure", t)
+                self.assertFalse(store.ci_job_insert(job), "a finished job stays finished")
+                self.assertEqual(store.ci_result_latest(*latest)["record_key"], "f" * 64)
+                self.assertTrue(store.ci_set_aside_insert(aside))
+                self.assertFalse(store.ci_set_aside_insert({**aside, "reason": "Another reason."}))
+                self.assertEqual(store.ci_jobs_set_aside("Example-Org", "widget", "b" * 40, "fast", t + 10), 1)
+            with postgres_store.transaction() as store:
+                self.assertEqual(store.ci_set_aside_get("f" * 64), aside)
+                self.assertIsNone(store.ci_set_aside_get("e" * 64))
+                self.assertEqual(store.ci_set_asides_list("Example-Org", "Widget"), [aside])
+                self.assertIsNone(store.ci_result_latest(*latest))
+                self.assertIsNone(store.ci_result_lookup(*latest), "nothing passed")
+                self.assertEqual(store.ci_report_get("f" * 64)["exit_code"], 1, "the failure is kept")
+                self.assertEqual(store.ci_job_get("2" * 64)["state"], "done", "another gate's job is untouched")
+                self.assertTrue(store.ci_job_insert({**job, "created_at": t + 20}))
+                self.assertEqual(store.ci_job_get("1" * 64)["state"], "queued")
+            for change in ({"record_key": "e" * 64}, {"record_key": "9" * 64}, {"caller_kind": "lane"}):
+                with self.subTest(change=change), self.assertRaises(postgres_store.StorageError):
+                    with postgres_store.transaction() as store:      # a pass, no result, or a lane
+                        store.connection.execute("ALTER TABLE ci_result_set_asides DISABLE TRIGGER "
+                                                 "ci_result_set_asides_append_only")
+                        store.connection.execute("DELETE FROM ci_result_set_asides")
+                        store.ci_set_aside_insert({**aside, **change})
+            for statement in ("UPDATE ci_result_set_asides SET reason = 'something else'",
+                              "DELETE FROM ci_result_set_asides", "TRUNCATE ci_result_set_asides"):
+                with psycopg.connect(DSN) as connection, self.subTest(statement=statement):
+                    with self.assertRaises(psycopg.Error):
+                        connection.execute(statement)
+        finally:
+            with psycopg.connect(DSN) as connection:
+                for table in ("ci_result_set_asides", "ci_reports"):
+                    connection.execute(f"ALTER TABLE {table} DISABLE TRIGGER {table}_append_only")
+                    connection.execute(f"DELETE FROM {table}")
+                    connection.execute(f"ALTER TABLE {table} ENABLE TRIGGER {table}_append_only")
+                connection.execute("DELETE FROM ci_jobs")
 
     def test_enrollment_rows_record_decisions_and_lease_adoptions(self):
         t = 1_800_000_000.0
@@ -831,7 +892,7 @@ class PostgresStoreTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
-        self.assertEqual([version for version, *_ in migration_files()], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19])
+        self.assertEqual([version for version, *_ in migration_files()], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20])
         postgres_store.validate_schema()
 
 

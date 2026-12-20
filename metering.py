@@ -1676,6 +1676,8 @@ RESERVATION_MOVES = frozenset({("reserved", "submitted"), ("reserved", "released
 
 # Why a claim closed a queued job instead of handing it out; queuing the same commit and gate again reopens these.
 CI_JOB_UNNEEDED = ("ALREADY_PASSED", "PULL_REQUEST_CLOSED")
+# A job whose result was set aside must run again, so it is queued afresh too.
+CI_JOB_REQUEUABLE = (*CI_JOB_UNNEEDED, "RESULT_SET_ASIDE")
 
 
 class MemoryLedger:
@@ -1685,6 +1687,7 @@ class MemoryLedger:
     def __init__(self):
         self.rows, self.grants, self.leases, self.ci_reports, self.ci_jobs = {}, {}, {}, {}, {}
         self.ci_logs, self.refusals, self.enrollment = {}, {}, {}
+        self.ci_set_asides = {}
         self.reservations, self.settlements, self.spend_grants = {}, [], {}
 
     def ledger_get(self, key):
@@ -1711,13 +1714,39 @@ class MemoryLedger:
         rows = sorted((r for r in self.ci_reports.values()
                        if r["resource_owner"] == owner.lower() and r["resource_name"] == name.lower()
                        and r.get("tree_sha") == tree_sha and r.get("gate_name") == gate_name
-                       and r.get("toolchain_digest") == toolchain_digest),
+                       and r.get("toolchain_digest") == toolchain_digest
+                       and r["record_key"] not in self.ci_set_asides),
                       key=lambda r: (-r["created_at"], r["record_key"]))
         return dict(rows[0]) if rows else None
 
+    def ci_set_aside_get(self, key):
+        row = self.ci_set_asides.get(key)
+        return dict(row) if row else None
+
+    def ci_set_aside_insert(self, row):
+        report = self.ci_reports.get(row["record_key"])
+        if report is None or report["exit_code"] == 0:
+            raise ValueError("only a failed result can be set aside")
+        if row["record_key"] in self.ci_set_asides:
+            return False
+        self.ci_set_asides[row["record_key"]] = dict(row)
+        return True
+
+    def ci_set_asides_list(self, owner, name):
+        return [dict(r) for r in self.ci_set_asides.values()
+                if (r["resource_owner"], r["resource_name"]) == (owner.lower(), name.lower())]
+
+    def ci_jobs_set_aside(self, owner, name, tree_sha, gate_name, now):
+        hit = [j for j in self.ci_jobs.values()
+               if (j["resource_owner"], j["resource_name"]) == (owner.lower(), name.lower())
+               and j["tree_sha"] == tree_sha and j["gate_name"] == gate_name and j["state"] in ("done", "failed")]
+        for job in hit:
+            job.update(state="cancelled", outcome="RESULT_SET_ASIDE", updated_at=now)
+        return len(hit)
+
     def ci_job_insert(self, job):
         old = self.ci_jobs.get(job["job_id"])
-        if old and not (old["state"] == "cancelled" and old["outcome"] in CI_JOB_UNNEEDED):
+        if old and not (old["state"] == "cancelled" and old["outcome"] in CI_JOB_REQUEUABLE):
             return False
         self.ci_jobs[job["job_id"]] = dict(job)
         return True
