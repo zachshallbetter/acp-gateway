@@ -7259,6 +7259,19 @@ def _unreadable(what, exc):
                          remedy="Retry in a minute if this was an outage. Nothing was changed.")
 
 
+def _release_unready(ready, owner, name):
+    """Why a release's commit may not ship, or None. Unlike a build from source, a release needs a CI result on its
+    commit: with none, nothing at all says this commit was tested."""
+    refused = metering.release_refusal(ready, owner, name, [])
+    if refused or ready["checks"]["total"]:
+        return refused
+    return metering.Outcome(
+        "DENY", "CI_MISSING", f"Commit {ready['sha'][:12]} has no check run, so ACP cannot tell that it was tested. "
+        "Commit statuses do not count.",
+        f"Run the project's gate on {ready['branch']} while this commit is its head, then ask again: "
+        "`acp gate <name> --force`, or `acp gate -- <command>`. ACP posts the result as a check run.", release=ready)
+
+
 def _release_answer(outcome, **extra):
     """A refusal made from the evidence, in the shape every decision has."""
     body = {"decision": outcome.decision, "reason": outcome.reason, "detail": outcome.detail, "remedy": outcome.remedy,
@@ -7327,6 +7340,8 @@ def upload_release(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
         project = providers.vercel_project(selected, now, team_id=team, fresh=True)
         release = providers.github_release(owner, name, tag, token_for)
         ready = providers.github_release_readiness(owner, name, sha, branch, token_for)
+        regions = providers.vercel_json_regions(
+            providers.github_json_file(owner, name, "vercel.json", sha, token_for))
     except providers.ProviderError as exc:
         raise _unreadable("the release or the project", exc)
     _linked_here(project, owner, name)
@@ -7337,7 +7352,7 @@ def upload_release(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
     if release["commit"] != sha:
         raise TargetError(409, "RELEASE_NOT_VERIFIED", f"Tag {tag} names another commit than sha.", field="sha",
                           remedy="Read the release again and send the commit its tag names.")
-    refused = metering.release_refusal(ready, owner, name, [])
+    refused = _release_unready(ready, owner, name)
     if refused:
         return _release_answer(refused, tag=tag, sha=sha)
     with transaction():
@@ -7377,7 +7392,8 @@ def upload_release(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
         return {**decision, "tag": tag, "sha": sha}
     try:
         listed = providers.vercel_upload_files(files, team)
-        made = providers.vercel_create_release(project, sha, branch, tag, manifest_sha256, listed, team)
+        made = providers.vercel_create_release(project, sha, branch, tag, manifest_sha256, listed, team,
+                                               regions=regions)
     except providers.DeploymentOutOfScope as exc:
         raise UpstreamError(502, "DEPLOY_OUT_OF_SCOPE", f"Vercel created deployment {exc.made['deployment_id']}, but "
                             f"not as approved: {exc.detail}. ACP will not promote it.",
@@ -7468,7 +7484,7 @@ def promote_release(body, caller, now=None, transaction=None, ledger=DEFAULT_LED
             raise _unreadable("what production runs", exc)
         ready["production"] = [{"project_id": live["project_id"], "sha": None if order == "first" else current,
                                 "order": order}]
-        refused = metering.release_refusal(ready, owner, name, [])
+        refused = _release_unready(ready, owner, name)
         if refused:
             if refused.reason == "DEPLOY_OLDER_THAN_PRODUCTION":
                 refused.remedy = "Promote a release of a newer commit. To go back on purpose, send rollback: true for " \

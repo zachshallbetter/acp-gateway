@@ -245,10 +245,12 @@ def test_the_deployment_is_production_with_no_traffic():
         return {"id": "dpl_new", "readyState": "QUEUED", "url": "w.vercel.app", "projectId": "prj_widget",
                 "target": "production"}
     with patch.dict("os.environ", {"ACP_VERCEL_TOKEN": "v"}):
-        made = providers.vercel_create_release(PROJECT, SHA, "main", TAG, "0" * 64, [{"file": "x"}], "team_a", fetch)
+        made = providers.vercel_create_release(PROJECT, SHA, "main", TAG, "0" * 64, [{"file": "x"}], "team_a", fetch,
+                                               regions=["pdx1"])
     url, body = asked[0]
     assert "prebuilt=1" in url and body["target"] == "production" and body["autoAssignCustomDomains"] is False, body
     assert body["meta"]["githubCommitSha"] == SHA and body["meta"][providers.RELEASE_META] == TAG, body
+    assert body["regions"] == ["pdx1"]
     assert "gitSource" not in body and made["deployment_id"] == "dpl_new", made
 
 
@@ -288,9 +290,37 @@ def enabled(**vercel):
     return body
 
 
+def test_a_release_keeps_the_regions_its_commit_names():
+    assert providers.vercel_json_regions(None) is None and providers.vercel_json_regions({}) is None
+    assert providers.vercel_json_regions({"regions": ["pdx1", "iad1"]}) == ["pdx1", "iad1"]
+    for bad in ("pdx1", [], ["PDX1"], [1], ["all"]):
+        provider_error(lambda bad=bad: providers.vercel_json_regions({"regions": bad}), "regions")
+    with world(config={"regions": ["pdx1"]}) as w:
+        w.upload()
+        assert w.regions == ["pdx1"]
+    with world() as w:
+        w.upload()
+        assert w.regions is None
+
+
+def test_a_commit_with_no_check_run_is_neither_uploaded_nor_promoted():
+    none = {"total": 0, "pending": [], "failed": []}
+    with world() as w:
+        good = w.ready
+        w.ready = {**good, "checks": none}
+        out = w.upload()
+        assert out["reason"] == "CI_MISSING" and "acp gate" in out["remedy"] and sent(w) == [], out
+        w.ready = good
+        w.upload()
+        w.ready = {**good, "checks": none}
+        assert w.promote()["reason"] == "CI_MISSING" and "promote" not in w.calls
+        w.live = live(served=True)
+        assert w.promote(rollback=True)["decision"] == "ALLOW", "going back needs no CI result"
+
+
 def live(**overrides):
     return {"deployment_id": "dpl_new", "url": "https://w.vercel.app", "state": "READY", "inspector_url": None,
-            "environment": "production", "project_id": "prj_widget", "sha": SHA, "served": False, **overrides}
+            "environment": "production", "project_id": "prj_widget", "sha": SHA, "served": False, "regions": ["pdx1"], **overrides}
 
 
 class World:
@@ -303,6 +333,7 @@ class World:
                       "checks": {"total": 1, "pending": [], "failed": []}}
         self.commit, self.live, self.order, self.production = SHA, live(), "ahead", OTHER
         self.gate, self.project, self.status, self.fail = None, PROJECT, ["succeeded"], {}
+        self.config = self.regions = None
         self.ledger, self.made = metering.MemoryLedger(), "dpl_new"
         for key, value in overrides.items():
             setattr(self, key, value)
@@ -326,9 +357,10 @@ class World:
                  "github_release_file": lambda o, n, a, cap, *r, **k:
                      self.files["archive" if cap == releases.MAX_ARCHIVE_BYTES else "manifest"],
                  "vercel_upload_files": self.call("files", lambda files, team=None: [{"file": f["path"]} for f in files]),
-                 "vercel_create_release": self.call("create", lambda *a, **k: {
+                 "github_json_file": lambda *a, **k: self.config,
+                 "vercel_create_release": self.call("create", lambda *a, **k: self.__setattr__("regions", k["regions"]) or {
                      k_: v for k_, v in live(state="QUEUED", deployment_id=self.made).items()
-                     if k_ not in ("sha", "served")}),
+                     if k_ not in ("sha", "served", "regions")}),
                  "vercel_release_state": self.call("state", lambda *a, **k: dict(self.live)),
                  "vercel_production_sha": lambda *a, **k: self.production,
                  "github_commit_order": lambda *a, **k: self.order,

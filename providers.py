@@ -543,14 +543,15 @@ def vercel_upload_files(files, team_id=None, send=_transfer):
              "mode": 0o100755 if f["executable"] else 0o100644} for f, d in zip(files, digests)]
 
 
-def vercel_create_release(project, sha, branch, tag, manifest_sha256, files, team_id=None, fetch=_fetch):
+def vercel_create_release(project, sha, branch, tag, manifest_sha256, files, team_id=None, fetch=_fetch, regions=None):
     """Create a production deployment of uploaded build output that takes no traffic (POST /v13/deployments with
     prebuilt, as `vercel deploy --prebuilt --prod --skip-domain` does) and return it once Vercel's answer shows it
-    is this project in production. githubCommitSha is how ACP reads back the commit production runs."""
+    is this project in production. githubCommitSha is how ACP reads back the commit production runs. `regions` are the
+    commit's own (vercel.json), which the build output does not carry; a function that names its own keeps them."""
     raw = fetch("vercel", _vercel_url("/v13/deployments", team_id, prebuilt="1", skipAutoDetectionConfirmation="1"),
                 _vercel_token(team_id),
                 body={"name": project["name"], "project": project["id"], "target": "production", "version": 2,
-                      "autoAssignCustomDomains": False, "files": files,
+                      "autoAssignCustomDomains": False, "files": files, **({"regions": regions} if regions else {}),
                       "meta": {"githubCommitSha": sha, "githubCommitRef": branch, RELEASE_META: tag,
                                "acpManifestSha256": manifest_sha256}})
     made = _deployment_view(raw, "deployment")
@@ -560,13 +561,25 @@ def vercel_create_release(project, sha, branch, tag, manifest_sha256, files, tea
     return made
 
 
+def vercel_json_regions(config):
+    """The function regions a commit's vercel.json names, or None for the project's default."""
+    regions = (config or {}).get("regions")
+    if regions is None:
+        return None
+    if not isinstance(regions, list) or not 1 <= len(regions) <= 30 or \
+            not all(isinstance(r, str) and re.fullmatch(r"[a-z]{3}[0-9]", r) for r in regions):
+        raise ProviderError("vercel", "DIVERGED", "vercel.json regions is not a list of region names")
+    return regions
+
+
 def vercel_release_state(deployment_id, team_id=None, fetch=_fetch):
-    """One deployment with its commit and whether it has served production (GET /v13/deployments/{id}). `served` is
-    True only when Vercel says PROMOTED; a missing or other substate is not proof. Never cached."""
+    """One deployment with its commit, its regions and whether it has served production (GET /v13/deployments/{id}).
+    `served` is True only when Vercel says PROMOTED; a missing or other substate is not proof. Never cached."""
     raw = fetch("vercel", _vercel_url("/v13/deployments/" + quote(deployment_id, safe=""), team_id),
                 _vercel_token(team_id))
     view = _deployment_view(raw, "deployment")
     return {**view, "sha": _deployment_sha(raw, "deployment"),
+            "regions": _need("vercel", raw, "regions", list, "deployment", optional=True),
             "served": _need("vercel", raw, "readySubstate", str, "deployment", optional=True) == "PROMOTED"}
 
 

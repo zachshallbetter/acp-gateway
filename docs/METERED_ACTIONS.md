@@ -547,7 +547,14 @@ project's own. `output/` holds what `vercel build --prod --standalone` wrote. AC
 - the tag, `sha` and the manifest name the same commit, and the tag and manifest the same version;
 - the manifest's sha256 is the `manifest_sha256` in the request;
 - every file in the archive is in the manifest with that hash, and none is missing or extra;
-- the commit is merged into the production branch and its CI passed.
+- the commit is merged into the production branch and its CI passed. The commit the tag names needs at least one check
+  run of its own. A commit status does not count, nor does a result on the pull request's head commit. Without hosted
+  CI, run `acp gate <name> --force` on the production branch while that commit is its head.
+
+Only files under `output/` go to Vercel; the archive may hold others, and the GitHub release may hold other files that
+ACP ignores. ACP sends the `regions` of the commit's `vercel.json` with the deployment. The sure way is to name them in
+each function's `.vc-config.json` (`"regions": ["pdx1"]`), which Vercel documents and the manifest then covers. A
+promotion's answer gives the deployment's actual `regions`.
 
 Limits: 64 MiB packed, 192 MiB unpacked, 5000 files, regular files only, and 10 uploads per project and UTC day.
 Uploads do not count as hosted builds or against the dollar cap. Vercel still runs a short step to unpack each one,

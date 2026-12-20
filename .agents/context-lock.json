@@ -6,7 +6,7 @@
   "selectedPaths": [],
   "sourceSelection": {
     "includedCount": 260,
-    "includedBytes": 3598617,
+    "includedBytes": 3602551,
     "excludedCounts": {
       "excluded-path": 1,
       "extension": 32,
@@ -19,14 +19,14 @@
     "repositories": [
       {
         "path": ".",
-        "commit": "b0eb909f8d2697d797eedd169dbf869f43233670",
+        "commit": "488f7c71e3eee1f4ad576fefb6597b85a8fa1f0c",
         "branch": "feat/release-deploys",
         "dirty": true,
         "remote": "https://github.com/zachshallbetter/acp-gateway.git"
       }
     ]
   },
-  "aggregateSourceDigest": "4ae3faddce55be28c3cd3a2244911af65c72a9b085c320a87f6b99c4a434784c",
+  "aggregateSourceDigest": "f9efd694c4a20b22b155126200d369e9be14d08934118e467c43e56c9403bd5a",
   "sources": [
     {
       "path": ".agents/acp/README.md",
@@ -900,8 +900,8 @@
     },
     {
       "path": "docs/METERED_ACTIONS.md",
-      "bytes": 45881,
-      "sha256": "9d2472d4e68deb12118846573df11d6b8c7a92faf3044b30493e42d1f0e43b9f"
+      "bytes": 46555,
+      "sha256": "f26ea3b4210e2b051d53743952dcd91224882d806b2c641a85e6192098d4623b"
     },
     {
       "path": "docs/OPERATIONS.md",
@@ -930,8 +930,8 @@
     },
     {
       "path": "gateway.py",
-      "bytes": 536870,
-      "sha256": "13652d2dccdf7f30851fca7091f9e4e5492c34bb827b5f7e53345281db9f4d82"
+      "bytes": 537812,
+      "sha256": "008064f5031ef7a9ff93e8954c49e395becca58495684e0cbf69ccac51c57732"
     },
     {
       "path": "github-app/manifest.json",
@@ -1060,8 +1060,8 @@
     },
     {
       "path": "providers.py",
-      "bytes": 106124,
-      "sha256": "397926bed646720cc94bc7b96a5eb7082e8af774427d25dab747c98047abee47"
+      "bytes": 106928,
+      "sha256": "cab24efabe92574d1456c6b3b33dd8c08fe31bc000c69846ce05164ee81bd779"
     },
     {
       "path": "pyproject.toml",
@@ -1310,8 +1310,8 @@
     },
     {
       "path": "test_releases.py",
-      "bytes": 32130,
-      "sha256": "57b1f25b2498bcfee73fb29f07546778b70905f77e94fdf91074d48059234ff3"
+      "bytes": 33644,
+      "sha256": "14a7d219ac1c05d534f128e588a8d008c0a2dc819902ef0c34d47cfe40e0a3b4"
     },
     {
       "path": "test_vercel_adapter.py",
