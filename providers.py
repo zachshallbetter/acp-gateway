@@ -274,15 +274,23 @@ def vercel_deployment_sha(id_or_url, team_id=None, fetch=_fetch):
     return _deployment_sha(raw, "deployment")
 
 
+NEVER_IN_PRODUCTION = "none"
+PRODUCTION_ROWS = 20
+
+
 def vercel_production_sha(project_id, team_id=None, fetch=_fetch):
-    """The commit the project's current production deployment was built from, or None when there is none or it
-    came from a folder upload (GET /v6/deployments, newest READY production deployment). One Vercel holds back
-    (STAGED: never served production, such as one a check blocks) is not what production runs. Never cached."""
+    """The commit the project's current production deployment was built from (GET /v6/deployments, newest READY
+    production deployment). One Vercel holds back (STAGED: never served production, such as one a check blocks) is
+    not what production runs. NEVER_IN_PRODUCTION when the whole listing holds none that served production, and
+    None when the commit is unknown: a folder upload, or a full page of held ones that may hide it. Never cached."""
     raw = fetch("vercel", _vercel_url("/v6/deployments", team_id, projectId=project_id, target="production",
-                                      state="READY", limit=20), _vercel_token(team_id))
-    rows = [r for r in _need("vercel", raw, "deployments", list, "deployments")
+                                      state="READY", limit=PRODUCTION_ROWS), _vercel_token(team_id))
+    listed = _need("vercel", raw, "deployments", list, "deployments")
+    rows = [r for r in listed
             if _need("vercel", r, "readySubstate", str, "deployments[]", optional=True) != "STAGED"]
-    return _deployment_sha(rows[0], "deployments[]") if rows else None
+    if not rows:
+        return NEVER_IN_PRODUCTION if len(listed) < PRODUCTION_ROWS else None
+    return _deployment_sha(rows[0], "deployments[]")
 
 
 # A deployment in one of these states is not one ACP reuses: it failed or was stopped, so asking again builds anew.
@@ -1640,6 +1648,10 @@ def build_evidence(action, policy, claim, context, token_for, now=None, fetch=_f
                 release["production"] = []
                 for project_id in vercel.get("project_ids", []):
                     current = vercel_production_sha(project_id, vercel.get("team_id"), fetch)
+                    if current == NEVER_IN_PRODUCTION:
+                        # Nothing to roll back: the first production deployment has no order to check.
+                        release["production"].append({"project_id": project_id, "sha": None, "order": "first"})
+                        continue
                     release["production"].append({
                         "project_id": project_id, "sha": current,
                         "order": github_commit_order(owner, name, current, shipped, token_for, fetch)

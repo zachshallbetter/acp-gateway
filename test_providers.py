@@ -1015,7 +1015,10 @@ def test_a_deployment_vercel_holds_back_is_not_what_production_runs():
             {"uid": "dpl_live", "readySubstate": "PROMOTED", "meta": {"githubCommitSha": PRODUCTION_SHA}}]
     with creds():
         assert providers.vercel_production_sha("prj_widget", None, Fake({"/v6/": {"deployments": rows}})) == PRODUCTION_SHA
-        assert providers.vercel_production_sha("prj_widget", None, Fake({"/v6/": {"deployments": rows[:1]}})) is None
+        assert providers.vercel_production_sha("prj_widget", None, Fake({"/v6/": {"deployments": rows[:1]}})) == \
+            providers.NEVER_IN_PRODUCTION
+        assert providers.vercel_production_sha("prj_widget", None, Fake({"/v6/": {"deployments": rows[:1] * 20}})) is None, \
+            "a full page of held deployments may hide the live one"
 
 
 # ---- the ACP check on a production deployment (#252) -----------------------
@@ -1096,12 +1099,22 @@ def test_a_redeploy_ships_the_named_deployments_commit_not_the_checkout():
 def test_a_production_deployment_with_no_commit_is_unknown_and_not_compared():
     with creds():
         fresh()
-        routes = release_routes("identical", GREEN, production_sha=None)
+        routes = {**release_routes("identical", GREEN), "/v6/deployments?": {"deployments": [{"uid": "dpl_up", "meta": {}}]}}
         fake = Fake(routes)
         seen = providers.build_evidence("hosted_build", POLICY, CLAIM,
                                         {"trigger": "cli_deploy", "ref": "refs/heads/main", "new_sha": SHA},
                                         token_for, NOW, fake)
         assert seen["release"]["production"] == [{"project_id": "prj_widget", "sha": None, "order": "unknown"}]
+
+
+def test_a_projects_first_production_deployment_has_nothing_to_be_older_than():
+    held = {"deployments": [{"uid": "dpl_held", "readySubstate": "STAGED", "meta": {"githubCommitSha": SHA}}]}
+    with creds():
+        for listing in ({"deployments": []}, held):
+            fresh()
+            seen = production_deploy({**release_routes("identical", GREEN), "/v6/deployments?": listing})
+            assert seen["release"]["production"] == [{"project_id": "prj_widget", "sha": None, "order": "first"}], seen
+            assert seen["release"]["merged"] is True
 
 
 def test_a_deploy_without_a_commit_records_none_and_a_preview_is_not_checked():

@@ -1683,7 +1683,7 @@ def test_a_deploy_older_than_production_is_refused_except_for_the_owner():
             rollback = decide(request(trigger="cli_deploy", ref="refs/heads/main"), ledger, caller=owner,
                               provide=released(release, builds=vercel))
             assert rollback["decision"] == "ALLOW", ("the owner may roll back on purpose", order, rollback)
-        for order in ("ahead", "identical"):
+        for order in ("ahead", "identical", "first"):
             fresh()
             release = {**readiness(), "production": [{"project_id": "prj_widget", "sha": "9" * 40, "order": order}]}
             out = decide(request(trigger="cli_deploy", ref="refs/heads/main"), metering.MemoryLedger(),

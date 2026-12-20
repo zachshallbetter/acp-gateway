@@ -737,7 +737,7 @@ def release_refusal(release, owner, name, builds, owner_rollback=False):
                        f"Deploy from a checkout of {branch}, or run `acp deploy` with the commit, then ask again.",
                        builds=builds)
     sha = release["sha"]
-    behind = [p for p in release.get("production") or [] if p["order"] != "identical" and p["order"] != "ahead"]
+    behind = [p for p in release.get("production") or [] if p["order"] not in ("identical", "ahead", "first")]
     if behind and not owner_rollback:
         p = behind[0]
         if p["order"] == "unknown":

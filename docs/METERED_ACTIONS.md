@@ -49,7 +49,8 @@ A repository opts in by listing the first three in its policy's
    runs failed (`CI_FAILED`). A Vercel production CLI deploy must also not be behind what
    production runs: ACP compares it with each project's current production deployment and refuses
    one that is older or not built on top of it (`DEPLOY_OLDER_THAN_PRODUCTION`), or whose
-   production commit it cannot read (`PRODUCTION_REVISION_UNREADABLE`); only the owner's
+   production commit it cannot read (`PRODUCTION_REVISION_UNREADABLE`; a project that has never had a live
+   production deployment has none to compare and is not refused); only the owner's
    credential may roll production back. `vercel redeploy` and `vercel promote` ship the deployment
    they name, so the client sends it as `context.deployment` and ACP checks that deployment's
    commit, not the caller's checkout. While check runs are still going, or none has started though a
