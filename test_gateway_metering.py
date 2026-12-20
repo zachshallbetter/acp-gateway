@@ -1070,6 +1070,25 @@ def test_build_admission_decides_on_the_registers_facts():
         assert ledger.ledger_count(metering.budget_day(NOW), ["build_admission"]) == 4
 
 
+def test_the_same_command_on_another_commit_is_not_a_duplicate():
+    def ask(commit, *running):
+        body = admission(running=[{"project": "peel", "command": "./scripts/conformance.sh", **r} for r in running])
+        if commit:
+            body["context"]["admission"]["commit"] = commit
+        return decide(body, metering.MemoryLedger())
+    one, two = "1" * 40, "2" * 40
+    with env():
+        fresh()
+        other = ask(two, {"commit": one})
+        assert other["reason"] == "BUILD_ADMITTED", other
+        assert other["admission_state"]["not_duplicate"] == "SATISFIED", other
+        assert ask(one, {"commit": one})["reason"] == "BUILD_DUPLICATE"
+        mixed = ask(two, {"commit": one, "receipt_id": "rcpt-1"}, {"commit": two, "receipt_id": "rcpt-2"})
+        assert mixed["reason"] == "BUILD_DUPLICATE" and "rcpt-2" in mixed["detail"], mixed
+        for commit, running in ((None, {"commit": one}), (two, {}), (None, {})):
+            assert ask(commit, running)["reason"] == "BUILD_DUPLICATE", "an unknown commit is not proof of another build"
+
+
 def test_the_signed_budget_policy_sets_the_admission_contract():
     strict = {"version": 2, "private_cache": "refuse", "project_slots_while_others_wait": 2}
     with env(budget_doc=False, ACP_BUDGET_POLICY=json.dumps(signed(
@@ -1094,7 +1113,9 @@ def test_build_admission_facts_are_validated():
         fresh()
         for broken in ({"project": "p"}, {"project": "p", "command": "x", "running": "many"},
                        {"project": "p", "command": "x", "attribution": {"session_id": "s", "token": "t"}},
-                       {"project": "p", "command": "x", "cache": "elsewhere"}):
+                       {"project": "p", "command": "x", "cache": "elsewhere"},
+                       {"project": "p", "command": "x", "commit": "main"},
+                       {"project": "p", "command": "x", "running": [{"project": "p", "commit": "abc"}]}):
             body = admission()
             body["context"]["admission"] = broken
             try:

@@ -3621,7 +3621,7 @@ def authorize(request, verifier=None, admin=False, now=None, caller=None, provid
                       if action == "database.migrate" else {}),
                    **({"action_context": dns_authorization.context(action, context)} if action in dns_authorization.ACTIONS else {}),
                    **({"admission": {name: (context.get("admission") or {}).get(name)
-                                     for name in ("project", "label", "command", "cache", "attribution")},
+                                     for name in ("project", "label", "command", "commit", "cache", "attribution")},
                        "admission_state": extra.get("admission_state")}
                       if action == "build_admission" else {}),
                    **({"budget": {"exceeded": extra["budget"]["exceeded"]}}

@@ -86,10 +86,10 @@ ADMISSION_CONTRACT = {"version": 1,
                       "private_cache": "note"}                # a cargo build off the shared cache: refuse | note
 ADMISSION_CHOICES = {"duplicates": ("refuse", "note"), "unattributed": ("refuse_unless_interactive", "note"),
                      "private_cache": ("refuse", "note")}
-ADMISSION_FIELDS = frozenset({"contract", "project", "repo", "label", "command", "cache", "attribution",
+ADMISSION_FIELDS = frozenset({"contract", "project", "repo", "label", "command", "commit", "cache", "attribution",
                               "running", "queued_projects"})
 ATTRIBUTION_FIELDS = frozenset({"session_id", "host_session_id", "message_address", "subagent", "interactive"})
-RUNNING_FIELDS = frozenset({"project", "command", "session_id", "receipt_id", "since"})
+RUNNING_FIELDS = frozenset({"project", "command", "commit", "session_id", "receipt_id", "since"})
 
 CONTEXT_FIELDS = frozenset({"trigger", "provider", "workflow", "run_id", "tool_use_id", "model",
                             "reason", "machine_id", "admission", "priority", "base_ref", "pr_event",
@@ -290,6 +290,11 @@ def _short_text(value, field, limit):
     return value
 
 
+def _commit_id(value, field):
+    if value is not None and (not isinstance(value, str) or not FULL_SHA.match(value)):
+        raise MeteringError(f"{field} must be a full commit id.", field, "Send git rev-parse HEAD, or leave it out.")
+
+
 def validated_admission(raw):
     """The register's facts about one build admission, checked field by field (context.admission)."""
     field = "context.admission"
@@ -300,6 +305,7 @@ def validated_admission(raw):
         _short_text(raw.get(name), f"{field}.{name}", limit)
     if not raw.get("project") or not raw.get("command"):
         raise MeteringError(f"{field} needs project and command.", field)
+    _commit_id(raw.get("commit"), f"{field}.commit")
     if raw.get("cache") not in (None, "shared", "private", "not_cargo"):
         raise MeteringError(f"{field}.cache must be shared, private or not_cargo.", f"{field}.cache")
     attribution = raw.get("attribution") or {}
@@ -319,6 +325,7 @@ def validated_admission(raw):
     for r in running:
         for name, limit in (("project", 128), ("command", 400), ("session_id", 256), ("receipt_id", 64)):
             _short_text(r.get(name), f"{field}.running.{name}", limit)
+        _commit_id(r.get("commit"), f"{field}.running.commit")
     queued = raw.get("queued_projects") or []
     if not isinstance(queued, list) or len(queued) > 64 or not all(isinstance(q, str) and len(q) <= 128 for q in queued):
         raise MeteringError(f"{field}.queued_projects must list at most 64 project names.", f"{field}.queued_projects")
@@ -343,6 +350,14 @@ def validated_admission_contract(raw):
     return merged
 
 
+def same_build(running, admission):
+    """Whether a running build is the one asking: same project and command, and not known to be on another commit.
+    A register that does not send commits is compared on project and command alone."""
+    commits = (running.get("commit"), admission.get("commit"))
+    return (running.get("project"), running.get("command")) == (admission["project"], admission["command"]) \
+        and (None in commits or commits[0] == commits[1])
+
+
 def admission_state(admission):
     """Each required property of taking a slot: SATISFIED, VIOLATED or GRAY, on the register's facts."""
     attribution = admission.get("attribution") or {}
@@ -351,7 +366,7 @@ def admission_state(admission):
     others_waiting = [q for q in admission.get("queued_projects") or [] if q != admission["project"]]
     cache = admission.get("cache")
     return {"attributable": "SATISFIED" if attribution.get("session_id") or attribution.get("interactive") else "GRAY",
-            "not_duplicate": "VIOLATED" if any(r.get("command") == admission["command"] for r in mine) else "SATISFIED",
+            "not_duplicate": "VIOLATED" if any(same_build(r, admission) for r in mine) else "SATISFIED",
             "within_project_share": None,   # filled against the contract's slot count
             "shared_cache": {"shared": "SATISFIED", "private": "VIOLATED"}.get(cache, "GRAY"),
             "_mine": len(mine), "_others_waiting": bool(others_waiting)}
@@ -365,8 +380,7 @@ def decide_admission(admission, contract):
         else "SATISFIED"
     extra = {"admission_state": state, "admission_contract": contract["version"]}
     if state["not_duplicate"] == "VIOLATED" and contract["duplicates"] == "refuse":
-        same = next(r for r in admission.get("running") or []
-                    if r.get("project") == admission["project"] and r.get("command") == admission["command"])
+        same = next(r for r in admission.get("running") or [] if same_build(r, admission))
         return Outcome("DENY", "BUILD_DUPLICATE",
                        f"{admission['project']} is already running this exact build"
                        + (f" (receipt {same['receipt_id']})" if same.get("receipt_id") else "") + ".",

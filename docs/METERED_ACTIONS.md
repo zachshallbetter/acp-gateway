@@ -411,12 +411,13 @@ redirects. Railway queries are fixed and never read variables.
 | `build_admission` | `tool_use_id` (the register's ticket), `machine_id`, `reason`, `admission` (below) | `repository_claim`, top-level `session_id` |
 
 `admission` is the register's facts at the moment of admission: `{contract, project, repo, label,
-command, cache (shared, private, not_cargo), attribution {session_id, host_session_id,
-message_address, subagent, interactive}, running [{project, command, session_id, receipt_id, since}],
-queued_projects [...]}`. ACP evaluates four properties on them, each SATISFIED, VIOLATED or GRAY:
-`attributable` (a session, or the owner at a terminal), `not_duplicate` (no identical build running for
-the project), `within_project_share` (the project holds fewer slots than the contract allows while
-other projects wait) and `shared_cache`. The contract maps them to a decision:
+command, commit, cache (shared, private, not_cargo), attribution {session_id, host_session_id,
+message_address, subagent, interactive}, running [{project, command, commit, session_id, receipt_id,
+since}], queued_projects [...]}`. ACP evaluates four properties on them, each SATISFIED, VIOLATED or GRAY:
+`attributable` (a session, or the owner at a terminal), `not_duplicate` (no build of the project running
+the same command on the same commit; when either build's commit isn't given, the same command counts as a
+duplicate), `within_project_share` (the project holds fewer slots than the contract allows while other
+projects wait) and `shared_cache`. The contract maps them to a decision:
 
 | Property state | Default contract | Decision |
 |---|---|---|
