@@ -674,8 +674,8 @@ def dispose(action: str, asked: dict, status: int, body: object, fail_closed: bo
         return synthetic(action, "ACP_NOT_GOVERNING",
                          "ACP answered ALLOW because no policy governs this repository "
                          f"({body.get('reason')}). The profile is fail-closed, so that is not an "
-                         "authorization. The repository owner enrolls it with acp-gateway "
-                         "scripts/policy-admin.py enroll OWNER/NAME --apply.",
+                         "authorization. `.agents/acp/acp init` asks ACP to register it and says "
+                         "why when it does not.",
                          gateway_decision={k: body.get(k) for k in ("decision", "reason", "policy_effect",
                                                                     "request_id")})
     granted = body.get("authorized_action") or {}
@@ -1009,8 +1009,8 @@ def cmd_notice(args, cfg) -> int:
     if status != 200 or not isinstance(reply, dict):
         return 3
     if reply.get("governed") is not True:
-        print("NOT GOVERNED: no active ACP policy names this repository. Enroll it: "
-              "the repository owner runs acp-gateway scripts/policy-admin.py enroll OWNER/NAME --apply",
+        print("NOT GOVERNED: no active ACP policy names this repository. "
+              ".agents/acp/acp init asks ACP to register it, and says why when it does not",
               file=sys.stderr)
         return 0 if args.allow_ungoverned else 5
     blocked = control_state_problem(reply)

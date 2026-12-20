@@ -20,7 +20,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import acp
 import acp_endpoint_registry
@@ -243,8 +243,7 @@ def cmd_status(args, cfg) -> int:
                 level = "FAIL" if cfg.get("fail_closed") else "WARN"
                 report.add("S008", "policy", level, f"no ACP policy governs {cfg['owner']}/{cfg['name']}; "
                            "protected actions are refused",
-                           f"the repository owner runs (acp-gateway) scripts/policy-admin.py enroll "
-                           f"{cfg['owner']}/{cfg['name']} --apply")
+                           ".agents/acp/acp init (ACP registers the repository, or says why not)")
             else:
                 state = body.get("authorization_state")
                 if state not in (None, "NORMAL"):
@@ -382,12 +381,145 @@ def cmd_init(args, cfg) -> int:
         block = ["", "# ACP: per-machine state stays out; .agents/ and AGENTS.md stay in", *additions]
         write_text(gitignore, "\n".join(existing + block) + "\n", args.dry_run, ".gitignore")
 
+    if owner and name and not args.offline:
+        if args.dry_run:
+            print(f"would: ask ACP to register {owner}/{name}")
+        elif endpoint_ok:
+            print(acp.scrub(f"registration: {register_with_acp(cfg)}", cfg))
+        if args.protect:
+            print(f"branch protection: {protect_default_branch(f'{owner}/{name}', not args.dry_run)[1]}")
+
     if missing:
         print("still needed:")
         for item in missing:
             print(f"  - {item}")
     print("next: .agents/acp/acp status")
     return 0
+
+
+# ------------------------------------------------------------------ registration and branch protection
+
+def register_with_acp(cfg: dict) -> str:
+    """Ask ACP one harmless question. ACP registers an ungoverned repository on its first request, so this is enough."""
+    repository = f"{cfg['owner']}/{cfg['name']}"
+    body = {"action": "repository.read", "principal": acp.principal(cfg), "context": {},
+            "repository_claim": {k: v for k, v in (("owner", cfg["owner"]), ("name", cfg["name"]),
+                                                   ("remote_url", cfg.get("remote"))) if v}}
+    try:
+        status, answer = acp.call(cfg, "POST", "/internal/authorize", body)
+    except acp.Unreachable as exc:
+        return f"not checked: {exc}. ACP registers {repository} on its first request."
+    if status != 200 or not isinstance(answer, dict):
+        return f"not checked: the gateway answered HTTP {status}. ACP registers {repository} on its first request."
+    if answer.get("policy_id"):
+        return f"{repository} is governed by {one_line(answer['policy_id'])} v{answer.get('policy_version')}"
+    return f"ACP did not register {repository}: {one_line(answer.get('detail') or answer.get('reason'))}"
+
+
+# What every default branch gets: no force push and no deletion. Fast-forward pushes and merges are unaffected.
+DEFAULT_BRANCH_RULES = ("deletion", "non_fast_forward")
+DEFAULT_BRANCH_RULESET = {
+    "name": "Protect default branch", "target": "branch", "enforcement": "active", "bypass_actors": [],
+    "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+    "rules": [{"type": rule} for rule in DEFAULT_BRANCH_RULES]}
+
+
+def gh_api(path: str, body: dict | None = None) -> tuple[object, str | None]:
+    """(answer, None) from one GitHub call with the user's own `gh` sign-in, or (None, why not). A body makes it a POST."""
+    command = ["gh", "api", path, *(["--method", "POST", "--input", "-"] if body is not None else [])]
+    try:
+        result = subprocess.run(command, input=json.dumps(body) if body is not None else None,
+                                stdin=subprocess.DEVNULL if body is None else None,
+                                capture_output=True, text=True, timeout=30)
+    except FileNotFoundError:
+        return None, "the GitHub CLI (gh) is not installed"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, f"gh did not answer: {type(exc).__name__}"
+    if result.returncode != 0:
+        return None, one_line(result.stderr or result.stdout, 200) or f"gh exited {result.returncode}"
+    try:
+        return json.loads(result.stdout), None
+    except ValueError:
+        return None, "gh returned no JSON"
+
+
+def branch_protection(repository: str) -> tuple[str, str]:
+    """(PROTECTED | UNPROTECTED | UNKNOWN, detail) for a repository's default branch, from rulesets and classic rules."""
+    repo, problem = gh_api(f"repos/{repository}")
+    branch = repo.get("default_branch") if isinstance(repo, dict) else None
+    if not branch:
+        return "UNKNOWN", problem or "GitHub named no default branch"
+    ref = quote(branch, safe="")
+    rules, problem = gh_api(f"repos/{repository}/rules/branches/{ref}")
+    if not isinstance(rules, list):
+        return "UNKNOWN", problem or "GitHub's rules answer was not a list"
+    missing = set(DEFAULT_BRANCH_RULES) - {rule.get("type") for rule in rules if isinstance(rule, dict)}
+    if not missing:
+        return "PROTECTED", f"{branch} refuses force pushes and deletion (ruleset)"
+    classic, problem = gh_api(f"repos/{repository}/branches/{ref}/protection")
+    if isinstance(classic, dict):
+        for rule, setting in (("deletion", "allow_deletions"), ("non_fast_forward", "allow_force_pushes")):
+            if (classic.get(setting) or {}).get("enabled") is False:
+                missing.discard(rule)
+        if not missing:
+            return "PROTECTED", f"{branch} refuses force pushes and deletion (branch protection)"
+    elif "HTTP 404" not in (problem or ""):
+        return "UNKNOWN", problem or "GitHub's protection answer was not an object"
+    allowed = [label for rule, label in (("non_fast_forward", "force pushes"), ("deletion", "deletion")) if rule in missing]
+    return "UNPROTECTED", f"{branch} allows {' and '.join(allowed)}"
+
+
+def protect_default_branch(repository: str, apply: bool) -> tuple[bool, str]:
+    """(protected, line to print). Adds DEFAULT_BRANCH_RULESET when a rule is missing; never edits an existing rule."""
+    state, detail = branch_protection(repository)
+    if state == "PROTECTED":
+        return True, f"{repository}: {detail}"
+    if state == "UNKNOWN":
+        return False, f"{repository}: not checked: {detail}"
+    if not apply:
+        return False, f"{repository}: {detail}; would add a ruleset that refuses both"
+    created, problem = gh_api(f"repos/{repository}/rulesets", DEFAULT_BRANCH_RULESET)
+    if created is None:
+        return False, f"{repository}: {detail}; GitHub did not add the ruleset: {problem}"
+    state, detail = branch_protection(repository)
+    return state == "PROTECTED", f"{repository}: {'protected now; ' if state == 'PROTECTED' else ''}{detail}"
+
+
+def owned_repositories(owner: str) -> tuple[list[str], str | None]:
+    """The owner's repositories this sign-in administers, archived ones and forks left out."""
+    found: list[str] = []
+    for page in range(1, 11):
+        batch, problem = gh_api(f"user/repos?affiliation=owner,organization_member&per_page=100&page={page}")
+        if not isinstance(batch, list):
+            return [], problem or "GitHub's repository list was not a list"
+        found += [repo["full_name"] for repo in batch
+                  if repo["owner"]["login"].lower() == owner.lower() and not repo["archived"] and not repo["fork"]
+                  and (repo.get("permissions") or {}).get("admin")]
+        if len(batch) < 100:
+            break
+    return sorted(found, key=str.lower), None
+
+
+def cmd_protect_branch(args, cfg) -> int:
+    repositories = list(args.repositories)
+    if args.owner:
+        owned, problem = owned_repositories(args.owner)
+        if problem:
+            print(f"could not list {args.owner}'s repositories: {problem}", file=sys.stderr)
+            return 2
+        repositories += [name for name in owned if name not in repositories]
+    elif not repositories and cfg.get("owner") and cfg.get("name"):
+        repositories = [f"{cfg['owner']}/{cfg['name']}"]
+    if not repositories or any(not re.fullmatch(r"[\w.-]+/[\w.-]+", name) for name in repositories):
+        print("name repositories as OWNER/NAME, or --owner LOGIN for all of that owner's", file=sys.stderr)
+        return 2
+    results = [protect_default_branch(name, args.apply) for name in repositories]
+    for _, line in results:
+        print(line)
+    protected = sum(ok for ok, _ in results)
+    print(f"{protected} of {len(results)} protected" + ("" if args.apply or protected == len(results)
+                                                      else "; dry run: pass --apply to protect the rest"))
+    return 0 if protected == len(results) else 1
 
 
 # ------------------------------------------------------------------ login / logout
@@ -1025,6 +1157,8 @@ class DoctorChecks:
         self.register()
         self.vercel()
         self.workflows()
+        if not self.offline:
+            self.protection()
 
     def profile(self) -> None:
         path, profile = read_profile()
@@ -1127,9 +1261,10 @@ class DoctorChecks:
     def enrollment(self, repository: str, body: dict) -> None:
         enroll = one_line(body.get("enroll_command") or
                           f"the repository owner runs (acp-gateway) scripts/policy-admin.py enroll {repository} --apply")
+        register = ".agents/acp/acp init (ACP registers the repository, or says why not)"
         projects = [item for item in body.get("projects") or [] if isinstance(item, dict)]
         if body.get("governed") is not True:
-            self.add("FAIL", "D005", f"no ACP policy governs {repository}; protected actions are refused", enroll)
+            self.add("FAIL", "D005", f"no ACP policy governs {repository}; protected actions are refused", register)
         gaps = 0
         for item in projects:
             state = item.get("status")
@@ -1243,6 +1378,19 @@ class DoctorChecks:
             level = "FAIL" if any(item[0] == "FAIL" for item in issues) else "WARN"
             self.add(level, "D009", f"{label}: " + "; ".join(item[1] for item in issues),
                      *(f"{label}, {item[2]}" for item in issues))
+
+
+    def protection(self) -> None:
+        if not (self.cfg.get("owner") and self.cfg.get("name")):
+            self.add("WARN", "D010", "branch protection not checked: repository owner/name unknown (D005)")
+            return
+        state, detail = branch_protection(f"{self.cfg['owner']}/{self.cfg['name']}")
+        if state == "UNKNOWN":
+            self.add("WARN", "D010", f"branch protection not checked: {detail}", "gh auth status")
+        elif state == "PROTECTED":
+            self.add("PASS", "D010", detail)
+        else:
+            self.add("FAIL", "D010", f"{detail} on GitHub", ".agents/acp/acp protect-branch --apply")
 
 
 def append_gitignore(path: Path, existing: list[str]) -> None:
@@ -2057,10 +2205,18 @@ def register(sub) -> None:
     p.add_argument("--auto-deploy", dest="auto_deploy", action="store_true", default=None,
                    help="declare that main deploys production")
     p.add_argument("--no-auto-deploy", dest="auto_deploy", action="store_false")
-    p.add_argument("--offline", action="store_true", help="do not ask the gateway for boards")
+    p.add_argument("--no-protect", dest="protect", action="store_false",
+                   help="leave the default branch's GitHub protection as it is")
+    p.add_argument("--offline", action="store_true", help="ask neither the gateway nor GitHub")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--yes", action="store_true", help="non-interactive (CI)")
     p.set_defaults(fn=cmd_init)
+
+    p = sub.add_parser("protect-branch", help="refuse force pushes to and deletion of the default branch on GitHub")
+    p.add_argument("repositories", nargs="*", metavar="OWNER/NAME", help="default: this project's repository")
+    p.add_argument("--owner", help="every repository of this account you administer, except archived ones and forks")
+    p.add_argument("--apply", action="store_true", help="add the missing protection (default: a dry run)")
+    p.set_defaults(fn=cmd_protect_branch)
 
     p = sub.add_parser("login", help="store the gateway token in the macOS Keychain (hidden prompt)")
     p.add_argument("--account", help="Keychain account (default: the endpoint's)")
@@ -2111,7 +2267,7 @@ def register(sub) -> None:
     p = sub.add_parser("doctor", help="check this project is set up for ACP, with the exact fix for each gap")
     p.add_argument("--fix", action="store_true", help="also apply the safe local fixes, asking before each")
     p.add_argument("--yes", action="store_true", help="with --fix, apply every fix without asking")
-    p.add_argument("--offline", action="store_true", help="skip the checks that ask a gateway")
+    p.add_argument("--offline", action="store_true", help="skip the checks that ask a gateway or GitHub")
     p.set_defaults(fn=cmd_doctor)
 
     p = sub.add_parser("ci", help="list the repository's workflows: what starts each, its runners, inputs and cost; "

@@ -1,15 +1,16 @@
 {
   "format": "2",
-  "generatorVersion": "0.8.11",
+  "generatorVersion": "0.8.12",
   "root": ".",
   "validityBasis": "aggregate-source-digest",
   "selectedPaths": [],
   "sourceSelection": {
-    "includedCount": 254,
-    "includedBytes": 3316820,
+    "includedCount": 256,
+    "includedBytes": 3429606,
     "excludedCounts": {
       "excluded-path": 1,
-      "extension": 13
+      "extension": 32,
+      "unselected-profile": 10
     }
   },
   "repositoryState": {
@@ -18,34 +19,34 @@
     "repositories": [
       {
         "path": ".",
-        "commit": "36998d693e424cf2dc81705fbec64f89adc92278",
-        "branch": "chore/adopt-bootstrap",
+        "commit": "d3166276b2ace9bb5bdd9ab10a469667f873f0a6",
+        "branch": "chore/bootstrap-0.8.12",
         "dirty": true,
         "remote": "https://github.com/zachshallbetter/acp-gateway.git"
       }
     ]
   },
-  "aggregateSourceDigest": "df6fda89068c979f8d601b12c61dd00900c8b603c8701d6803a841d685fb7bc5",
+  "aggregateSourceDigest": "dca18e0b64cab6429b10bc33ef73dd7ffa1784fe0a0cb1719d9fb668f6505466",
   "sources": [
     {
       "path": ".agents/acp/README.md",
-      "bytes": 47855,
-      "sha256": "320543460b24b92b99c32a3e8ab2dc162721623c2a9a6062309f31f8dfa0f308"
+      "bytes": 49284,
+      "sha256": "fc52a072a88c36dcee8a9ad5544859e335022cdf69473f887f8b9a2c76feaa3f"
     },
     {
       "path": ".agents/acp/lib/acp-check.py",
-      "bytes": 21013,
-      "sha256": "20640e72877438b848888a49e2277333d9722a85b728492f57bdf9f7be17e782"
+      "bytes": 20951,
+      "sha256": "b44453ac4430df2f79dfbf51838e4dfb9002b84eaecb0fac664443c882e2883c"
     },
     {
       "path": ".agents/acp/lib/acp.py",
-      "bytes": 76490,
-      "sha256": "fa5e1a7d07bfdd291a277f5d5bde8e35c2c08237e5155282cd4dbc07c761dbb7"
+      "bytes": 76445,
+      "sha256": "eef904245411425b25244d60568a9f0bb8ce990a476a11aef665b31bf24939fa"
     },
     {
       "path": ".agents/acp/lib/acp_commands.py",
-      "bytes": 116165,
-      "sha256": "e777dec43bc52ca489b0c53693ac714e67824fc773f26fc6636a51e132691627"
+      "bytes": 125037,
+      "sha256": "2f976259208da978a37ee8653bbf6c052e07823a8ada0d60b7752dca3a55f1b6"
     },
     {
       "path": ".agents/acp/lib/acp_endpoint_registry.py",
@@ -80,7 +81,7 @@
     {
       "path": ".agents/bootstrap/RELEASE.json",
       "bytes": 18153,
-      "sha256": "16bd74858979e292dd467c1a8678e7cd61b4120301e13554715b58152548a1a3"
+      "sha256": "56622fb453f64d834daefbdbb9ecd63d45254268850c2743e4b1eba1e42e714e"
     },
     {
       "path": ".agents/bootstrap/docs/AGENT_CAPABILITIES.md",
@@ -164,8 +165,8 @@
     },
     {
       "path": ".agents/bootstrap/docs/README_STANDARD.md",
-      "bytes": 2225,
-      "sha256": "ee6858c8b4bd0af488f1f2067b74ee5877a94a1a4a3a992d95b61052875d622e"
+      "bytes": 3292,
+      "sha256": "cc11b8fce399ab10e49eda21a1c28246ffd82c2b301dfdff2db857947b350439"
     },
     {
       "path": ".agents/bootstrap/docs/RECOVERY.md",
@@ -484,8 +485,8 @@
     },
     {
       "path": ".agents/project/installation.json",
-      "bytes": 1308,
-      "sha256": "6d5338978b178563205e5d65769125d8d63f04c632d74c06285e15c3c5aa4aba"
+      "bytes": 1387,
+      "sha256": "10104da404c8e397b31616ceb359f68b74adaacd4aa9378893f7f278f0977297"
     },
     {
       "path": ".agents/project/intent.md",
@@ -748,6 +749,11 @@
       "sha256": "d72465d26c0b36f8339a039d2db5955fbb8d63bda3edeeae04e98df4c53efbe3"
     },
     {
+      "path": ".agents/skills/github-projects/tests/test_coordinator.sh",
+      "bytes": 10412,
+      "sha256": "a6883e90b9cc83331ffc7abf8c926af374a1f8c96dc161061ed09dd632271c52"
+    },
+    {
       "path": ".agents/skills/github-projects/tests/test_repo_map_and_comments.sh",
       "bytes": 2292,
       "sha256": "e0f0ad1995c65b9f888132e7d83fed97df8c5197a7f3a600ebc4934c54cac43d"
@@ -804,13 +810,13 @@
     },
     {
       "path": "CONTRIBUTING.md",
-      "bytes": 2604,
-      "sha256": "813dda13e7f520daa8474f742546a8462771758ceb8e775f21ec886c9eefe84d"
+      "bytes": 3146,
+      "sha256": "1854171d7dd2b7dd6bb2f643d2af6131eb6d51109acdd5b7c1f70ce3667b0f06"
     },
     {
       "path": "README.md",
-      "bytes": 10187,
-      "sha256": "120e07472bb6e19243270d51a897aac7ff2dd79c2de5a29dd19d0ac09c83bb2c"
+      "bytes": 10196,
+      "sha256": "5fe0b65342c88224424b67b5da2b8f5e4a07b13be184e1049f65422de3ac65c8"
     },
     {
       "path": "SECURITY.md",
@@ -829,8 +835,8 @@
     },
     {
       "path": "client_releases.json",
-      "bytes": 310792,
-      "sha256": "75345ead143b1003cd66cf698ab31e60b9492f0bbd9370e6c4c1698c2727ca7d"
+      "bytes": 327484,
+      "sha256": "8156c9471abc0d62910f3aca060a5182cbe12b183ca4c67425ba7b681d9a6cad"
     },
     {
       "path": "db_migrations.py",
@@ -844,8 +850,8 @@
     },
     {
       "path": "docs/API.md",
-      "bytes": 15619,
-      "sha256": "0ee79eeea586ad855d20763a6a056e61f1bdf5fe10294554cf742475aae25a51"
+      "bytes": 16908,
+      "sha256": "8476c95b779075f851ef0bd827d263f10740e37edce949025c13d9471b90aff5"
     },
     {
       "path": "docs/AUTHORITY_MANIFEST_PROPOSAL.md",
@@ -854,8 +860,8 @@
     },
     {
       "path": "docs/AUTHORIZATION.md",
-      "bytes": 23267,
-      "sha256": "7abcbe61f6914b0a41e7a5eafe2e1df89923a81af6770ccf584962c0e920db9c"
+      "bytes": 23303,
+      "sha256": "d2587cf9500d6701776e78a79e7a07d26ee97595a0e47c0e0df6911beb5326b3"
     },
     {
       "path": "docs/BOARDS.md",
@@ -864,8 +870,8 @@
     },
     {
       "path": "docs/CI.md",
-      "bytes": 7905,
-      "sha256": "55b78a1930d0b66873fdb6157e94adc62596d41b1158a0a035b8a322ebb59026"
+      "bytes": 8456,
+      "sha256": "8f7ca21053e4f22c7e184acc9fa8463297f719e75d30c92fb70c2aed8392e3db"
     },
     {
       "path": "docs/CLIENTS.md",
@@ -874,8 +880,8 @@
     },
     {
       "path": "docs/CONFIGURATION.md",
-      "bytes": 13350,
-      "sha256": "0f9e00586d40cba66aacbeb2dff383bd64523fb863724ccae6ef0f071704a6eb"
+      "bytes": 13324,
+      "sha256": "19d9c3ec5cffbbc2c33354a74a43c97bf47d2886bff9f3cd9c7251a7fa7ad4b6"
     },
     {
       "path": "docs/CONTAINMENT.md",
@@ -884,23 +890,23 @@
     },
     {
       "path": "docs/GITHUB_APP.md",
-      "bytes": 9552,
-      "sha256": "e06ab7f1166ac156b8902e0dfa897b65f61efffd535da410a6ef4fcdd599b976"
+      "bytes": 9707,
+      "sha256": "a879b11401bf7d465cf56df9e99e87974ef1a3049ed9bd1aab9445d464d695ed"
     },
     {
       "path": "docs/INTEGRITY.md",
-      "bytes": 9918,
-      "sha256": "e3463f4cf8aef92d15d96416866fc68c538af190cdff9ff9b5a5ddada1c1e509"
+      "bytes": 10038,
+      "sha256": "ab1d7aa636c05940cc11c7fab5ccb43686cacf8f7ce4ddd66a91c04c0c31cd74"
     },
     {
       "path": "docs/METERED_ACTIONS.md",
-      "bytes": 40105,
-      "sha256": "dc525d6022a7e0cf8feef0194e19ca3458dd82375bcb4166e14fa9cb4c88d05e"
+      "bytes": 43094,
+      "sha256": "100db8ce960a8bec96f81520a6d791698652c19298a506ecbcd2eacffc9ca7aa"
     },
     {
       "path": "docs/OPERATIONS.md",
-      "bytes": 17144,
-      "sha256": "60c7e581c59d60fd4a3a49982496caee7f1508d749a77e4d1fd1e114f08eda9e"
+      "bytes": 17309,
+      "sha256": "cccb772a94f2e6ee0b66c33b6237f02ea6be5c9e52a86347e468a1b152585fd3"
     },
     {
       "path": "docs/PRODUCTION_HARDENING.md",
@@ -924,8 +930,8 @@
     },
     {
       "path": "gateway.py",
-      "bytes": 484643,
-      "sha256": "9e265ac409defc602c9145e09398afe8e0f91b55b8c86c32dc7736de08039b8e"
+      "bytes": 494481,
+      "sha256": "ba686b0a3a7297004741dc2a7c03147798ae537dd58c1228e57e2919ad39d90b"
     },
     {
       "path": "github-app/manifest.json",
@@ -934,8 +940,8 @@
     },
     {
       "path": "metering.py",
-      "bytes": 125375,
-      "sha256": "1d4fda4b0deb5d679e0342d3ace2672d9758948ef7acfb9c9146292804b6d13b"
+      "bytes": 130563,
+      "sha256": "ff553da5433b159032f04089fa6b65cd6e92d50947768235e46ca77951434ad9"
     },
     {
       "path": "migrations/0001_shared_state.sql",
@@ -1028,9 +1034,14 @@
       "sha256": "06916072909fa3b8bf4ca6072d95ca0822ebfe1ed126bfba3a967d5feba36929"
     },
     {
+      "path": "migrations/0019_actions_minutes.sql",
+      "bytes": 687,
+      "sha256": "1eb177084516427f93b45b91e8efeb2bafb4aedbe6be4b4ba05de3d8e70b2e5c"
+    },
+    {
       "path": "postgres_store.py",
-      "bytes": 82438,
-      "sha256": "469dda202639e0f41f0f25ba31819677900c994b5f3a97625c2cb3513ff7a1e2"
+      "bytes": 83464,
+      "sha256": "c02b31b092312b92d805386b34be7b6ed258473183878cdcd7f58f660c98fbd3"
     },
     {
       "path": "posture.py",
@@ -1039,8 +1050,8 @@
     },
     {
       "path": "providers.py",
-      "bytes": 79309,
-      "sha256": "0a9c7732ca5abafb8b9d6eca43f1221f742412c10b60ad918ed51633968da5f6"
+      "bytes": 90594,
+      "sha256": "9bce42565815b9f7a0fc55a3b31579b31d5f81fe9ffa86403d6f39d7ae9999e1"
     },
     {
       "path": "pyproject.toml",
@@ -1059,8 +1070,8 @@
     },
     {
       "path": "scripts/client-releases.py",
-      "bytes": 3076,
-      "sha256": "e3966aa2ce480839fdc29c0c9d75192a31f5c9d95fd8d831a55ff5bfcd27fbf4"
+      "bytes": 5012,
+      "sha256": "cce218786832d30b4d3bc9569223da3ecce8eb2e2efbf2a13bc5db8a8971186a"
     },
     {
       "path": "scripts/ff-merge.py",
@@ -1079,8 +1090,8 @@
     },
     {
       "path": "scripts/policy-admin.py",
-      "bytes": 69086,
-      "sha256": "1f1169d402630af7a14d818af4b0d77d47fba547e3ef086788dc8389e6ad01f8"
+      "bytes": 69703,
+      "sha256": "67f2dc30e0b4fe5e3eeaa5bad0b6ee1d73dcfcafac522d0526f8b8a58a9d65f7"
     },
     {
       "path": "scripts/posture-report.py",
@@ -1094,8 +1105,8 @@
     },
     {
       "path": "scripts/release.py",
-      "bytes": 20443,
-      "sha256": "9f0b30b8cf8020a822870b54b59740171fe27649d99fa91c63d7ea01254bdf39"
+      "bytes": 21512,
+      "sha256": "68b1482796129f83611af1efaed3ba2506840108a42262140270acd92cb90bfc"
     },
     {
       "path": "scripts/validate-deployment.py",
@@ -1199,13 +1210,13 @@
     },
     {
       "path": "test_gateway_ci_reports.py",
-      "bytes": 28864,
-      "sha256": "c558d447b37ebd193a3920b54f1eadb8e0496189527b94332c4e06b2004364cb"
+      "bytes": 34784,
+      "sha256": "c420fdaf8791edc3c27c82a9463ad0d8d34ad0795bd972bd57c21c939d7cd1eb"
     },
     {
       "path": "test_gateway_deploy.py",
-      "bytes": 22183,
-      "sha256": "a7b9046023059b8c5ada4c51c4c839a65aa7f63d50b34ed565421ae3a728b28b"
+      "bytes": 28640,
+      "sha256": "121bfd0fe01f29f7cbbbc504f9f8f6c06be937816da9ff65dde508a58b5fc745"
     },
     {
       "path": "test_gateway_enrollment.py",
@@ -1224,8 +1235,8 @@
     },
     {
       "path": "test_gateway_metering.py",
-      "bytes": 119040,
-      "sha256": "144961422e409f9a088c0aae63a18beb63f3cdd8e67d2721650642449efaebbc"
+      "bytes": 126208,
+      "sha256": "77ad692be4b09ef9e61c29f7dddb43e95c2523ab1fa878fe361f789b83e55def"
     },
     {
       "path": "test_gateway_owners.py",
@@ -1234,18 +1245,18 @@
     },
     {
       "path": "test_gateway_policy.py",
-      "bytes": 60550,
-      "sha256": "879243a8c361e79c836ef5035ec6e4049f282b1b697d58561577843344b19d12"
+      "bytes": 61921,
+      "sha256": "68b57b54bd0090782b9f54d1f66d547fe8c1a55ff6fd7e5abeecea4def581be7"
     },
     {
       "path": "test_gateway_spend.py",
-      "bytes": 21586,
-      "sha256": "5fd63e526a87a8f07ce91f7c8b4dab56ed7535fbf88efd401e6c12a218d6103f"
+      "bytes": 22344,
+      "sha256": "2c84702cc65e6d697f8f9b4b8f6f943426e4845b852655a04467c3b18ed55f31"
     },
     {
       "path": "test_gateway_telemetry.py",
-      "bytes": 53136,
-      "sha256": "1d977e5dbb8e89c222d071c4311a181ff8d1c9f183da38932862082551c9a530"
+      "bytes": 53151,
+      "sha256": "fb4924d4f0f9889eb95f6845df5f028bc709114a8df7a34af7a8bc490e8580d6"
     },
     {
       "path": "test_github_app.py",
@@ -1254,23 +1265,23 @@
     },
     {
       "path": "test_migrate_db.py",
-      "bytes": 4966,
-      "sha256": "def873e2cbc82a15f31b9b6831f673af2c1ee842628a92ec64338f29aa291b49"
+      "bytes": 4982,
+      "sha256": "896bb1bc4a451950dcc4e67c0a82af0713bc064e2a0112f43cd447f3b98fb152"
     },
     {
       "path": "test_policy_admin.py",
-      "bytes": 49559,
-      "sha256": "c31510ff9a88f1fe25d8510b3c40f6ae16b1b9504cefb3d12655293e2af883cf"
+      "bytes": 50553,
+      "sha256": "07db4c3df7f8f396f29d8faa3fd11d51b10e9c7a21298a8335ab4e7e47fec38a"
     },
     {
       "path": "test_postgres_store.py",
-      "bytes": 48166,
-      "sha256": "b52b9f7e3a29c0ca8e789d5f480be574477cbfca6b73264277c97c7a2e6ec46e"
+      "bytes": 52809,
+      "sha256": "7d2bf0868cc4ddc867bbf2cc5ebac2443aeb49f688f242e5c02fcaa050ece3d1"
     },
     {
       "path": "test_providers.py",
-      "bytes": 54302,
-      "sha256": "8403322cd51ad7d62950efeee1f3cf7c9b753920d72a55e943d88a58b8fbec76"
+      "bytes": 62060,
+      "sha256": "1eb524d2baf5d2a29a662e11142d113591a2c38d6664d0a201a8535d4a5d44ad"
     },
     {
       "path": "test_register_policy.py",
@@ -1279,18 +1290,18 @@
     },
     {
       "path": "test_release_scripts.py",
-      "bytes": 26377,
-      "sha256": "56541c1cb253ef485a4f34966e393f82c1bf278fcc186270589b81005e0d4c55"
+      "bytes": 28113,
+      "sha256": "c91a7f3041a901de97a56a8f88722a6bc7b99c27ea66d37a737b21aa61ec913c"
     },
     {
       "path": "test_vercel_adapter.py",
-      "bytes": 10812,
-      "sha256": "6bf790f979a7929566b81a4de9e9c97a3485580615e762b0ef3a110eaeb614b9"
+      "bytes": 10842,
+      "sha256": "71158f5f51ad0a40e7756097036c51f4ee815a87fa63a7dafe6820d6de0d57cb"
     },
     {
       "path": "test_vercel_build.py",
       "bytes": 5346,
-      "sha256": "97d5466856f0f1d4dcd3918e2e4d2415bb6f924d46ea355e8f0a14186e2d270e"
+      "sha256": "c572f54fcec28940586236b8411bcd12cfa05031134aa7060d8c6d7cd62a1100"
     },
     {
       "path": "vercel.json",

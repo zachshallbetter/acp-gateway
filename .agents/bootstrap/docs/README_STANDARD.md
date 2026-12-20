@@ -5,6 +5,16 @@
 
 A README is the project's entry point, not a second authority system. It should orient a reader, point to the canonical sources, and report only what the repository can support.
 
+## Opening layout
+
+1. Use one H1 with the project’s display name and established capitalization and spacing. Use the repository slug in URLs and commands. For example, write “Reflective Rust” as the title and `reflective-rust` in a clone URL.
+2. Start the first paragraph with a bold sentence that states the purpose, followed by a brief explanation in plain text.
+3. Group verified release, DOI or citation, and CI badges in the first row. Put license, package or workspace version, and project status in the second. Link each badge to its source and omit fields and rows without supporting evidence.
+4. Add a brief blockquote when versioning, maturity, or a support boundary affects how readers should use the project.
+5. Use the first section to explain the project’s main idea or direct readers to their first task.
+
+Place a fitted, color Projections diagram where it helps explain architecture, a data path, or a workflow. Link the diagram’s sources and regeneration command. Use animation when the sequence matters and include a reduced-motion still. Keep change comparisons with their pull requests or in linked examples.
+
 ## Required content
 
 Every project README SHOULD contain:
@@ -21,10 +31,10 @@ Use a single `#` heading. Keep headings descriptive, avoid duplicate title headi
 
 ## Generated project entry page
 
-For a new project, the initializer creates an entry page with links to intent, profile, bootstrap sequence, and the validator. It describes the bootstrap shell only; project-specific behavior, commands, licensing, and empirical status remain for the project owner to document from evidence.
+For a new project, the initializer uses the supplied display name in the H1 and the project ID in the setup note. The page links to intent, profile, bootstrap sequence, and the validator. Add project-specific badges, diagrams, and maturity claims when the repository has evidence to support them.
 
 ## Existing-project adoption
 
 Existing README files are preserved. Validation reports missing entry-point elements as warnings in existing-project mode. Reconcile or edit the README under the project's existing authority; bootstrap does not overwrite it to satisfy this standard.
 
-The standard is a quality floor, not a fixed template. Keep terminology and section order appropriate to the project, and do not add headings or claims that have no supporting project content.
+Use the opening layout across projects. Adapt the subsequent terminology and sections to the project’s content.

@@ -13,7 +13,8 @@ ACP does not replace project intent, the authority model, pinned resources, or t
 Everything ACP needs in a project lives in `.agents/acp/`, and one command runs it:
 
 ```bash
-.agents/acp/acp init      # write the ACP settings: repository, endpoint set, board, auto-deploy
+.agents/acp/acp init      # write the ACP settings, register with ACP, protect the default branch
+.agents/acp/acp protect-branch   # refuse force pushes to and deletion of the default branch (dry run; --apply)
 .agents/acp/acp login     # store the gateway token in the macOS Keychain (hidden prompt)
 .agents/acp/acp status    # one line per check: OK / WARN / FAIL, each with its fix
 .agents/acp/acp doctor    # adoption check: PASS / WARN / FAIL per check, each gap with its exact fix
@@ -31,7 +32,8 @@ Everything ACP needs in a project lives in `.agents/acp/`, and one command runs 
 ```
 
 - **`status`** checks, in order: Python, layout, profile, auto-deploy, compiled context, endpoints, gateway readiness, credential (and where it came from), client version against the latest release, policy and containment, the ACP GitHub App for the owner, pinned-file integrity, the board, and any `refs/acp/<sha>` stage ref left on origin by a publish that stopped before updating its branch (S014, with the command that finishes or removes it). Every WARN and FAIL prints its exact fix. Use `--json` for machines, `--offline` for local checks only, and `--strict` to exit 1 on warnings.
-- **`init`** is idempotent. It detects the repository from `origin` (and says so when an `upstream` differs), picks the only visible board or lists the choices, and declares `autoDeploy` when `vercel.json`, `.vercel/project.json` or `netlify.toml` is present. It also makes sure `.gitignore` keeps `.agents/` tracked. It never writes a token.
+- **`init`** is idempotent. It detects the repository from `origin` (and says so when an `upstream` differs), picks the only visible board or lists the choices, and declares `autoDeploy` when `vercel.json`, `.vercel/project.json` or `netlify.toml` is present. It also makes sure `.gitignore` keeps `.agents/` tracked. It never writes a token. Then it sends ACP one `repository.read`, which is enough for ACP to register a repository no policy governs, and prints the policy or why ACP did not register it. Last, it protects the default branch on GitHub as `protect-branch` does (`--no-protect` skips that; `--offline` skips both).
+- **`protect-branch`** makes GitHub refuse force pushes to and deletion of the default branch, by adding a ruleset named "Protect default branch" with your own `gh` sign-in. Fast-forward pushes (`acp push`) and merges are unaffected. It adds the ruleset only when a rule or branch protection does not already refuse both, and never edits existing protection. It is a dry run without `--apply`. Name repositories as `OWNER/NAME`, or pass `--owner LOGIN` for every repository of that account you administer (archived ones and forks left out). GitHub's Free plan has no rulesets on private repositories; the refusal is printed. An approved history rewrite or recovery of the default branch needs the owner to disable the ruleset first.
 - **`push`** runs the project's own `pre-push` hook first, so a slow gate cannot outlive the roughly one-minute approval. For a protected ref it publishes the commit on a temporary `refs/acp/<sha>` ref, updates the ref, and gets `production.deploy` too where `autoDeploy` applies. It pushes the exact commit and removes the temporary ref. When ACP refuses the branch update after the commit is staged, `push` says so and prints the command that finishes it. The temporary ref is outside `refs/heads/`, so Vercel, Railway and GitHub Actions, which build branches and tags, start nothing for it; `--stage NAME` publishes on a branch you keep instead. `--dry-run` lists each step.
 - **`push` notes.** A refusal prints what blocks first: `then: <REASON>, which waiting does not clear` when ACP names a refusal waiting behind this one (`after_wait`), `retry after Ns` when `retry_after` is set (it is left out when no wait helps), and, with `priority_request`, what priority waives and the exact command to ask for it (see below). Then each recommendation, as `advice (not blocking): <text>` where ACP marks it `blocking: false`, on an `ALLOW` and on a refusal. `acp deploy` waits out pending CI only when nothing follows it.
 - **`status` S015** flags workflows that start automatically on GitHub-hosted runners: FAIL in a private repository (billed), INFO in a public one (standard runners are free). The fix is `workflow_dispatch` or self-hosted runners, with `acp gate` as the check of record.
@@ -41,7 +43,7 @@ Everything ACP needs in a project lives in `.agents/acp/`, and one command runs 
 - **`ci`** lists every workflow in `.github/workflows/` on the default branch (`--ref` for another): its name, the purpose from its header comment, what starts it (by hand, push, pull request, schedule, with their filters), its `workflow_dispatch` inputs with defaults and allowed values, each job's runner and time limit and its `if`, and, for a workflow you can start by hand, the most a run can bill (each job's `timeout-minutes` times GitHub's multiplier: Linux 1x, Windows 2x, macOS 10x; free on a public repository's standard runners). It also names workflows GitHub runs itself (Dependabot, code scanning), which `gh workflow run` cannot start, and says plainly when a repository has no workflows at all. `--repo OWNER/NAME` lists another repository through `gh`; `--json` prints the same data.
 - **`ci run NAME`** starts one workflow by hand. `NAME` is the file, its stem or the workflow's name. It checks the workflow has a `workflow_dispatch` trigger and that each `-f KEY=VALUE` is a declared input with an allowed value, asks ACP for `manual_ci` on the branch's current commit, then runs `gh workflow run` and prints the run's URL (`--watch` follows it). A refusal starts nothing and prints the remedy. It runs only for this project's repository; `--dry-run` shows the steps.
 - **`record`** lists this machine's decisions. Each one is kept in `.agents/records/local/acp-decisions.jsonl`, which is git-ignored, so recording never leaves an uncommitted file behind. `acp record ID…` or `--all` copies chosen ones into `.agents/records/evidence.jsonl` for your next commit.
-- **`doctor`** is the check to run once on adoption and after any infrastructure change. It prints one line per check, `PASS|WARN|FAIL <id> <message>`, then a `fix:` line for each gap (or the owner's command when the fix is the owner's), and exits 0 only when every check passes. It checks, in order: `D001` the profile's `authorizationProvider.gatewayEndpointSet`; `D002` the machine endpoint registry and the named set; `D003` each endpoint's Keychain account (existence only; no value is read out or printed); `D004` each endpoint's `/ready` (ready, PostgreSQL, and the shared state id the registry expects, where a missing id and a different one are told apart); `D005` enrollment, asking the gateway `GET /internal/coverage?owner=&name=` (the repository is governed and every provider project that builds it is `METERED`; each other project is printed with its command, and a gateway too old to answer says so and the rest still run); `D006` the harness guards installed in the agent settings file (the location the harness installer records in `harness.json` beside the endpoint registry, or `HARNESS_HOME` and `HARNESS_SETTINGS`); `D007` the register answering `reg status`; `D008` a `vercel.json` that restricts which branches build (`ignoreCommand`, or `git.deploymentEnabled` off for some branches); `D009` each `.github/workflows/*.yml` having a `concurrency` group, `timeout-minutes` on every job, and branch or path filters on `push` and `pull_request` triggers, with the YAML to add. `--offline` skips the checks that ask a gateway (`D004`, `D005`). `--fix` also applies the safe local fixes, asking before each: `.gitignore` negations, regenerating the context, the context pre-commit hook, and declaring auto-deploy (`--yes` applies all).
+- **`doctor`** is the check to run once on adoption and after any infrastructure change. It prints one line per check, `PASS|WARN|FAIL <id> <message>`, then a `fix:` line for each gap (or the owner's command when the fix is the owner's), and exits 0 only when every check passes. It checks, in order: `D001` the profile's `authorizationProvider.gatewayEndpointSet`; `D002` the machine endpoint registry and the named set; `D003` each endpoint's Keychain account (existence only; no value is read out or printed); `D004` each endpoint's `/ready` (ready, PostgreSQL, and the shared state id the registry expects, where a missing id and a different one are told apart); `D005` enrollment, asking the gateway `GET /internal/coverage?owner=&name=` (the repository is governed and every provider project that builds it is `METERED`; each other project is printed with its command, and a gateway too old to answer says so and the rest still run); `D006` the harness guards installed in the agent settings file (the location the harness installer records in `harness.json` beside the endpoint registry, or `HARNESS_HOME` and `HARNESS_SETTINGS`); `D007` the register answering `reg status`; `D008` a `vercel.json` that restricts which branches build (`ignoreCommand`, or `git.deploymentEnabled` off for some branches); `D009` each `.github/workflows/*.yml` having a `concurrency` group, `timeout-minutes` on every job, and branch or path filters on `push` and `pull_request` triggers, with the YAML to add; `D010` the default branch on GitHub refusing force pushes and deletion. `--offline` skips the checks that ask a gateway or GitHub (`D004`, `D005`, `D010`). `--fix` also applies the safe local fixes, asking before each: `.gitignore` negations, regenerating the context, the context pre-commit hook, and declaring auto-deploy (`--yes` applies all).
 - **`uninstall`** is a dry run unless `--apply` is given. It moves `.agents/acp/` to a backup, sets the profile's provider to `none` and keeps every record. It warns when a policy still governs the repository on the gateway, where the owner removes it with `policy-admin.py unregister`. `logout` removes the Keychain item, asking first.
 
 Repository owners run these on the gateway side, in `acp-gateway`, with their own credentials (Keychain, or a
@@ -396,11 +398,10 @@ python3 .agents/bootstrap/scripts/init-project.py --name "My Project" --id my-pr
 cd ../my-project
 .agents/acp/acp board
 
-# 3. review this proposal and submit it to the currently configured gateway
-#    operator's documented registration flow (dry run first).
-cat .agents/records/local/acp-policy-proposal.json
+# 3. register with ACP and protect the default branch (push the repository to GitHub first)
+.agents/acp/acp init
 
-# 4. after the policy is active on the bound deployment, in the project
+# 4. confirm the policy is active
 .agents/acp/acp status
 
 # 5. last: confirm the whole setup, and fix each gap it names
@@ -409,20 +410,22 @@ cat .agents/records/local/acp-policy-proposal.json
 
 ### What a project needs before agents work in it
 
-A project is ready for agents when every row holds. `acp status --json` and `acp-check` report the first, third and
-fifth; the rest belong to the machine and the gateway. `acp doctor` checks all of them, and the build configuration too.
+A project is ready for agents when every row holds. `acp status --json` and `acp-check` report the first, fourth and
+sixth; the rest belong to the machine and the gateway. `acp doctor` checks all of them, and the build configuration too.
 
 | Requirement | Why | Who |
 | --- | --- | --- |
-| An active ACP policy names the repository | without it, protected effects are refused (fail-closed) | repository owner, on the gateway |
+| An active ACP policy names the repository | without it, protected effects are refused (fail-closed) | ACP, on the repository's first request (`acp init` sends one) |
 | The policy meters the providers that build it (Vercel projects, Railway services, GitHub Actions) | paid builds are decided against budgets only for providers the policy names | repository owner, on the gateway |
+| The default branch refuses force pushes and deletion | GitHub enforces it whatever tool is used | `acp init`, with the owner's `gh` sign-in |
 | ACP's GitHub App is installed on the repository's account | ACP verifies refs and history independently | repository owner |
 | The harness guards are installed on every machine that works on it (`harness/install.py`) | pushes, deploys, CI runs and merges ask ACP before they run | each machine's owner |
 | A caller credential exists and the endpoint set names it | agents act as a lane or coordinator, never with an owner credential | repository owner, on the gateway |
 
-With the reference gateway (`acp-gateway`), `scripts/policy-admin.py enroll OWNER/NAME --apply` covers the first two
-rows at once: it registers the repository, names the Vercel projects linked to it, and stores the result in the
-gateway's shared database, where both hosts load it within seconds. Until a repository is enrolled, the harness lets
+The reference gateway (`acp-gateway`) covers the first two rows by itself on a repository's first request: it
+registers the repository and names the Vercel projects linked to it. Its App must be installed on the account, the
+repository must be neither archived nor a fork, and the owner must not have chosen Never or Not now for it. The owner
+can do the same, or name other projects, with `scripts/policy-admin.py enroll OWNER/NAME --apply`. Until a repository is enrolled, the harness lets
 its pushes through only when nothing would build, and refuses the rest with that command.
 
 The registration command and deployment target are intentionally not hard-coded here: they belong to the active gateway deployment. Do not use a legacy Railway-only registration path when the project is bound to a different active gateway deployment. Registration must validate and sign the policy with the gateway's configured authority, preserve existing policies, activate the policy on the intended deployment, and verify the resulting repository and board binding.
