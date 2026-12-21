@@ -163,7 +163,9 @@ the release whose `.agents/acp/lib/acp.py` (or pre-0.7 `scripts/acp.py`) has tha
 exact digest, `.agents/acp/VERSION` choosing among releases that ship the same
 script. A script no release ships counts as below the minimum. A commit with no
 client at all is exempt, and so is everything else: reads, local work, branch pushes
-and the upgrade's own push and merge, which carry the new client. A tagged release
+and the upgrade's own push and merge, which carry the new client. So is
+`zachshallbetter/formal-project-bootstrap`, the repository releases are cut from:
+its client change is the next release, which no recorded release ships yet. A tagged release
 counts whether or not it was published. When GitHub can't be read the answer is
 `REVERIFY_REQUIRED CLIENT_VERSION_UNREADABLE`, retryable.
 

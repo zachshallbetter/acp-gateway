@@ -2082,6 +2082,24 @@ def test_a_current_client_or_none_at_all_is_not_refused_for_its_version():
             assert out["reason"] not in ("CLIENT_UPGRADE_REQUIRED", "CLIENT_VERSION_UNREADABLE"), (files, out)
 
 
+def test_the_repository_releases_are_cut_from_is_not_held_to_the_minimum():
+    """Its client change is the next release, which no recorded release ships yet."""
+    def unread(*_):
+        raise AssertionError("the source repository's client is not read")
+    with tempfile.TemporaryDirectory() as tmp, client_env("0.8.10", tmp):
+        fresh()
+        with patch.object(gateway, "CLIENT_SOURCE_REPOSITORY", (OWNER.lower(), REPO.lower())), \
+                patch.object(gateway, "read_client_files", unread):
+            out = decide(request("production_merge", ref="refs/heads/main"), metering.MemoryLedger(),
+                         caller=COORDINATOR)
+        assert out["reason"] not in ("CLIENT_UPGRADE_REQUIRED", "CLIENT_VERSION_UNREADABLE"), out
+        with patch.object(gateway, "CLIENT_SOURCE_REPOSITORY", ("other-owner", REPO.lower())), \
+                patch.object(gateway, "read_client_files", lambda *_: client_files("0.8.11\n", "tampered client")):
+            out = decide(request("production_merge", ref="refs/heads/main"), metering.MemoryLedger(),
+                         caller=COORDINATOR)
+        assert (out["decision"], out["reason"]) == ("DENY", "CLIENT_UPGRADE_REQUIRED"), "a same-named fork is not it"
+
+
 def test_an_unreadable_client_fails_closed_and_no_minimum_reads_nothing():
     def broken(*_):
         raise providers.ProviderError("github_actions", "UNAVAILABLE", "HTTP 503")

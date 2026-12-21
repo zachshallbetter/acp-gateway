@@ -5148,6 +5148,9 @@ def client_status(version, digest):
 
 
 CLIENT_VERSION_ACTIONS = frozenset({"git.protected_ref.update", "production_merge"})
+# The repository releases are cut from. A change to its client is the next release, which no
+# recorded release can ship yet, so the minimum never applies there.
+CLIENT_SOURCE_REPOSITORY = ("zachshallbetter", "formal-project-bootstrap")
 
 
 def read_client_files(owner, name, sha):
@@ -5174,6 +5177,8 @@ def client_version_refusal(minimum, action, claim, context, read=None):
     None. Checked where GitHub has the commit: a protected-ref update (after acp push staged it) and a merge."""
     sha = context.get("new_sha") or ""
     if not minimum or action not in CLIENT_VERSION_ACTIONS or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
+        return None
+    if (str(claim.get("owner") or "").lower(), str(claim.get("name") or "").lower()) == CLIENT_SOURCE_REPOSITORY:
         return None
     upgrade = f".agents/bootstrap/bootstrap upgrade --to v{minimum}"
     try:
