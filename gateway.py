@@ -7202,8 +7202,8 @@ def _release_deployments(gates, deployments, decision, owner, name, ref, sha, te
 
 # ------------------------------------------------------------------ published releases (#258)
 
-RELEASE_UPLOAD_FIELDS = frozenset({"repository", "tag", "sha", "manifest_sha256", "project", "reason", "actor_id",
-                                   "agent_id", "session_id"})
+RELEASE_UPLOAD_FIELDS = frozenset({"repository", "tag", "sha", "manifest_sha256", "project", "deployment_id", "reason",
+                                   "actor_id", "agent_id", "session_id"})
 RELEASE_PROMOTE_FIELDS = frozenset({"repository", "deployment_id", "rollback", "reason", "actor_id", "agent_id",
                                     "session_id"})
 RELEASE_UPLOADS_PER_DAY = 10            # per project and UTC day; hosted builds have their own budgets
@@ -7320,8 +7320,8 @@ def upload_release(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
     it is its own request and its own decision (promote_release)."""
     now = time.time() if now is None else now
     transaction = transaction or contextlib.nullcontext
-    owner, name, reason = _release_request(body, RELEASE_UPLOAD_FIELDS,
-                                           "{repository: {owner, name}, tag, sha, manifest_sha256, reason[, project]}")
+    owner, name, reason = _release_request(body, RELEASE_UPLOAD_FIELDS, "{repository: {owner, name}, tag, sha, "
+                                           "manifest_sha256, reason[, project][, deployment_id]}")
     tag, sha, manifest_sha256 = body.get("tag"), body.get("sha"), body.get("manifest_sha256")
     if not isinstance(tag, str) or not releases.TAG.fullmatch(tag) or ".." in tag:
         raise TargetError(400, "INVALID_REQUEST", "tag is the release's tag, such as v1.2.3.", field="tag")
@@ -7330,6 +7330,11 @@ def upload_release(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
     if not isinstance(manifest_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", manifest_sha256):
         raise TargetError(400, "INVALID_REQUEST", "manifest_sha256 is the lowercase sha256 of the release's "
                           "manifest.json.", field="manifest_sha256")
+    # Asking again about an earlier answer's upload: report that deployment, failed or not, and never upload (#261).
+    earlier = body.get("deployment_id")
+    if earlier is not None and (not isinstance(earlier, str) or not re.fullmatch(r"dpl_[A-Za-z0-9]{1,64}", earlier)):
+        raise TargetError(400, "INVALID_REQUEST", "deployment_id is the Vercel deployment id (dpl_...) an earlier "
+                          "answer for this release named.", field="deployment_id")
     allowed, team, branch = _release_scope(owner, name, caller, transaction, ledger)
     selected = body.get("project")
     if selected is None and len(allowed) == 1:
@@ -7363,16 +7368,25 @@ def upload_release(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
     with transaction():
         rows = _release_ledger(ledger).release_deployments_list(selected)
     for row in rows:
-        if (row["sha"], row["tag"], row["manifest_sha256"]) == (sha, tag, manifest_sha256):
-            try:
-                live = providers.vercel_release_state(row["deployment_id"], team)
-            except providers.ProviderError as exc:
-                if exc.detail == "HTTP 404":
-                    continue            # removed from Vercel since: upload it again
+        if (row["sha"], row["tag"], row["manifest_sha256"]) != (sha, tag, manifest_sha256) or \
+                earlier not in (None, row["deployment_id"]):
+            continue
+        try:
+            live = providers.vercel_release_state(row["deployment_id"], team)
+        except providers.ProviderError as exc:
+            if exc.detail != "HTTP 404":
                 raise _unreadable("the earlier upload", exc)
-            if live["state"] not in providers.DEAD_DEPLOYMENT_STATES:
-                return {"decision": "ALLOW", "reason": "ALREADY_UPLOADED", "tag": tag, "sha": sha,
-                        "deployment": {"project": project["name"], "existing": True, **live}}
+            if earlier is None:
+                continue                # removed from Vercel since: upload it again
+            live = {"deployment_id": earlier, "state": "DELETED"}
+        if earlier is not None or live["state"] not in providers.DEAD_DEPLOYMENT_STATES:
+            return {"decision": "ALLOW", "reason": "ALREADY_UPLOADED", "tag": tag, "sha": sha,
+                    "deployment": {"project": project["name"], "existing": True, **live}}
+    if earlier is not None:
+        return _release_answer(metering.Outcome(
+            "DENY", "NOT_AN_ACP_RELEASE", f"ACP did not upload {earlier} for {tag} with this manifest, so nothing was "
+            "uploaded.", "Send the deployment_id an earlier answer for this release named, or leave it out to upload."),
+            tag=tag, sha=sha)
     today = sum(metering.budget_day(r["created_at"]) == metering.budget_day(now) for r in rows)
     if today >= RELEASE_UPLOADS_PER_DAY:
         return _release_answer(metering.Outcome(

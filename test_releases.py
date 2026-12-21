@@ -417,6 +417,26 @@ def test_an_upload_is_decided_recorded_and_takes_no_traffic():
         assert again["reason"] == "ALREADY_UPLOADED" and sent(w) == ["files", "create"], again
 
 
+def test_asking_again_about_an_upload_reports_it_failed_or_not_and_never_uploads():
+    """A client waiting for READY names the deployment it was given; a failure is reported, not uploaded again."""
+    with world() as w:
+        w.upload()
+        w.live = live(state="ERROR", deployment_id="dpl_new")
+        out = w.upload(deployment_id="dpl_new")
+        assert (out["reason"], out["deployment"]["state"]) == ("ALREADY_UPLOADED", "ERROR"), out
+        assert sent(w) == ["files", "create"], w.calls
+        w.fail["state"] = providers.ProviderError("vercel", "UNAVAILABLE", "HTTP 404")
+        gone = w.upload(deployment_id="dpl_new")
+        assert (gone["reason"], gone["deployment"]["state"]) == ("ALREADY_UPLOADED", "DELETED"), gone
+        other = w.upload(deployment_id="dpl_other")
+        assert (other["decision"], other["reason"]) == ("DENY", "NOT_AN_ACP_RELEASE"), other
+        assert sent(w) == ["files", "create"], "nothing is uploaded when a deployment is named"
+        refused(lambda: w.upload(deployment_id="nope"), 400, "INVALID_REQUEST")
+        del w.fail["state"]
+        w.made = "dpl_second"
+        assert w.upload()["deployment"]["deployment_id"] == "dpl_second", "without it, a failed upload is redone"
+
+
 def test_promotion_is_a_separate_decision():
     with world() as w:
         first = w.upload()
