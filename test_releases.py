@@ -279,6 +279,20 @@ def test_only_promoted_counts_as_having_served_production():
             got = providers.vercel_promotion("prj_widget", "dpl_1",
                                              fetch=lambda *a, x=last, **k: {"lastAliasRequest": x})
             assert got == expected, (last, got)
+        # Vercel drops a finished move's lastAliasRequest; the production target then says where traffic went.
+        for last, target, expected in (
+                (None, {"id": "dpl_1", "readyState": "READY", "readySubstate": "PROMOTED"}, "succeeded"),
+                (None, {"id": "dpl_1", "readyState": "READY"}, "succeeded"),
+                (None, {"id": "dpl_1", "readyState": "READY", "readySubstate": "STAGED"}, "pending"),
+                (None, {"id": "dpl_1", "readyState": "BUILDING"}, "pending"),
+                (None, {"id": "dpl_0", "readyState": "READY", "readySubstate": "PROMOTED"}, "pending"),
+                (None, None, "pending"),
+                ({"toDeploymentId": "dpl_1", "jobStatus": "failed"},
+                 {"id": "dpl_0", "readyState": "READY", "readySubstate": "PROMOTED"}, "failed")):
+            got = providers.vercel_promotion(
+                "prj_widget", "dpl_1",
+                fetch=lambda *a, x=last, y=target, **k: {"lastAliasRequest": x, "targets": {"production": y}})
+            assert got == expected, (last, target, got)
 
 
 # ---------------------------------------------------------------- the two requests

@@ -597,10 +597,17 @@ def vercel_promote(project_id, deployment_id, team_id=None, send=_transfer):
 
 
 def vercel_promotion(project_id, deployment_id, team_id=None, fetch=_fetch):
-    """Where the project's latest traffic move stands, when it is to this deployment: succeeded, failed or pending."""
+    """Where the project's traffic move to this deployment stands: succeeded, failed or pending. The latest move
+    decides while it names this deployment. Vercel stops reporting a finished move (lastAliasRequest: null), so a
+    deployment the project's production target names, ready and not held back, has also succeeded."""
     raw = fetch("vercel", _vercel_url("/v9/projects/" + quote(project_id, safe=""), team_id), _vercel_token(team_id))
     last = _need("vercel", raw, "lastAliasRequest", dict, "project", optional=True) or {}
     if last.get("toDeploymentId") != deployment_id:
+        targets = _need("vercel", raw, "targets", dict, "project", optional=True) or {}
+        live = _need("vercel", targets, "production", dict, "project.targets", optional=True) or {}
+        if live.get("id") == deployment_id and live.get("readyState") == "READY" and \
+                live.get("readySubstate") != "STAGED":
+            return "succeeded"
         return "pending"                # not visible yet, or an earlier move is still the latest
     status = _need("vercel", last, "jobStatus", str, "project.lastAliasRequest")
     if status in ("succeeded", "skipped"):      # skipped: production already points there
