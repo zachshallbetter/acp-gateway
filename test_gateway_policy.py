@@ -943,7 +943,7 @@ def test_the_owners_never_and_not_now_hold_until_they_ask_again():
     slug = f"{OWNER}/{NEW_REPO}"
     ledger = gateway.metering.MemoryLedger()
     ledger.enrollment_seen(slug, "trunk", now)
-    for fields, why in (({"decision": "never", "snoozed_until": None}, "the owner chose Never"),
+    for fields, why in (({"decision": "never", "snoozed_until": None}, "exempted this repository"),
                         ({"decision": "later", "snoozed_until": now + 60}, "the owner chose Not now")):
         fresh()
         store = _DocumentStore()
@@ -960,6 +960,64 @@ def test_the_owners_never_and_not_now_hold_until_they_ask_again():
         with enrolling(store):
             out = deploy_new_repo(ledger=ledger, now=at)
         assert out["policy_id"] == "example-org-new-site", (fields, out)
+
+
+def exempted(slug=f"{OWNER}/{NEW_REPO}"):
+    ledger = gateway.metering.MemoryLedger()
+    ledger.enrollment_seen(slug, "trunk", 1_800_000_000)
+    ledger.enrollment_update(slug, {"decision": "never", "snoozed_until": None}, 1_800_000_000)
+    return ledger
+
+
+def ask_exempt(action, ledger, name=NEW_REPO, **claim):
+    asked = request(action, repository_claim={"owner": OWNER, "name": name, **claim})
+    asked["context"] = {**(asked.get("context") or {}), "reason": "exercise the owner's exemption",
+                        "ref": "refs/heads/trunk", "new_sha": "a" * 40, "workflow": ".github/workflows/ci.yml",
+                        "trigger": {"hosted_build": "push", "production_merge": "merge",
+                                    "manual_ci": "workflow_dispatch"}.get(action, "push")}
+    return gateway.authorize(asked, verifier=verifier(), ledger=ledger, now=1_800_000_000)
+
+
+def test_an_exempt_repository_gets_its_git_work_and_no_authority_for_anything_else():
+    fresh()
+    store = _DocumentStore()
+    with enrolling(store):
+        ledger = exempted()
+        for action in ("git.remote.update", "git.protected_ref.update"):
+            out = ask_exempt(action, ledger)
+            assert (out["decision"], out["reason"]) == ("ALLOW", "REPOSITORY_EXEMPT"), (action, out)
+            assert out["policy_effect"] == "NOT_GOVERNED" and out["exempt"] is True, out
+            assert "capability" not in out and "authorized_action" not in out, "not an authorization to reuse"
+        for action in ("production.deploy", "hosted_build", "production_merge", "manual_ci"):
+            out = ask_exempt(action, ledger)
+            assert (out["decision"], out["reason"]) == ("DENY", "POLICY_NOT_FOUND"), (action, out)
+            assert out["exempt"] is True and "--undo --apply" in out["remedy"], (action, out)
+        out = ask_exempt("policy.modify", ledger)
+        assert out["decision"] == "DENY" and "exempt" not in out, out
+    assert store.rows == {}, "an exempt repository is not enrolled"
+
+
+def test_an_exemption_covers_only_its_repository_and_yields_to_a_policy():
+    fresh()
+    with enrolling(_DocumentStore(), repo={"fork": True}):
+        out = ask_exempt("git.remote.update", exempted(f"{OWNER}/another"))
+    assert out["reason"] == "POLICY_NOT_FOUND" and "exempt" not in out, out
+    # A stored policy wins, by name or by the remote it governs.
+    fresh()
+    with enrolling(_DocumentStore()):
+        out = ask_exempt("git.remote.update", exempted(f"{OWNER}/{REPO}"), name=REPO)
+        assert out["policy_id"] == "notice-enforcer" and out["reason"] != "REPOSITORY_EXEMPT", out
+        out = ask_exempt("git.remote.update", exempted(), remote_url=REMOTE)
+        assert out["reason"] == "REPOSITORY_MISMATCH", out
+
+
+def test_a_contained_repository_stays_contained_when_exempt():
+    fresh()
+    with enrolling(_DocumentStore()):
+        keys = gateway.security_keys({"owner": OWNER, "name": NEW_REPO}, None)
+        gateway.force_lock(keys, 1_800_000_000, "REPEATED_CONTROL_BYPASS")
+        out = ask_exempt("git.remote.update", exempted())
+    assert out["decision"] == "LOCKED", out
 
 
 def test_auto_enrollment_never_replaces_a_stored_policy():

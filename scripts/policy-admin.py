@@ -43,7 +43,12 @@ repin     rewrites a pinned policy for a project that moved to the contained lay
           (bootstrap 0.7): each pinned path is mapped to its new location and re-pinned at
           the digest REF has there; the policy is signed as version+1.
 
-unregister removes a repository's policy, so ACP stops governing it.
+unregister removes a repository's policy, so ACP stops governing it. ACP enrolls it again on its next
+          request unless it is exempt.
+
+exempt    records that a repository does not need ACP (the Console's Never): ACP does not enroll it and does
+          not decide its git work. Deploys and other protected actions stay refused. --undo ends it. A
+          repository with a policy is unregistered first.
 
 meter     turns on metered actions (hosted_build, production_merge, manual_ci) for a governed
           repository and names its Vercel projects and Railway service, signed as version+1.
@@ -466,6 +471,31 @@ def cmd_unregister(args) -> int:
         print("dry run: pass --apply to write it")
         return 0
     write_document(version, updated)
+    return 0
+
+
+def cmd_exempt(args) -> int:
+    """Set or end one repository's exemption. ACP lists the repository first, so a new one can be named."""
+    bearer, admin = keychain("ACP_GATEWAY_TOKEN"), keychain("ACP_POLICY_ADMIN_TOKEN")
+    listed = gateway_call("/internal/enrollment?refresh=1", bearer, admin)["repositories"]
+    row = next((r for r in listed if r["repository"].lower() == args.repository.lower()), None)
+    if row is None:
+        raise SystemExit(f"error: ACP does not list {args.repository}. It lists only what its GitHub App can see, and "
+                         "never forks or archived repositories; it does not enroll those by itself.")
+    if row["state"] == "GOVERNED":
+        raise SystemExit(f"error: {row['policy_id']} governs {row['repository']}. Remove the policy first "
+                         f"(unregister {row['repository']} --apply), then exempt it.")
+    exempt = row["state"] == "DECLINED"
+    if exempt != args.undo:
+        print(f"unchanged: {row['repository']} is {'already' if exempt else 'not'} exempt")
+        return 0
+    print(f"{'end the exemption of' if args.undo else 'exempt'} {row['repository']}")
+    if not args.apply:
+        print("dry run: pass --apply to record it in ACP")
+        return 0
+    after = gateway_call("/internal/enrollment", bearer, admin,
+                         {"repository": row["repository"], "decision": "ask" if args.undo else "never"})
+    print(f"{after['repository']} is now {after['state']}")
     return 0
 
 
@@ -1100,6 +1130,10 @@ def main() -> int:
     unregister = sub.add_parser("unregister", help="remove a repository's policy")
     unregister.add_argument("repository", metavar="OWNER/NAME")
     unregister.add_argument("--apply", action="store_true")
+    exempt = sub.add_parser("exempt", help="record that a repository does not need ACP, or end that with --undo")
+    exempt.add_argument("repository", metavar="OWNER/NAME")
+    exempt.add_argument("--undo", action="store_true")
+    exempt.add_argument("--apply", action="store_true")
     meter = sub.add_parser("meter", help="turn on metered actions for a governed repository")
     meter.add_argument("repository", metavar="OWNER/NAME")
     meter.add_argument("--vercel", action="append", default=[], metavar="PROJECT_ID")
@@ -1196,7 +1230,7 @@ def main() -> int:
     if not (HERE / "gateway.py").exists():
         raise SystemExit("error: run this from an acp-gateway checkout")
     return {"register": cmd_register, "grant": cmd_grant, "repin": cmd_repin,
-            "unregister": cmd_unregister, "meter": cmd_meter, "protect": cmd_protect,
+            "unregister": cmd_unregister, "exempt": cmd_exempt, "meter": cmd_meter, "protect": cmd_protect,
             "dns-scope": cmd_dns_scope, "require-ci": cmd_require_ci, "recover": cmd_recover, "budget-policy": cmd_budget_policy,
             "budget-grant": cmd_budget_grant, "spend-grant": cmd_spend_grant, "caller": cmd_caller, "enroll": cmd_enroll,
             "coverage": cmd_coverage}[args.command](args)

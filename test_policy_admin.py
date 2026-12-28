@@ -807,5 +807,44 @@ class PreviewProjectTests(unittest.TestCase):
             admin.explicit_providers(self.ns([], ["prj_rehearsal"]))
 
 
+class ExemptTests(unittest.TestCase):
+    def run_exempt(self, state, *flags):
+        """(result, requests that wrote) of `exempt o/new` against an ACP that lists it in `state`."""
+        sent = []
+
+        def call(path, bearer, admin_token=None, body=None):
+            if body is None:
+                return {"repositories": [{"repository": "O/New", "state": state, "policy_id": "o-new"}]}
+            sent.append((path, body))
+            return {"repository": "O/New", "state": "DECLINED" if body["decision"] == "never" else "NOT_SET_UP"}
+
+        args = argparse.Namespace(repository="o/new", undo="undo" in flags, apply="apply" in flags)
+        with patch.object(admin, "keychain", return_value=KEY), patch.object(admin, "gateway_call", side_effect=call), \
+                redirect_stdout(io.StringIO()):
+            try:
+                return admin.cmd_exempt(args), sent
+            except SystemExit as exc:
+                return str(exc), sent
+
+    def test_it_is_a_dry_run_until_apply(self):
+        self.assertEqual(self.run_exempt("NOT_SET_UP"), (0, []))
+        self.assertEqual(self.run_exempt("NOT_SET_UP", "apply"),
+                         (0, [("/internal/enrollment", {"repository": "O/New", "decision": "never"})]))
+        self.assertEqual(self.run_exempt("DECLINED", "undo", "apply"),
+                         (0, [("/internal/enrollment", {"repository": "O/New", "decision": "ask"})]))
+
+    def test_it_writes_nothing_when_nothing_changes(self):
+        self.assertEqual(self.run_exempt("DECLINED", "apply"), (0, []))
+        self.assertEqual(self.run_exempt("NOT_SET_UP", "undo", "apply"), (0, []))
+
+    def test_a_governed_or_unlisted_repository_is_refused(self):
+        why, sent = self.run_exempt("GOVERNED", "apply")
+        self.assertIn("unregister O/New --apply", why)
+        self.assertEqual(sent, [])
+        with patch.object(admin, "keychain", return_value=KEY), \
+                patch.object(admin, "gateway_call", return_value={"repositories": []}), self.assertRaises(SystemExit):
+            admin.cmd_exempt(argparse.Namespace(repository="o/none", undo=False, apply=True))
+
+
 if __name__ == "__main__":
     unittest.main()

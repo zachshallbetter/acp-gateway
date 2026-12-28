@@ -88,7 +88,7 @@ See [BOARDS.md](BOARDS.md).
 | `POST /internal/documents` | Store the next version of a signed document. It takes effect without a redeploy. |
 | `POST /internal/budget/grant` | Issue an owner grant past a budget or for production. |
 | `GET /internal/enrollment[?refresh=1]` | Every repository the GitHub App can see: `GOVERNED`, or `NOT_SET_UP`, `CARRIES_CLIENT`, `ADOPT_FAILED`, `ADOPTING`, `PR_OPEN`, `SNOOZED`, `DECLINED`. Reused for 60 seconds unless refreshed. See [OPERATIONS.md](OPERATIONS.md#enrollment-offers). |
-| `POST /internal/enrollment` | `{repository, decision}`: `add`, `later` (7 days), `never` or `ask`. Answers the repository's updated row. |
+| `POST /internal/enrollment` | `{repository, decision}`: `add`, `later` (7 days), `never` (exempts it) or `ask`. Answers the repository's updated row. |
 | `POST /internal/budget/spend-grant` | Issue an owner grant past the dollar cap for one build: `{account, owner, name, project_id, sha, target, max_usd_cents, expires_minutes, reason, request_id}`, used once. Administrative credential. |
 
 A runner credential reaches only `POST /internal/ci-jobs/claim`, `POST /internal/ci-jobs/state`,

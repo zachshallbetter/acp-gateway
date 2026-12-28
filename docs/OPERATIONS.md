@@ -135,6 +135,7 @@ decisions made under the current one). Other subcommands:
 | `policy-admin.py require-ci OWNER/NAME --gate G …` | Requires passing CI before a production merge; see [CI.md](CI.md#required-ci-before-a-production-merge). |
 | `policy-admin.py recover OWNER/NAME ACTION` | Allows one repository transfer, default-branch change or history rewrite; see [AUTHORIZATION.md](AUTHORIZATION.md#recovery-is-separate-from-containment). |
 | `policy-admin.py grant OWNER/NAME --checkout DIR` | Authorizes a commit's changes to pinned files; see [INTEGRITY.md](INTEGRITY.md#moving-the-baseline). |
+| `policy-admin.py exempt OWNER/NAME [--undo]` | Records that a repository doesn't need ACP, or ends that; see [below](#repositories-that-dont-need-acp). |
 | `policy-admin.py caller ID --kind …` | Issues a lane, coordinator or runner credential. |
 | `policy-admin.py budget-policy`, `budget-grant` | Signs the deployment-wide limits and billing accounts (`--limits`, `--accounts`; what a flag leaves out stays as stored); lets one action through past a budget. See [METERED_ACTIONS.md](METERED_ACTIONS.md#billing-accounts). |
 | `policy-admin.py coverage [OWNER/NAME]` | Lists live Vercel projects and whether a policy meters them. |
@@ -152,6 +153,20 @@ What else a repository needs:
 | A board binding, if the project reads a board through ACP | the `boards` field of its policy; see [BOARDS.md](BOARDS.md#binding-a-board-to-a-resource) |
 
 
+## Repositories that don't need ACP
+
+- **Someone else's repository, or a fork.** Nothing to set up. ACP never enrolls a fork,
+  or a repository whose owner has not installed the App. The bootstrap's push guard lets
+  the work through when it can't cost this account anything
+  (its `harness/README.md` has the rules).
+- **One of your own.** Choose Never in ACP Console, or run
+  `policy-admin.py exempt OWNER/NAME --apply`. ACP stops enrolling it and stops deciding
+  its git work. It still refuses to authorize paid builds, deploys and other protected
+  actions there. Ask again, or `--undo --apply`, ends the exemption.
+
+An exemption never overrides a policy: `unregister` the repository first. Only the
+administrative credential can set or end one, and each change emits `ENROLLMENT_DECIDED`.
+
 ## Enrollment offers
 
 `GET /internal/enrollment` (admin; ACP Console's Repositories screen) lists every
@@ -166,7 +181,7 @@ left out, each with a state:
 | `ADOPTING` | A runner is preparing the bootstrap pull request. | — |
 | `PR_OPEN` | The pull request is open; merging it makes the repository `CARRIES_CLIENT`. | — |
 | `ADOPT_FAILED` | `detail` says why. | Add: try again |
-| `SNOOZED` / `DECLINED` | The owner chose Not now (7 days) or Never; ACP does not enroll it by itself. | Ask again, Add |
+| `SNOOZED` / `DECLINED` | The owner chose Not now (7 days) or Never; ACP does not enroll it by itself. Never also [exempts it](#repositories-that-dont-need-acp). | Ask again, Add |
 
 The first time ACP lists a repository no policy governs it records it and emits
 `REPOSITORY_DISCOVERED`, which goes to `ACP_SECURITY_WEBHOOK_URL` and the event feed;

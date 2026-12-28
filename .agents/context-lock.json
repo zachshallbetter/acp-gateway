@@ -6,7 +6,7 @@
   "selectedPaths": [],
   "sourceSelection": {
     "includedCount": 260,
-    "includedBytes": 3648030,
+    "includedBytes": 3658607,
     "excludedCounts": {
       "excluded-path": 1,
       "extension": 32,
@@ -19,14 +19,14 @@
     "repositories": [
       {
         "path": ".",
-        "commit": "ff264a962498597f1118e75c958cf9604f562999",
-        "branch": "fix/pr-227",
+        "commit": "a2852f1e1ad37b36bcf83a7c147fcaada35426f0",
+        "branch": "feat/repository-exemption",
         "dirty": true,
         "remote": "https://github.com/zachshallbetter/acp-gateway.git"
       }
     ]
   },
-  "aggregateSourceDigest": "53c8983aeb6be9479e23d329e527c6bded953c2642e3ed6df375be8b4f71d581",
+  "aggregateSourceDigest": "99d75a781204344fe40f95bcbb503517f230106061ea2f2acc083ead96bfed8e",
   "sources": [
     {
       "path": ".agents/acp/README.md",
@@ -850,8 +850,8 @@
     },
     {
       "path": "docs/API.md",
-      "bytes": 19499,
-      "sha256": "052e0c3b254a58aace580cb0203cc636e778fd7a2b9b0542a2e80ff42d46830f"
+      "bytes": 19512,
+      "sha256": "0ce36d3faf8b019b5059fdde6e2c209d9b2d9f35ae2def139c3dfb1062bead2c"
     },
     {
       "path": "docs/AUTHORITY_MANIFEST_PROPOSAL.md",
@@ -860,8 +860,8 @@
     },
     {
       "path": "docs/AUTHORIZATION.md",
-      "bytes": 24966,
-      "sha256": "17f9a9f55c4b54d2676d2aaed43a3618b6dae4225e415708914eeaaadac7df0c"
+      "bytes": 25435,
+      "sha256": "d1eb443b39099e0c1fb08d505cef7ee75a15a8e944154f409b3baac707a086db"
     },
     {
       "path": "docs/BOARDS.md",
@@ -905,8 +905,8 @@
     },
     {
       "path": "docs/OPERATIONS.md",
-      "bytes": 18219,
-      "sha256": "0ee90b706ce5a983c4d80d27894d32e0385863e2e3b29aa8cf5d88402ab1cf62"
+      "bytes": 19231,
+      "sha256": "fd6ab2e61be096885835ca796f3b6cdd32c5922f858bb72997bb98275932c3b3"
     },
     {
       "path": "docs/PRODUCTION_HARDENING.md",
@@ -930,8 +930,8 @@
     },
     {
       "path": "gateway.py",
-      "bytes": 541552,
-      "sha256": "fad89939284b58bf8acd01560f34b458e964c275fe3421ddc7d7ade11bdf54be"
+      "bytes": 543251,
+      "sha256": "13fd5bd7d7cb67889b3e8d56a159e420e6dbfd119cacc5da502336678bb96b97"
     },
     {
       "path": "github-app/manifest.json",
@@ -1105,8 +1105,8 @@
     },
     {
       "path": "scripts/policy-admin.py",
-      "bytes": 70410,
-      "sha256": "d8876bb0959f0d86aa457485acd7754b6460f83897f7c89ab8503ff753a51773"
+      "bytes": 72548,
+      "sha256": "4247c1fdd4fa3b25c3b7904befd11d975acb8d11c7498575fc7ebd92cdca995f"
     },
     {
       "path": "scripts/posture-report.py",
@@ -1260,8 +1260,8 @@
     },
     {
       "path": "test_gateway_policy.py",
-      "bytes": 72056,
-      "sha256": "515fffa8416472bc17b1adc32d2cac7e1ba42994df52a78de6571da8b7daf080"
+      "bytes": 75176,
+      "sha256": "ae773c52397870f6d6483c873e8d9d08db8c8fa314fe049817b21aa5fecf05c6"
     },
     {
       "path": "test_gateway_spend.py",
@@ -1285,8 +1285,8 @@
     },
     {
       "path": "test_policy_admin.py",
-      "bytes": 51078,
-      "sha256": "e982294d4583c560a202649a995def2644c25a9729f38b6ac832ad47dc7328c7"
+      "bytes": 53204,
+      "sha256": "cfb3ef8193babe15bb17156f995f4234383e3eaeebf7bf5c86a030e756cb1583"
     },
     {
       "path": "test_postgres_store.py",

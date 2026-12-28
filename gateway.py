@@ -223,6 +223,15 @@ def auto_enroll_enabled():
     return os.getenv("ACP_AUTO_ENROLL", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
+def owner_exempted(claim, ledger):
+    """Whether the owner chose Never for the claimed repository: ACP does not govern it, and says so instead of
+    refusing its ordinary git work. Only POST /internal/enrollment, with the administrative credential, sets it."""
+    if ledger is None or not (claim.get("owner") and claim.get("name")):
+        return False
+    choice = ledger.enrollment_get(f"{claim['owner']}/{claim['name']}".lower())
+    return bool(choice) and choice["decision"] == "never"
+
+
 def auto_enroll(owner, name, now=None, ledger=None):
     """Enroll one ungoverned repository on ACP's own authority, or say why not: (policy text, None) or (None, why).
     The text returned is the stored policy document that now governs it.
@@ -387,7 +396,7 @@ def enrollment_entry(stored, now):
              "policy_id": None, "pull_request": None, "job_id": None, "snoozed_until": None, "detail": None}
     adopt = stored.get("adopt_state")
     if stored["decision"] == "never":
-        return {**entry, "state": "DECLINED", "detail": "The owner chose Never"}
+        return {**entry, "state": "DECLINED", "detail": "The owner chose Never: exempt from ACP"}
     if stored["decision"] == "later" and (stored.get("snoozed_until") or 0) > now:
         return {**entry, "state": "SNOOZED", "snoozed_until": iso(stored["snoozed_until"])}
     if adopt in ("queued", "claimed"):
@@ -503,7 +512,9 @@ def enrollment_decide(body, handler, ledger, now=None):
     policy_id = _governed(registry).get(repository.lower()) if registry["error"] is None else None
     if policy_id:
         raise TargetError(409, "ALREADY_GOVERNED", f"{repository} is already governed by {policy_id}.",
-                          remedy="Nothing to decide; it appears as GOVERNED in the list.")
+                          remedy="Its policy decides. To exempt it, the owner first removes the policy: "
+                                 + _policy_command(f"unregister {repository} --apply") + "."
+                          if decision == "never" else "Nothing to decide; it appears as GOVERNED in the list.")
     stored = ledger.enrollment_get(repository)
     if stored is None:
         raise TargetError(404, "REPOSITORY_NOT_LISTED", f"ACP has not listed {repository}.",
@@ -3974,6 +3985,18 @@ def authorize(request, verifier=None, admin=False, now=None, caller=None, provid
     if registry["error"]:
         return finish("DENY", "POLICY_INVALID",
                       "The policy configuration could not be loaded, so protected actions are refused.")
+    if record is None and owner_exempted(claim, ledger):
+        if action.startswith("git."):
+            return finish("ALLOW", "REPOSITORY_EXEMPT",
+                          "The owner exempted this repository from ACP, so ACP does not decide its git work.",
+                          policy_effect="NOT_GOVERNED", exempt=True)
+        # An exemption covers ordinary git work. It does not pay for a build or stand in for a decision about production.
+        return finish("DENY", "POLICY_NOT_FOUND",
+                      "The owner exempted this repository from ACP, so ACP cannot authorize a paid build, a deploy "
+                      "or another protected action for it.",
+                      remedy="Ordinary git work needs no ACP decision here. For anything else, the owner ends the "
+                             "exemption: " + _admin_command(f"exempt {claim['owner']}/{claim['name']} --undo --apply")
+                             + ".", exempt=True)
     if record is None:
         return finish("DENY", "POLICY_NOT_FOUND",
                       "No active ACP policy governs this repository, so protected actions are refused."

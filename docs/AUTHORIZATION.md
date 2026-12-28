@@ -49,6 +49,13 @@ elsewhere: a repository outside it with no registered policy gets an explicit
 `ALLOW` with `reason: OUT_OF_POLICY_SCOPE` and `policy_effect: NOT_GOVERNED`,
 which a fail-closed client (formal-project-bootstrap's `scripts/acp.py`) refuses.
 
+The owner can also exempt one repository inside the scope
+([OPERATIONS.md](OPERATIONS.md#repositories-that-dont-need-acp)). With no policy of its
+own, its `git.*` actions get `ALLOW` with `reason: REPOSITORY_EXEMPT`,
+`policy_effect: NOT_GOVERNED` and no capability. Everything else protected or metered
+stays `DENY POLICY_NOT_FOUND`. Both carry `exempt: true`. A policy, containment and a
+caller's repository limits all come before the exemption.
+
 ## The request
 
 ```http
@@ -170,7 +177,7 @@ counts whether or not it was published. When GitHub can't be read the answer is
 `REVERIFY_REQUIRED CLIENT_VERSION_UNREADABLE`, retryable.
 
 Reason codes are stable: `POLICY_NOT_FOUND`, `POLICY_INVALID`,
-`POLICY_INACTIVE`, `OUT_OF_POLICY_SCOPE`, `NOT_PROTECTED_ACTION`,
+`POLICY_INACTIVE`, `OUT_OF_POLICY_SCOPE`, `REPOSITORY_EXEMPT`, `NOT_PROTECTED_ACTION`,
 `ACTION_NOT_RECOGNIZED`, `ACTION_NOT_IN_POLICY`, `REPOSITORY_MISMATCH`, `REMOTE_MISMATCH`,
 `NOTICE_MISMATCH`, `SOURCE_UNVERIFIED`, `PROTECTED_ACTION_REQUIRES_VERIFICATION`,
 `MISSING_REF_CONTEXT`, `STALE_REF_STATE`, `REVISION_NOT_PUBLISHED`,
