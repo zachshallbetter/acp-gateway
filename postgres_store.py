@@ -1379,11 +1379,12 @@ class PostgresStore:
             f"SELECT {measure} AS count FROM spend_ledger WHERE " + " AND ".join(clauses), parameters
         ).fetchone()["count"]
 
-    def ledger_minutes(self, day, account):
-        """Estimated GitHub Actions minutes counted against one account on one budget day."""
+    def ledger_minutes(self, day, account, since=None):
+        """Estimated GitHub Actions minutes counted against one account on one budget day, or from `since` to it."""
         return self.connection.execute(
             "SELECT COALESCE(sum(estimated_minutes), 0)::int AS minutes FROM spend_ledger WHERE counted "
-            "AND budget_day = %s AND provider = 'github_actions' AND account = %s", (day, account)
+            "AND budget_day BETWEEN %s AND %s AND provider = 'github_actions' AND account = %s",
+            (since or day, day, account)
         ).fetchone()["minutes"]
 
     @staticmethod

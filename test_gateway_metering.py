@@ -2165,12 +2165,12 @@ def open_pull_request(n, event="opened"):
                    ref=f"refs/heads/feature-{n}")
 
 
-def test_a_day_of_pull_requests_stops_at_the_days_share_of_the_minutes():
-    """SnackStudio/peel on 2026-12-01: 40 pull_request runs of about 24 minutes against 3,000 minutes a month."""
-    with env(accounts=actions_accounts(minute_micro_usd=6000)):
+def test_a_day_of_pull_requests_stops_at_a_third_of_the_months_minutes():
+    """40 pull_request runs of about 24 minutes in one day against 300 minutes a month."""
+    with env(accounts=actions_accounts(300, minute_micro_usd=6000)):
         fresh()
         ledger, provide = metering.MemoryLedger(), actions_run(spend={"readable": True, "actions_net_amount": 10.0})
-        share = metering.minutes_per_day({"minutes_per_month": 3000}, NOW)
+        share = metering.minutes_per_day({"minutes_per_month": 300})
         answers = [decide(open_pull_request(n, metering.PR_EVENTS[n % 3]), ledger, COORDINATOR, provide,
                           now=NOW + n * 1200) for n in range(40)]
         allowed = [a for a in answers if a["decision"] == "ALLOW"]
@@ -2178,6 +2178,8 @@ def test_a_day_of_pull_requests_stops_at_the_days_share_of_the_minutes():
         assert {a["reason"] for a in answers[4:]} == {"ACTIONS_MINUTES_REACHED"}
         refused = answers[4]
         assert refused["decision"] == "AUTH_REQUIRED" and "$10.00" in refused["detail"], refused
+        assert "Today 96 of the 100" in refused["detail"], refused["detail"]
+        assert refused["resets_at"][:10] == metering.budget_day(NOW + 86400), refused["resets_at"]
         assert "acp gate" in refused["remedy"] and "batched" in refused["remedy"], refused["remedy"]
         assert "priority_request" not in refused, "priority waives a count, not money"
         assert ledger.ledger_minutes(metering.budget_day(NOW), ACTIONS) == 96
@@ -2196,8 +2198,52 @@ def test_short_runs_are_bounded_by_minutes_not_by_their_count():
         assert counted["enforced"] is False and counted["used"] == 6, "the count is still reported"
 
 
-def test_a_run_longer_than_a_days_share_says_waiting_does_not_help_and_a_grant_clears_it():
-    with env(accounts=actions_accounts()):
+def test_an_occasional_run_uses_the_months_minutes_not_an_equal_share_of_a_day():
+    """A 14-minute run against 300 minutes a month: over a thirtieth of it, and well within the month."""
+    with env(accounts=actions_accounts(300)):
+        fresh()
+        assert decide(open_pull_request(1), metering.MemoryLedger(), COORDINATOR, actions_run(14))["decision"] == "ALLOW"
+
+
+def test_the_months_minutes_run_out_across_days_and_come_back_next_month():
+    from datetime import datetime, timezone
+    start = datetime(2026, 12, 1, 12, tzinfo=timezone.utc).timestamp()
+    with env(accounts=actions_accounts(300)):
+        fresh()
+        ledger = metering.MemoryLedger()
+
+        def ask(n, day):
+            return decide(open_pull_request(n), ledger, COORDINATOR, actions_run(90), now=start + day * 86400)
+
+        assert [ask(n, day)["decision"] for n, day in ((1, 0), (2, 5), (3, 9))] == ["ALLOW"] * 3
+        refused = ask(4, 20)
+        assert refused["reason"] == "ACTIONS_MINUTES_REACHED", refused
+        assert "This month 270 of the account's 300" in refused["detail"], refused["detail"]
+        assert refused["resets_at"] == "2027-01-01T00:00:00Z", refused["resets_at"]
+        assert refused["budget"]["exceeded"]["period"] == "month"
+        assert ask(5, 31)["decision"] == "ALLOW", "January starts from zero"
+
+
+def test_when_the_day_and_the_month_are_both_spent_the_month_is_named():
+    with env(accounts=actions_accounts(30)):
+        fresh()
+        refused = decide(open_pull_request(1), metering.MemoryLedger(), COORDINATOR, actions_run(40))
+        assert refused["budget"]["exceeded"]["period"] == "month", refused
+        assert "a whole month" in refused["remedy"], refused["remedy"]
+
+
+def test_the_budget_view_shows_the_month_and_the_day():
+    with env(accounts=actions_accounts(300)), \
+            patch.object(gateway, "store_ledger", return_value=metering.MemoryLedger()) as store:
+        fresh()
+        assert decide(open_pull_request(1), store.return_value, COORDINATOR, actions_run(14))["decision"] == "ALLOW"
+        assert gateway.budget_view(now=_CLOCK["now"])["actions_minutes"] == {
+            ACTIONS: {"used_this_month": 14, "per_month": 300, "used_today": 14, "per_day": 100}}
+        assert metering.minutes_used(store.return_value, metering.budget_day(NOW + 40 * 86400), ACTIONS) == (0, 0)
+
+
+def test_a_run_longer_than_one_day_may_use_says_waiting_does_not_help_and_a_grant_clears_it():
+    with env(accounts=actions_accounts(300)):
         fresh()
         ledger = metering.MemoryLedger()
         refused = decide(open_pull_request(1), ledger, COORDINATOR, actions_run(240))
@@ -2211,7 +2257,7 @@ def test_a_run_longer_than_a_days_share_says_waiting_does_not_help_and_a_grant_c
 
 
 def test_a_merge_waiting_for_ci_is_told_its_minutes_are_spent():
-    with env(accounts=actions_accounts()):
+    with env(accounts=actions_accounts(300)):
         fresh()
         limits = gateway.budget_policy()["limits"]
         seen = actions_run(240)("production_merge", None, None, None)

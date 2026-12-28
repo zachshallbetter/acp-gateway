@@ -271,6 +271,11 @@ class PostgresStoreTests(unittest.TestCase):
                                      "estimated_minutes": minutes, **changes})
             self.assertEqual(store.ledger_minutes(day, account), 30)
             self.assertEqual(store.ledger_minutes("2020-01-01", account), 0)
+            store.ledger_insert({**self._ledger_row(uuid.uuid4().hex * 2, "e" * 40, now), "provider": "github_actions",
+                                 "account": account, "estimated_minutes": 9, "budget_day": "2020-01-31"})
+            self.assertEqual(store.ledger_minutes("2020-01-31", account, since="2020-01-01"), 9)
+            self.assertEqual(store.ledger_minutes("2020-02-01", account, since="2020-02-01"), 0)
+            self.assertEqual(store.ledger_minutes(day, account, since="2020-01-01"), 39)
 
     def test_metered_record_is_written_once_and_counted(self):
         now = time.time()

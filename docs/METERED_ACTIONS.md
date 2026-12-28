@@ -199,8 +199,8 @@ budgets that owner's hosted runs by estimated minutes instead (#149):
 ```
 
 - **Allowance.** `minutes_per_month` (0..10000000) is the most Linux-equivalent minutes the owner wants
-  hosted runs to use in a month. Each UTC day gets an equal share; a day's unused minutes do not
-  carry over. Without it, the owner's runs keep their run counts. `minute_micro_usd`, the price of
+  hosted runs to use in a UTC month. Any run is allowed while the month has room for it. One UTC day may
+  use at most a third of the month (rounded up), so one bad day cannot use it all. Without an allowance, the owner's runs keep their run counts. `minute_micro_usd`, the price of
   one minute in millionths of a dollar, prices refused runs and changes no decision.
 - **Estimate.** A run is estimated at the median of the workflow's last five finished runs (cancelled
   and skipped ones left out): each hosted job rounded up to a minute, times 10 on macOS and 2 on
@@ -208,13 +208,14 @@ budgets that owner's hosted runs by estimated minutes instead (#149):
   standard rate. A workflow with no readable history is taken at its jobs' `timeout-minutes` (360 when
   unset) times the size of a literal matrix. Estimates are kept for six hours.
 - **What counts.** Every trigger that starts a hosted run: a push, opening, reopening or readying a
-  pull request, a merge, `workflow_dispatch` and a rerun. The day's sum is ACP's own ledger
+  pull request, a merge, `workflow_dispatch` and a rerun. The sums are ACP's own ledger
   (migration 0019); runs nobody asked ACP about are not in it.
-- **Refusal.** Past the day's share the answer is `ACTIONS_MINUTES_REACHED` (AUTH_REQUIRED), with the
-  month's Actions bill when GitHub lets ACP read it. It clears at the daily reset or with an owner
-  grant; priority does not waive it. The run count of a workflow budgeted in minutes is reported, not
+- **Refusal.** Past the month's allowance or the day's third the answer is `ACTIONS_MINUTES_REACHED` (AUTH_REQUIRED), with the
+  month's Actions bill when GitHub lets ACP read it. It clears when that month or day ends (`resets_at`), or
+  with an owner grant; priority does not waive it. The run count of a workflow budgeted in minutes is reported, not
   enforced; the service ceiling still applies.
-- `GET /internal/budget` adds `actions_minutes` per account: used today, the day's share and the month.
+- `GET /internal/budget` adds `actions_minutes` per account: used this month and the allowance, used today and
+  the most one day may use.
 
 ## Dollar cap
 

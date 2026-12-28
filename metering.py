@@ -16,12 +16,11 @@ production.
 """
 from __future__ import annotations
 
-import calendar
 import hashlib
 import json
 import math
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 METERED_ACTIONS = ("hosted_build", "production_merge", "manual_ci", "local_heavy_build", "heavy_subagent",
                    "build_admission")
@@ -459,7 +458,7 @@ def validated_limits(raw):
 # cap needs all three. With a rate, a refused deploy is priced from its bound, not from build_price_cents.
 # A GitHub Actions account is the repository owner, in lower case: `github_actions:<owner>`. Its
 # `minutes_per_month` is the most Linux-equivalent minutes the owner wants its hosted runs to use in a month (#149);
-# each UTC day gets an equal share, and a run counts its estimate against it (providers.estimate_actions).
+# a run counts its estimate against the month (providers.estimate_actions), and no UTC day may use more than a third.
 # `minute_micro_usd` is the owner's price of one such minute: it shows the money and prices refused runs.
 ACCOUNT_KEY_RE = re.compile(r"(vercel|railway):[A-Za-z0-9_-]{1,64}|(github_actions):[a-z0-9-]{1,39}")
 ACCOUNT_LIMIT_KEYS = ("per_provider_per_day", "per_provider_concurrent", "per_project_per_day",
@@ -617,10 +616,15 @@ def actions_account(accounts, owner):
     return key if ((accounts or {}).get(key) or {}).get("minutes_per_month") is not None else None
 
 
-def minutes_per_day(block, now):
-    """One UTC day's share of the account's monthly minutes, rounded down."""
-    date = datetime.fromtimestamp(now, timezone.utc)
-    return block["minutes_per_month"] // calendar.monthrange(date.year, date.month)[1]
+def minutes_per_day(block):
+    """The most of the account's monthly minutes one UTC day may use: a third, rounded up, so one bad day cannot
+    use the whole month."""
+    return -(-block["minutes_per_month"] // 3)
+
+
+def minutes_used(ledger, day, account):
+    """(this month, today): the account's counted minutes in the UTC month `day` falls in, and on `day`."""
+    return ledger.ledger_minutes(day, account, since=f"{day[:7]}-01"), ledger.ledger_minutes(day, account)
 
 
 def cents(micro_usd):
@@ -1260,10 +1264,12 @@ def _usage(ledger, action, limits, metered, owner, name, building, capacity, day
     timed = [b for b in building if b.get("estimated_minutes") is not None]
     if timed:
         account = timed[0]["account"]                 # one repository, so one owner's account
-        checks.append({"scope": f"GitHub Actions minutes {account}", "kind": "minutes", "provider": "github_actions",
-                       "limit": minutes_per_day(limits["accounts"][account], now),
-                       "adding": sum(b["estimated_minutes"] for b in timed),
-                       "used": ledger.ledger_minutes(day, account)})
+        block, (month, today) = limits["accounts"][account], minutes_used(ledger, day, account)
+        # The month first: when both are crossed, its later reset is the one that matters.
+        for period, limit, used in (("month", block["minutes_per_month"], month), ("day", minutes_per_day(block), today)):
+            checks.append({"scope": f"GitHub Actions minutes {account} per {period}", "kind": "minutes",
+                           "provider": "github_actions", "period": period, "limit": limit, "used": used,
+                           "adding": sum(b["estimated_minutes"] for b in timed)})
     if action == "manual_ci":
         checks.append({"scope": "deployment-wide manual CI", "kind": "manual_ci", "adding": 1,
                        "limit": limits["manual_ci"].get("per_day_total"),
@@ -1285,7 +1291,7 @@ def _usage(ledger, action, limits, metered, owner, name, building, capacity, day
         if enforced and over and (exceeded is None or precedence[check["kind"]] > precedence[exceeded["kind"]]):
             exceeded = {"scope": check["scope"], "used": check["used"], "limit": check["limit"],
                         "kind": check["kind"],
-                        **({"adding": check["adding"]} if check["kind"] == "minutes" else {}),
+                        **({"adding": check["adding"], "period": check["period"]} if check["kind"] == "minutes" else {}),
                         **({"build": check["build"]} if "build" in check else {}),
                         **({"provider": check["provider"]} if "provider" in check else {}),
                         **({"over_limit": True} if check.get("over_limit") else {})}
@@ -1381,7 +1387,10 @@ def _allow_priority(ledger, keys, action, claim, context, caller, now, request_i
 def _budget_terms(action, exceeded, now):
     """(reason, detail, resets_at, seconds until the reset) for a limit this request crosses."""
     resets = datetime.fromtimestamp(now, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-    reset_ts = resets.timestamp() + 86400
+    if exceeded.get("period") == "month":
+        reset_ts = (resets.replace(day=1) + timedelta(days=32)).replace(day=1).timestamp()
+    else:
+        reset_ts = resets.timestamp() + 86400
     resets_at = datetime.fromtimestamp(reset_ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     if exceeded.get("over_limit"):
         detail = f"The {exceeded.get('provider')} workspace is over its usage limit, so no build is started there."
@@ -1391,8 +1400,11 @@ def _budget_terms(action, exceeded, now):
                   f"ceiling of {exceeded['limit']} for that service.")
         reason = "SERVICE_LIMIT_REACHED"
     elif exceeded["kind"] == "minutes":
-        detail = (f"This would use about {exceeded['adding']} GitHub Actions minutes. Today {exceeded['used']} of the "
-                  f"account's {exceeded['limit']} (its daily share of the owner's monthly allowance) are used.")
+        detail = (f"This would use about {exceeded['adding']} GitHub Actions minutes. "
+                  + (f"This month {exceeded['used']} of the account's {exceeded['limit']} are used."
+                     if exceeded["period"] == "month" else
+                     f"Today {exceeded['used']} of the {exceeded['limit']} one day may use (a third of the account's "
+                     "monthly allowance) are used."))
         reason = "ACTIONS_MINUTES_REACHED"
     else:
         detail = f"Today's {exceeded['scope']} budget for {action} is used up ({exceeded['used']} of {exceeded['limit']})."
@@ -1408,8 +1420,8 @@ def _budget_refusal(ledger, action, owner, name, context, exceeded, usage, day, 
         (exceeded.get("build") or {}).get("provider"),
         project=project_id(exceeded["build"]) if exceeded.get("build") else None)
     alone = exceeded["kind"] == "minutes" and exceeded["adding"] > exceeded["limit"]
-    wait = (f"{COLLABORATE} Commit locally and keep working. This run alone is over a whole day's share, so waiting "
-            "does not clear it: run the repository's gate locally (`acp gate`), or make the workflow shorter"
+    wait = (f"{COLLABORATE} Commit locally and keep working. This run alone is over what a whole "
+            f"{exceeded['period']} may use, so waiting does not clear it: run the repository's gate locally (`acp gate`), or make the workflow shorter"
             if alone else
             f"{COLLABORATE} Commit locally and keep working; push once the budget resets at {resets_at}, "
             "with everything batched"
@@ -1915,9 +1927,9 @@ class MemoryLedger:
             raise ValueError("ledger row already exists")
         self.rows[row["record_key"]] = dict(row)
 
-    def ledger_minutes(self, day, account):
+    def ledger_minutes(self, day, account, since=None):
         return sum(r.get("estimated_minutes") or 0 for r in self.rows.values()
-                   if r["counted"] and r["budget_day"] == day and r["provider"] == "github_actions"
+                   if r["counted"] and (since or day) <= r["budget_day"] <= day and r["provider"] == "github_actions"
                    and r.get("account") == account)
 
     def ledger_count(self, day, actions, owner=None, name=None, provider=None, distinct_sha=False,

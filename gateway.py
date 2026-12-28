@@ -6142,11 +6142,13 @@ def budget_view(now=None):
                 borrowed = entry.setdefault("borrowed_by_project", {})
                 borrowed[project] = borrowed.get(project, 0) + 1
         view["used"] = per_action
-        view["actions_minutes"] = {
-            account: {"used_today": ledger.ledger_minutes(day, account),
-                      "per_day": metering.minutes_per_day(block, now), "per_month": block["minutes_per_month"]}
-            for account, block in sorted(((budget["limits"] or {}).get("accounts") or {}).items())
-            if block.get("minutes_per_month") is not None}
+        view["actions_minutes"] = {}
+        for account, block in sorted(((budget["limits"] or {}).get("accounts") or {}).items()):
+            if block.get("minutes_per_month") is not None:
+                month, today = metering.minutes_used(ledger, day, account)
+                view["actions_minutes"][account] = {
+                    "used_this_month": month, "per_month": block["minutes_per_month"],
+                    "used_today": today, "per_day": metering.minutes_per_day(block)}
         spend = {}
         for row in ledger.spend_day(day):
             entry = spend.setdefault(row["account"], {
