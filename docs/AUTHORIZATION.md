@@ -267,7 +267,15 @@ For a scoped `credential.modify` request, name the repository and send the full
 `context.ref` and commit ID in `context.new_sha`. Include `context.old_sha`
 when applicable. ACP signs an operation capability for that repository, action
 and ref/commit scope. It refuses the request if signing is unavailable or the
-resource is under containment.
+resource is under containment. The capability lasts `ACP_CAPABILITY_TTL` and can be
+verified more than once until then.
+
+Containment stops credential changes too, so a leaked credential cannot be revoked
+through ACP while its repository is `QUARANTINED` or `LOCKED`. In an emergency the
+owner revokes it directly at the provider that issued it, which needs no capability,
+and records the change; or an administrator first clears containment
+(`authorize_verification` when nothing needs rewriting, see
+[CONTAINMENT.md](CONTAINMENT.md)) and then asks again.
 
 The connected tool must require `valid: true` from `/internal/verify-capability`
 and match the verified operation, resource and scope to what it will execute.

@@ -16,10 +16,11 @@ pending migrations also needs ACP_DATABASE_MIGRATION_URL, the owner's credential
    exact `database.migrate`, apply them, and check again. Only migrations marked additive
    are applied here: the running release keeps serving on them. Anything else stops.
 4. Merge: fast-forward main under an exact `git.protected_ref.update` (scripts/ff-merge.py).
-5. Vercel: ask ACP for the production build of that SHA (POST /internal/deploy, with the coordinator
+5. Railway's decision: ask ACP for the Railway build of that SHA, before either host is deployed.
+6. Vercel: ask ACP for the production build of that SHA (POST /internal/deploy, with the coordinator
    credential: Git-triggered builds are off in vercel.json), wait for it to be READY and the alias to point at it.
-6. Railway: authorize the build of the same SHA, upload its archive and verify the returned deployment ID.
-7. Verify: /health and /ready on both hosts.
+7. Railway: confirm that decision, upload the same SHA's archive and verify the returned deployment ID.
+8. Verify: /health and /ready on both hosts.
 
 Migrating before merging is the point: a build of a release whose migrations are pending
 fails the production build guard. --dry-run runs steps 1 and the migration check, prints
@@ -36,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import acp_ops
@@ -74,6 +76,8 @@ DATABASE_ID = _setting("DATABASE_ID", "neon-wispy-scene-19011576-production")
 # The repository this checkout releases, as owner/name.
 REPOSITORY = _setting("REPOSITORY", "zachshallbetter/acp-gateway")
 POLL_SECONDS = 10
+EVIDENCE_RETRY_SECONDS = 60          # ACP's own remedy for a provider it could not read: "Retry in a minute"
+INVOCATION_REUSE_SECONDS = 540       # inside the ten minutes ACP answers a repeated invocation from its record
 sleep = time.sleep
 
 
@@ -233,8 +237,55 @@ def railway_deployments(limit: int = 1) -> list[dict]:
     return listed
 
 
-def railway_deploy(checkout: Path, update: dict, token: str, work_item: str, timeout: float) -> dict:
-    """Authorize the Railway build and verify the deployment created by this upload."""
+def railway_invocation() -> dict:
+    """One Railway upload's identity. ACP answers a repeat of it from its record for ten minutes, uncounted."""
+    return {"id": f"release-{uuid.uuid4().hex}", "allowed_at": None}
+
+
+def authorize_railway(update: dict, token: str, work_item: str, invocation: dict, timeout: float) -> None:
+    """ACP's decision for one Railway build of new_sha. Asked before either host is deployed, so a refusal leaves
+    both on the previous release, and again right before the upload, where the same invocation is not counted twice.
+    Waits when ACP says when to ask again, or gives no answer; anything else that is not an ALLOW is a Stop."""
+    new_sha = update["new_sha"]
+    if invocation["allowed_at"] is not None and time.monotonic() - invocation["allowed_at"] > INVOCATION_REUSE_SECONDS:
+        invocation.update(railway_invocation())        # past ACP's replay window this is a new request
+    scope = {"trigger": "railway_up", "ref": update["ref"], "new_sha": new_sha}
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            answer = acp_ops.authorize(token, update["owner"], update["name"], "hosted_build", new_sha,
+                                       {**scope, "tool_use_id": invocation["id"],
+                                        "reason": f"release {new_sha[:12]} to Railway for {work_item}"},
+                                       f"build Railway production {new_sha[:12]} for {work_item}", ff_merge.AGENT_ID)
+        except acp_ops.Unreachable:
+            if time.monotonic() + POLL_SECONDS >= deadline:
+                raise
+            sleep(POLL_SECONDS)
+            continue
+        report("railway_build", decision=answer.get("decision"), reason=answer.get("reason"),
+               request_id=answer.get("request_id"))
+        wait = answer.get("retry_after")
+        if (wait is None and answer.get("reason") == "PROVIDER_EVIDENCE_UNAVAILABLE"
+                and not (answer.get("provider_error") or {}).get("missing_setting")):
+            wait = EVIDENCE_RETRY_SECONDS
+        if answer.get("decision") == "REVERIFY_REQUIRED" and type(wait) is int and time.monotonic() + wait < deadline:
+            sleep(wait)
+            continue
+        break
+    acp_ops.require_allow(answer, "hosted_build", **scope)
+    evidence = answer.get("builds")
+    if not isinstance(evidence, list) or any(not isinstance(row, dict) for row in evidence):
+        raise Stop("ACP did not return Railway build evidence; nothing was uploaded to Railway")
+    builds = [row for row in evidence if row.get("would_build") is True]
+    if (len(builds) != 1 or builds[0].get("provider") != "railway"
+            or builds[0].get("project_id") != RAILWAY_PROJECT):
+        raise Stop("ACP did not authorize a build for the configured Railway project; nothing was uploaded to Railway")
+    if invocation["allowed_at"] is None:
+        invocation["allowed_at"] = time.monotonic()
+
+
+def railway_deploy(checkout: Path, update: dict, token: str, work_item: str, invocation: dict, timeout: float) -> dict:
+    """Upload new_sha's tree under ACP's decision and verify the deployment this upload created."""
     new_sha = update["new_sha"]
     with tempfile.TemporaryDirectory(prefix="acp-release-") as tree:
         archive = subprocess.run(["git", "archive", "--format=tar", new_sha], cwd=checkout, capture_output=True)
@@ -243,24 +294,12 @@ def railway_deploy(checkout: Path, update: dict, token: str, work_item: str, tim
         unpacked = subprocess.run(["tar", "-x", "-C", tree], input=archive.stdout, capture_output=True)
         if unpacked.returncode != 0:
             raise Stop("the release tree could not be unpacked; Railway was not deployed")
-        scope = {"trigger": "railway_up", "ref": update["ref"], "new_sha": new_sha}
-        answer = acp_ops.authorize(token, update["owner"], update["name"], "hosted_build", new_sha,
-                                   scope, f"build Railway production {new_sha[:12]} for {work_item}",
-                                   ff_merge.AGENT_ID)
-        report("railway_build", decision=answer.get("decision"), reason=answer.get("reason"),
-               request_id=answer.get("request_id"))
-        acp_ops.require_allow(answer, "hosted_build", **scope)
-        evidence = answer.get("builds")
-        if not isinstance(evidence, list) or any(not isinstance(row, dict) for row in evidence):
-            raise Stop("ACP did not return Railway build evidence; nothing was uploaded to Railway")
-        builds = [row for row in evidence if row.get("would_build") is True]
-        if (len(builds) != 1 or builds[0].get("provider") != "railway"
-                or builds[0].get("project_id") != RAILWAY_PROJECT):
-            raise Stop("ACP did not authorize a build for the configured Railway project; nothing was uploaded to Railway")
+        authorize_railway(update, token, work_item, invocation, timeout)
         up = acp_ops.run("railway", "up", tree, "--path-as-root", "--detach", "--json",
                          "--message", f"ACP release {new_sha}", *RAILWAY_IDS, cwd=tree)
         if up.returncode != 0:
-            raise Stop("Railway upload failed; confirm the provider outcome before retrying")
+            raise Stop(f"railway up failed ({(up.stderr.strip() or up.stdout.strip())[-300:] or 'no detail'}); "
+                       "check Railway for this upload before retrying")
         try:
             uploaded = json.loads(up.stdout)
         except ValueError:
@@ -372,13 +411,20 @@ def deploy(args, checkout: Path, update: dict, step, branch: str, resuming: bool
         progress["merged"] = True
         report("merged", ref=update["ref"], new_sha=update["new_sha"])
     deploy_token = acp_ops.bearer(args.deploy_account)
+    invocation = railway_invocation()
+    if not args.skip_railway:
+        try:
+            authorize_railway(update, deploy_token, args.work_item, invocation, args.timeout)
+        except Stop as exc:
+            raise Stop(f"{exc} main is at {update['new_sha'][:12]}; Vercel and Railway were not deployed. "
+                       "Run this again once that is resolved: it resumes") from exc
     request_build(update, deploy_token, args.work_item, args.timeout)
     build = vercel_build(update["new_sha"], args.timeout)
     vercel_alias(build)
     report("vercel", deployment=build.get("url"))
     hosts = [VERCEL_URL]
     if not args.skip_railway:
-        deployment = railway_deploy(checkout, update, deploy_token, args.work_item, args.timeout)
+        deployment = railway_deploy(checkout, update, deploy_token, args.work_item, invocation, args.timeout)
         report("railway", deployment=deployment.get("id"))
         hosts.append(RAILWAY_URL)
     verify(hosts)

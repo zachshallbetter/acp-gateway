@@ -369,18 +369,93 @@ class RailwayTests(unittest.TestCase):
             raise AssertionError(args)
         return run
 
+    ALLOWED = {"decision": "ALLOW", "builds": [{"provider": "railway", "project_id": release.RAILWAY_PROJECT,
+                                                "would_build": True}]}
+
+    def scoped(self, answer, sha):
+        """`answer` naming the exact Railway build of sha, as ACP answers an ALLOW."""
+        return {**answer, "authorized_action": {"action": "hosted_build", "trigger": "railway_up",
+                                                "ref": "refs/heads/main", "new_sha": sha}}
+
+    def ask(self, answers, timeout=600, invocation=None):
+        """authorize_railway against these answers in turn. Returns (invocation, contexts sent, seconds waited)."""
+        sent, waited, answers = [], [], list(answers)
+        invocation = invocation or release.railway_invocation()
+
+        def authorize(token, owner, name, action, sha, context, summary, agent):
+            sent.append(context)
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        update = {"owner": "zachshallbetter", "name": "acp-gateway", "ref": "refs/heads/main", "new_sha": SHA}
+        with patch.object(acp_ops, "authorize", authorize), patch.object(release, "sleep", waited.append), \
+                patch("sys.stdout", io.StringIO()):
+            release.authorize_railway(update, "coord", "zachshallbetter/acp-gateway#225", invocation, timeout)
+        return invocation, sent, waited
+
+    def test_the_request_is_one_the_gateway_accepts(self):
+        import gateway
+        bodies = []
+
+        def urlopen(request, timeout):
+            bodies.append(json.loads(request.data))
+            raise urllib.error.HTTPError("u", 400, "stop", {}, io.BytesIO(b"{}"))
+        update = {"owner": "zachshallbetter", "name": "acp-gateway", "ref": "refs/heads/main", "new_sha": SHA}
+        with patch.object(acp_ops, "urlopen", urlopen), self.assertRaises(Stop):
+            release.authorize_railway(update, "coord", "zachshallbetter/acp-gateway#225",
+                                      release.railway_invocation(), 60)
+        parsed = gateway.parse_authorization_request(bodies[0])
+        self.assertEqual(parsed["action"], "hosted_build")
+
+    def test_waits_when_acp_says_when_to_ask_again(self):
+        paced = {"decision": "REVERIFY_REQUIRED", "reason": "BUILD_PACED", "retry_after": 45}
+        unread = {"decision": "REVERIFY_REQUIRED", "reason": "PROVIDER_EVIDENCE_UNAVAILABLE",
+                  "provider_error": {"provider": "railway"}}
+        _, sent, waited = self.ask([paced, acp_ops.Unreachable("no answer"), unread, self.scoped(self.ALLOWED, SHA)])
+        self.assertEqual(waited, [45, release.POLL_SECONDS, release.EVIDENCE_RETRY_SECONDS])
+        self.assertEqual(len({context["tool_use_id"] for context in sent}), 1, "one upload, one invocation")
+
+    def test_does_not_wait_for_what_waiting_cannot_clear(self):
+        missing = {"decision": "REVERIFY_REQUIRED", "reason": "PROVIDER_EVIDENCE_UNAVAILABLE",
+                   "provider_error": {"provider": "railway", "missing_setting": "ACP_RAILWAY_TOKEN"}}
+        too_long = {"decision": "REVERIFY_REQUIRED", "reason": "BUILD_BURST", "retry_after": 1700}
+        refused = {"decision": "AUTH_REQUIRED", "reason": "SERVICE_LIMIT_REACHED", "retry_after": 5}
+        for answer in (missing, too_long, refused):
+            with self.assertRaisesRegex(Stop, answer["reason"]):
+                self.ask([answer])
+
+    def test_a_confirmation_repeats_the_invocation_until_acps_replay_window_closes(self):
+        allow = self.scoped(self.ALLOWED, SHA)
+        invocation, first, _ = self.ask([allow])
+        _, again, _ = self.ask([allow], invocation=invocation)
+        self.assertEqual(again[0]["tool_use_id"], first[0]["tool_use_id"])
+        invocation["allowed_at"] -= release.INVOCATION_REUSE_SECONDS + 1
+        _, late, _ = self.ask([allow], invocation=invocation)
+        self.assertNotEqual(late[0]["tool_use_id"], first[0]["tool_use_id"])
+
+    def test_a_failed_upload_says_why(self):
+        def run(*args, cwd=None, input=None):
+            return completed(returncode=1, stderr="service is paused")
+        update = {"owner": "zachshallbetter", "name": "acp-gateway", "ref": "refs/heads/main",
+                  "new_sha": self.repos.main}
+        with patch.object(acp_ops, "run", run), patch.object(release, "authorize_railway", lambda *a: None):
+            with self.assertRaisesRegex(Stop, "service is paused"):
+                release.railway_deploy(self.repos.clone, update, "coord", "w", release.railway_invocation(), 60)
+
     def deploy(self, sha, listings, timeout=60, answer=None, upload='{"deploymentId":"new"}'):
         scope = {"trigger": "railway_up", "ref": "refs/heads/main", "new_sha": sha}
         update = {"owner": "zachshallbetter", "name": "acp-gateway", "ref": scope["ref"], "new_sha": sha}
         if answer is None:
-            answer = {"decision": "ALLOW", "authorized_action": {"action": "hosted_build", **scope},
-                      "builds": [{"provider": "railway", "project_id": release.RAILWAY_PROJECT, "would_build": True}]}
+            answer = self.scoped(self.ALLOWED, sha)
         with patch.object(acp_ops, "run", side_effect=self.fake_run(listings, upload)), \
                 patch.object(acp_ops, "authorize", return_value=answer) as authorize, \
                 patch("sys.stdout", io.StringIO()):
-            result = release.railway_deploy(self.repos.clone, update, "coord", "zachshallbetter/acp-gateway#225", timeout)
-        self.assertEqual(authorize.call_args.args[:6],
-                         ("coord", "zachshallbetter", "acp-gateway", "hosted_build", sha, scope))
+            result = release.railway_deploy(self.repos.clone, update, "coord", "zachshallbetter/acp-gateway#225",
+                                            release.railway_invocation(), timeout)
+        self.assertEqual(authorize.call_args.args[:5],
+                         ("coord", "zachshallbetter", "acp-gateway", "hosted_build", sha))
+        self.assertLessEqual(scope.items(), authorize.call_args.args[5].items())
         return result
 
     def test_deploys_the_archived_revision_and_waits_for_success(self):
@@ -421,8 +496,8 @@ class RailwayTests(unittest.TestCase):
 
 class ReleaseOrderTests(unittest.TestCase):
     def run_release(self, dry_run=False, step=None, skip_railway=False, resuming=False, railway_fails=False,
-                    merge_fails=False, owner=True):
-        calls = []
+                    merge_fails=False, owner=True, railway_refused=False):
+        calls = self.calls = []
         update = {"owner": "zachshallbetter", "name": "acp-gateway", "remote": "origin", "ref": "refs/heads/main",
                   "old_sha": "b" * 40, "new_sha": SHA}
 
@@ -458,6 +533,8 @@ class ReleaseOrderTests(unittest.TestCase):
                 patch.object(release, "request_build", note("build", {"decision": "ALLOW"})), \
                 patch.object(release, "vercel_build", note("vercel", {"url": "dpl-new.vercel.app"})), \
                 patch.object(release, "vercel_alias", note("alias")), \
+                patch.object(release, "authorize_railway", self.failing("SERVICE_LIMIT_REACHED.") if railway_refused
+                             else note("railway-decision")), \
                 patch.object(release, "railway_deploy", self.failing("railway down") if railway_fails
                              else note("railway", {"id": "new"})), \
                 patch.object(release, "vercel_current", lambda: {"url": "dpl-old.vercel.app"}), \
@@ -469,8 +546,14 @@ class ReleaseOrderTests(unittest.TestCase):
     def test_migrates_before_merging_and_deploys_railway_after_vercel(self):
         step = {"from": "0003", "to": "0004", "versions": ["0004"]}
         self.assertEqual(self.run_release(step=step),
-                         ["plan", "check", "harness", "bearer", "migrate", "merge", "bearer", "build", "vercel",
-                          "alias", "railway", "verify"])
+                         ["plan", "check", "harness", "bearer", "migrate", "merge", "bearer", "railway-decision",
+                          "build", "vercel", "alias", "railway", "verify"])
+
+    def test_a_railway_refusal_stops_before_either_host_is_deployed(self):
+        with self.assertRaisesRegex(Stop, "SERVICE_LIMIT_REACHED.*Vercel and Railway were not deployed"):
+            self.run_release(railway_refused=True)
+        self.assertIn("merge", self.calls)
+        self.assertFalse({"build", "vercel", "railway"} & set(self.calls), self.calls)
 
     @staticmethod
     def failing(message):
@@ -495,11 +578,12 @@ class ReleaseOrderTests(unittest.TestCase):
         self.assertNotIn("migrate", self.run_release())
 
     def test_skip_railway_releases_to_vercel_only(self):
-        self.assertNotIn("railway", self.run_release(skip_railway=True))
+        self.assertFalse({"railway", "railway-decision"} & set(self.run_release(skip_railway=True)))
 
     def test_a_rerun_after_the_merge_resumes_with_the_deploys(self):
         self.assertEqual(self.run_release(resuming=True),
-                         ["check", "harness", "bearer", "build", "vercel", "alias", "railway", "verify"])
+                         ["check", "harness", "bearer", "railway-decision", "build", "vercel", "alias", "railway",
+                          "verify"])
 
     def test_a_rerun_with_pending_migrations_stops(self):
         step = {"from": "0003", "to": "0004", "versions": ["0004"]}

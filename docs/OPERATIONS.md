@@ -265,16 +265,20 @@ command to rerun with `ACP_DATABASE_MIGRATION_URL` added.
 5. **Merge.** It fast-forwards `main` under an exact `git.protected_ref.update`
    decided by ACP. Vercel builds nothing from git (`vercel.json`
    `git.deploymentEnabled` false), so the merge starts no build.
-6. **Vercel.** It asks ACP for the production build of that SHA
+6. **Railway's decision.** It asks ACP for a `hosted_build` with trigger
+   `railway_up`, scoped to the production ref and that SHA, before either host is
+   deployed: a refusal leaves both on the previous release. The decision must name
+   the configured Railway project. When ACP says when to ask again, cannot read
+   Railway, or does not answer, it waits and asks again, up to `--timeout`.
+7. **Vercel.** It asks ACP for the production build of that SHA
    (`POST /internal/deploy`, with the coordinator credential, `--deploy-account`),
    then waits for it to be READY and the alias to point at it.
-7. **Railway.** It requests a separate ACP `hosted_build` for `railway_up`, scoped
-   to the production ref and same SHA. The decision must identify the configured
-   Railway project as the build target. It uploads `git archive` of that revision
-   to the configured service and environment and waits for SUCCESS on the
+8. **Railway.** It confirms that decision (the same request, so ACP does not count
+   it twice), uploads `git archive` of that revision
+   to the configured service and environment, and waits for SUCCESS on the
    deployment ID returned by that upload. If the upload outcome is unknown,
    inspect the provider before retrying.
-8. **Verify.** It checks `/health` and `/ready` on both hosts, and that both
+9. **Verify.** It checks `/health` and `/ready` on both hosts, and that both
    report the same `state_authority_id`, asking again twice, ten seconds apart,
    while a host warms up.
 

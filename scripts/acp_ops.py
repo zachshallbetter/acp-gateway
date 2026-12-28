@@ -52,13 +52,17 @@ def checked_gateway(url: str) -> str:
 GATEWAY = checked_gateway(os.environ.get("ACP_GATEWAY_URL", f"https://{GATEWAY_HOSTS[0]}" if GATEWAY_HOSTS else ""))
 KEYCHAIN_SERVICE = os.environ.get("ACP_KEYCHAIN_SERVICE", "ACP Gateway Production")
 DECISION_FIELDS = ("decision", "reason", "request_id", "policy_id", "policy_version", "repository_trust",
-                   "remedy", "detail", "authorized_action", "builds")
+                   "remedy", "detail", "authorized_action", "builds", "retry_after", "provider_error")
 FULL_SHA = re.compile(r"\A(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 urlopen = urllib.request.urlopen
 
 
 class Stop(Exception):
     """A refusal or failure the caller can act on: the message says what happened and what to do."""
+
+
+class Unreachable(Stop):
+    """ACP gave no answer, so nothing was decided: the same request may be asked again."""
 
 
 def run(*args: str, cwd: Path | str = ROOT, input: str | None = None) -> subprocess.CompletedProcess:
@@ -141,7 +145,7 @@ def authorize(token: str, owner: str, name: str, action: str, head_sha: str, con
         raise Stop(f"ACP answered {exc.code} {detail.get('error', '')}: {detail.get('detail', '')} "
                    f"{detail.get('remedy', '')}".rstrip())
     except (urllib.error.URLError, TimeoutError, ValueError) as exc:
-        raise Stop(f"ACP could not be reached ({type(exc).__name__}); nothing was changed")
+        raise Unreachable(f"ACP could not be reached ({type(exc).__name__}); nothing was changed")
     if on_capability is not None and decision.get("capability_token"):
         on_capability(decision["capability_token"])
     return {key: decision.get(key) for key in DECISION_FIELDS}
