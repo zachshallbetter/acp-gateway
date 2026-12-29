@@ -376,6 +376,36 @@ class PostgresStoreTests(unittest.TestCase):
         with postgres_store.transaction() as store:
             self.assertEqual(store.spend_reserved_micro_usd(account, day), 72 * 3500)
 
+    def test_a_capped_deploy_reserves_submits_and_settles_in_the_shared_store(self):
+        # #259: the request the HTTP route makes, with its default ledger, against PostgreSQL.
+        import metering
+        with patch.dict(os.environ):                                        # these modules set a test token
+            import test_gateway_spend as spend
+        account = f"vercel:team_{uuid.uuid4().hex[:8]}"
+        now = time.time() // 86400 * 86400 + 43200                          # midday, so one budget day holds it all
+        day = metering.budget_day(now)
+        with patch.multiple(spend, TEAM=account.removeprefix("vercel:"), ACCOUNT=account), spend.capped():
+            spend.fresh()
+            vercel = spend.Vercel()
+
+            def ask(sha, at):
+                return spend.deploy(spend.body(sha=sha), vercel, gateway.DEFAULT_LEDGER, now=at,
+                                    transaction=postgres_store.transaction)
+            sha, sha2 = uuid.uuid4().hex + "0" * 8, uuid.uuid4().hex + "0" * 8
+            first = ask(sha, now)
+            self.assertEqual(first["decision"], "ALLOW", first)
+            refused = ask(sha2, now + 600)
+            self.assertEqual(refused["reason"], "SPEND_CAP_REACHED", refused)
+            with postgres_store.transaction() as store:
+                [row] = [r for r in store.spend_day(day) if r["account"] == account]
+            self.assertEqual((row["state"], row["deployment_id"]), ("submitted", "dpl_1"))
+            vercel.bill = {"state": "READY", "billable_minutes": 5, "cpu_minutes": 20}
+            vercel.live = {**vercel.get("dpl_1"), "state": "READY"}
+            self.assertEqual(ask(sha, now + 1200)["reason"], "ALREADY_DEPLOYED")
+            with postgres_store.transaction() as store:
+                self.assertEqual(store.spend_reserved_micro_usd(account, day), 20 * 3500)
+        self.assertEqual(vercel.created, ["prj_widget"])
+
     def test_a_reservation_moves_forward_settles_and_keeps_every_receipt(self):
         import metering
         now = time.time()

@@ -5,6 +5,7 @@ touches the network, a real credential or a paid build. The PostgreSQL race (two
 commits) is in test_postgres_store.py.
 """
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -75,7 +76,8 @@ class Vercel:
                 "cores": 4, **(self.bill or {})}
 
 
-def deploy(payload, vercel, ledger, caller=LANE, projects=None, config=None, machine=None, now=NOW):
+def deploy(payload, vercel, ledger, caller=LANE, projects=None, config=None, machine=None, now=NOW,
+           transaction=None):
     projects = projects or {"prj_widget": project()}
     machine = machine if machine is not None else {"cores": 4, "selection": "fixed"}
     with patch.object(providers, "vercel_project", lambda pid, now=None, team_id=None, fresh=False: dict(projects[pid])), \
@@ -89,7 +91,7 @@ def deploy(payload, vercel, ledger, caller=LANE, projects=None, config=None, mac
             patch.object(providers, "vercel_last_build_machine", lambda *a, **k: machine), \
             patch.object(gateway, "github_evidence", verifier()), \
             patch.object(gateway, "provider_evidence", evidence()):
-        return gateway.request_deploy(payload, caller, now=now, ledger=ledger)
+        return gateway.request_deploy(payload, caller, now=now, ledger=ledger, transaction=transaction)
 
 
 def reconcile(vercel, ledger, now):
@@ -194,6 +196,46 @@ def test_a_deploy_past_the_cap_is_refused_before_vercel_and_priced_from_its_boun
     assert ledger.spend_reserved_micro_usd(ACCOUNT, DAY) == BOUND_MICRO
     [refusal] = ledger.refusal_day(DAY)
     assert refusal["reason_code"] == "SPEND_CAP_REACHED" and refusal["builds"][0]["price_cents"] == 26
+
+
+def test_the_shared_store_is_looked_up_in_each_transaction():
+    # #259: the default ledger is a marker for the store, which exists only while a transaction is open.
+    open_, ledger = [], metering.MemoryLedger()
+
+    @contextmanager
+    def transaction():
+        assert not open_, "nested"
+        open_.append(1)
+        try:
+            yield
+        finally:
+            open_.pop()
+
+    def shared():
+        assert open_, "the store was used outside a transaction"
+        return ledger
+    lost = providers.ProviderError("vercel", "UNAVAILABLE", "TimeoutError")
+    with capped(), patch.object(gateway, "store_ledger", shared):
+        fresh()
+        vercel = Vercel()
+
+        def ask(sha, now):
+            return deploy(body(sha=sha), vercel, gateway.DEFAULT_LEDGER, now=now, transaction=transaction)
+        assert ask(SHA, NOW)["decision"] == "ALLOW"
+        assert ask(SHA2, NOW + 600)["reason"] == "SPEND_CAP_REACHED"
+        vercel.bill = {"state": "READY", "billable_minutes": 5, "cpu_minutes": 20}   # settling frees room
+        vercel.fail = lost
+        try:
+            ask(SHA2, NOW + 1200)
+        except gateway.UpstreamError as exc:
+            assert exc.code == "DEPLOY_NOT_CREATED", exc.code
+        else:
+            raise AssertionError("expected DEPLOY_NOT_CREATED")
+        vercel.live = {"deployment_id": "dpl_lost", "url": None, "state": "BUILDING", "inspector_url": None}
+        assert ask(SHA2, NOW + 1800)["reason"] == "ALREADY_DEPLOYED"
+        assert [r["state"] for r in ledger.spend_day(DAY)] == ["settled", "submitted"]
+        with patch.object(gateway, "store_ledger", lambda: None):
+            assert ask("c" * 40, NOW + 2400)["reason"] == "BUDGET_LEDGER_UNAVAILABLE"
 
 
 def test_fan_out_is_bounded_whole_and_refused_before_any_build():

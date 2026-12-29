@@ -342,7 +342,10 @@ def test_production_on_a_preview_only_project_and_unbound_projects_are_refused()
         vercel = Vercel()
         refused(lambda: deploy(body(target="production", ref=None, project="prj_rehearsal"), COORDINATOR, vercel,
                                projects=BOTH), 403, "PREVIEW_ONLY_PROJECT")
-        refused(lambda: deploy(body(project="prj_unknown"), LANE, vercel, projects=BOTH), 403, "PROJECT_NOT_BOUND")
+        exc = refused(lambda: deploy(body(project="prj_unknown"), LANE, vercel, projects=BOTH), 403,
+                      "PROJECT_NOT_BOUND")
+        assert "--vercel prj_widget --vercel-preview prj_rehearsal --vercel-preview prj_unknown --apply" in \
+            exc.remedy, exc.remedy
         refused(lambda: deploy(body(project="prj/../x"), LANE, vercel, projects=BOTH), 400, "INVALID_REQUEST")
     with env():
         fresh()

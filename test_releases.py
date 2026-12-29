@@ -474,7 +474,9 @@ def test_a_project_the_policy_does_not_list_is_refused():
     with world(policy()) as w:
         for ask in (w.upload, w.promote):
             exc = refused(ask, 403, "RELEASES_NOT_ENABLED")
-            assert "--vercel-release" in exc.remedy, exc.remedy
+            assert "--vercel prj_widget --vercel-release prj_widget" in exc.remedy, exc.remedy
+            assert ("--protect production.deploy" in exc.remedy) == \
+                ("production.deploy" not in policy()["protected_actions"]), exc.remedy
     with world() as w:
         refused(lambda: w.upload(project="prj_other"), 403, "PROJECT_NOT_BOUND")
         w.live = live(project_id="prj_other", served=True)

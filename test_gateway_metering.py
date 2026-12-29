@@ -75,7 +75,7 @@ def fresh():
 
 
 def verifier():
-    def verify(claimed, context=None, policy_body=None):
+    def verify(claimed, context=None, policy_body=None, known=None):
         return {"available": True, "installed": True,
                 "repository": {"owner": OWNER, "name": REPO, "default_branch": "main"}}
     return verify
@@ -769,6 +769,8 @@ def test_the_caller_cannot_choose_which_builds_are_counted():
         absent = decide(request(trigger="railway_up", sha="3" * 40), ledger, caller=COORDINATOR,
                         provide=evidence(builds=[]))
         assert absent["decision"] == "DENY" and absent["reason"] == "PROVIDER_NOT_METERED", absent
+        assert "--vercel prj_widget --railway-project PROJECT_ID --railway-service SERVICE_ID --apply" in \
+            absent["remedy"], absent["remedy"]
         try:
             gateway.parse_authorization_request(request(trigger="cli_deploy", provider="railway"))
             raise AssertionError("a CLI deploy named a provider it does not deploy to")

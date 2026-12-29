@@ -695,6 +695,27 @@ def admin_command(arguments):
     return f"{prefix} {arguments}"
 
 
+def meter_arguments(owner, name, metered, vercel=(), preview=(), release=(), railway=None, protect=()):
+    """The `policy-admin.py meter` arguments that add these projects and keep everything the policy meters now.
+    `meter` replaces the providers and production branches, so one left out of the command would be dropped."""
+    import shlex
+    providers = (metered or {}).get("providers") or {}
+    bound, rail = providers.get("vercel") or {}, providers.get("railway") or railway or {}
+    flags = []
+    for flag, kept, added in (("--vercel", bound.get("project_ids"), vercel),
+                              ("--vercel-preview", bound.get("preview_project_ids"), preview),
+                              ("--vercel-release", bound.get("release_project_ids"), release),
+                              ("--vercel-team", [bound["team_id"]] if bound.get("team_id") else [], ()),
+                              ("--railway-project", [rail["project_id"]] if rail else [], ()),
+                              ("--railway-service", rail.get("service_ids"), ())):
+        flags += [f"{flag} {value}" for value in dict.fromkeys([*(kept or []), *added])]
+    branches = (metered or {}).get("production_branches") or ["main"]
+    if branches != ["main"]:
+        flags += [f"--production-branch {shlex.quote(b)}" for b in branches]
+    flags += [f"--protect {action}" for action in protect]
+    return " ".join([f"meter {owner}/{name}", *flags, "--apply"])
+
+
 def grant_request(action, owner=None, name=None, reason=None):
     """The one-use owner grant that would let this request through: its fields, and the exact command
     that issues it, complete and ready to run (no placeholders), with the request's own reason."""
@@ -837,12 +858,14 @@ def evaluate_repo(action, policy, claim, context, caller, limits, evidence, ledg
                        "then ask again in 10 minutes, when ACP reads the project's settings again.",
                        builds=evidence["builds"])
     if trigger in TRIGGER_PROVIDER and not building:
+        adding = {"vercel": ["PRJ"]} if TRIGGER_PROVIDER[trigger] == "vercel" else \
+            {"railway": {"project_id": "PROJECT_ID", "service_ids": ["SERVICE_ID"]}}
         return Outcome("DENY", "PROVIDER_NOT_METERED",
                        f"{trigger} deploys to {TRIGGER_PROVIDER[trigger]}, but the policy meters no "
                        f"{TRIGGER_PROVIDER[trigger]} project for {owner}/{name}, so ACP cannot count it.",
                        f"The owner meters the {TRIGGER_PROVIDER[trigger]} project for this repository, a "
                        f"policy write that needs ACP_POLICY_SIGNING_KEY: "
-                       f"{admin_command(f'meter {owner}/{name} --vercel PRJ --apply')}, then ask again.",
+                       f"{admin_command(meter_arguments(owner, name, metered, **adding))}, then ask again.",
                        builds=evidence["builds"])
     # The owner may roll production back on purpose; nobody else ships a commit older than production's.
     refused = release_refusal(evidence.get("release"), owner, name, evidence["builds"],

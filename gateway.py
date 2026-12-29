@@ -3472,6 +3472,11 @@ def store_ledger():
     return postgres_store.current() if postgres_store.enabled() else None
 
 
+def _open_ledger(ledger):
+    """The shared ledger. It lives in the open transaction, so it is looked up in each one and never kept."""
+    return store_ledger() if ledger is DEFAULT_LEDGER else ledger
+
+
 def provider_evidence(action, policy, claim, context):
     """Live provider evidence for a metered action. Never raises: failure is unavailable evidence."""
     try:
@@ -6949,10 +6954,11 @@ def _deploy_fields(body):
     return owner, name, sha, target, ref, reason.strip(), rebuild, project
 
 
-def _deploy_projects(vercel, selected, target, owner, name):
+def _deploy_projects(metered, selected, target, owner, name):
     """The Vercel projects one deploy builds (#228). With no project named, every project the policy deploys,
     never a preview-only one. A named project must be bound to this repository, and a preview-only project builds
     only as a preview."""
+    vercel = metered["providers"]["vercel"]
     preview_only = vercel.get("preview_project_ids") or []
     if selected is None:
         return list(vercel["project_ids"])
@@ -6967,7 +6973,7 @@ def _deploy_projects(vercel, selected, target, owner, name):
     raise TargetError(403, "PROJECT_NOT_BOUND", f"The policy for {owner}/{name} binds no Vercel project {selected}.",
                       field="project", remedy="Name a project the policy binds, or leave project out. "
                       + _policy_remedy("The owner binds a preview-only one",
-                                       f"meter {owner}/{name} --vercel-preview {selected} --apply"))
+                                       metering.meter_arguments(owner, name, metered, preview=[selected])))
 
 
 def _linked_vercel_projects(owner, name, now):
@@ -7010,12 +7016,12 @@ def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
     vercel = (metered.get("providers") or {}).get("vercel") or {}
     if not vercel.get("project_ids"):
         linked = _linked_vercel_projects(owner, name, now)
-        flags = " ".join(f"--vercel {pid}" for pid in linked) or "--vercel PRJ"
         hint = f"Vercel project {', '.join(linked)} is linked to it. " if linked else \
             "No Vercel project in the team is linked to it yet; PRJ is the one to deploy. "
         raise TargetError(409, "PROVIDER_NOT_METERED", f"The policy meters no Vercel project for {owner}/{name}, "
                           "so there is nothing for ACP to deploy.",
-                          remedy=hint + _policy_remedy("The owner meters it", f"meter {owner}/{name} {flags} --apply"))
+                          remedy=hint + _policy_remedy("The owner meters it", metering.meter_arguments(
+                              owner, name, metered, vercel=linked or ["PRJ"])))
     production_ref = "refs/heads/" + (metered.get("production_branches") or ["main"])[0]
     if target == "production":
         if ref is not None and ref != production_ref:
@@ -7024,7 +7030,7 @@ def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
         ref = production_ref
     branch = ref[len("refs/heads/"):]
     team = vercel.get("team_id")
-    project_ids = _deploy_projects(vercel, selected, target, owner, name)
+    project_ids = _deploy_projects(metered, selected, target, owner, name)
     try:
         projects = [providers.vercel_project(pid, now, team_id=team, fresh=True) for pid in project_ids]
         # rebuild: build the commit again although it is deployed (an environment variable changed), still
@@ -7143,7 +7149,7 @@ def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
             # Submitted before the call: a create whose answer is lost stays held at its full bound and is never
             # sent twice; asking again looks for it on Vercel instead.
             with transaction():
-                ledger.spend_mark(key, "submitted", now)
+                _open_ledger(ledger).spend_mark(key, "submitted", now)
         try:
             made = providers.vercel_create_deployment(project, sha, branch, project.get("deploy_target", target),
                                                       team, source={"owner": owner, "name": name})
@@ -7152,7 +7158,7 @@ def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
             # retried and is never reported as the approved deployment; the owner decides what happens to it.
             if key:
                 with transaction():
-                    ledger.spend_attach(key, exc.made["deployment_id"], now)
+                    _open_ledger(ledger).spend_attach(key, exc.made["deployment_id"], now)
             raise UpstreamError(502, "DEPLOY_OUT_OF_SCOPE",
                                 f"Vercel created deployment {exc.made['deployment_id']} for {project['name']}, but "
                                 f"not as approved: {exc.detail}. ACP does not accept it as this {target} "
@@ -7164,7 +7170,7 @@ def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
         except providers.ProviderError as exc:
             if key and _create_rejected(exc):
                 with transaction():
-                    ledger.spend_mark(key, "released", now)
+                    _open_ledger(ledger).spend_mark(key, "released", now)
             raise UpstreamError(502, "DEPLOY_NOT_CREATED",
                                 f"ACP counted this build but Vercel did not create the deployment for "
                                 f"{project['name']} ({exc.kind}: {exc.detail})." +
@@ -7175,7 +7181,7 @@ def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
                                 deployments=deployments)
         if key:
             with transaction():
-                ledger.spend_attach(key, made["deployment_id"], now)
+                _open_ledger(ledger).spend_attach(key, made["deployment_id"], now)
         deployments.append({"project": project["name"], "project_id": project["id"], "existing": False, **made,
                             **({"spend_reserved_usd_cents": metering.cents(bounds[project["id"]]["micro_usd"])}
                                if key else {})})
@@ -7282,33 +7288,31 @@ def _release_request(body, fields, shape):
     return owner, name, reason.strip()
 
 
-def _release_ledger(ledger):
-    """The shared ledger. It lives in the open transaction, so it is looked up in each one and never kept."""
-    return store_ledger() if ledger is DEFAULT_LEDGER else ledger
-
-
 def _release_scope(owner, name, caller, transaction, ledger):
     """The signed policy's (projects, team, production branch) for releases, for a coordinator or the owner only."""
     if not caller or caller.get("kind") not in metering.PRODUCTION_CALLERS or not caller_covers(caller, owner, name):
         raise TargetError(403, "COORDINATOR_REQUIRED", f"Only {owner}/{name}'s coordinator or the owner uploads or "
                           "promotes a release.", remedy="Ask your coordinator.")
     with transaction():
-        shared = _release_ledger(ledger) is not None
+        shared = _open_ledger(ledger) is not None
         registry = policy_registry()
         record = match_policy(registry, {"owner": owner, "name": name}) if registry["error"] is None else None
     if not shared:
         raise TargetError(503, "REPORT_STORE_UNAVAILABLE", "This ACP deployment has no shared store.",
                           remedy="Ask the ACP endpoint that runs on PostgreSQL.")
-    metered = ((record or {}).get("policy") or {}).get("metered") or {}
+    policy = (record or {}).get("policy") or {}
+    metered = policy.get("metered") or {}
     vercel = (metered.get("providers") or {}).get("vercel") or {}
     projects = vercel.get("release_project_ids") or []
     if not projects:
-        bound = " ".join(f"--vercel {p}" for p in vercel.get("project_ids") or ["PRJ"])
+        bound = vercel.get("project_ids") or ["PRJ"]
+        listed = policy.get("protected_actions") or DEFAULT_PROTECTED_ACTIONS
         raise TargetError(403, "RELEASES_NOT_ENABLED", f"The policy for {owner}/{name} does not let ACP deploy "
                           "published releases.", remedy=_policy_remedy(
                               "The owner turns it on for one project",
-                              f"meter {owner}/{name} {bound} --vercel-release "
-                              f"{(vercel.get('project_ids') or ['PRJ'])[0]} --apply"))
+                              metering.meter_arguments(
+                                  owner, name, metered, vercel=bound, release=bound[:1],
+                                  protect=[] if "production.deploy" in listed else ["production.deploy"])))
     return projects, vercel.get("team_id"), (metered.get("production_branches") or ["main"])[0]
 
 
@@ -7419,7 +7423,7 @@ def upload_release(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
     if refused:
         return _release_answer(refused, tag=tag, sha=sha)
     with transaction():
-        rows = _release_ledger(ledger).release_deployments_list(selected)
+        rows = _open_ledger(ledger).release_deployments_list(selected)
     for row in rows:
         if (row["sha"], row["tag"], row["manifest_sha256"]) != (sha, tag, manifest_sha256) or \
                 earlier not in (None, row["deployment_id"]):
@@ -7475,7 +7479,7 @@ def upload_release(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
                             f"{exc.detail}). Production is unchanged.",
                             remedy="Ask again. If Vercel did create one, it takes no traffic and ACP won't promote it.")
     with transaction():
-        _release_ledger(ledger).release_deployment_insert({
+        _open_ledger(ledger).release_deployment_insert({
             "deployment_id": made["deployment_id"], "project_id": selected, "resource_owner": owner.lower(),
             "resource_name": name.lower(), "tag": tag, "sha": sha, "manifest_sha256": manifest_sha256,
             "archive_sha256": release["archive"]["sha256"], "request_id": decision["request_id"],
@@ -7506,7 +7510,7 @@ def promote_release(body, caller, now=None, transaction=None, ledger=DEFAULT_LED
         raise TargetError(400, "INVALID_REQUEST", "rollback is true or false.", field="rollback")
     allowed, team, branch = _release_scope(owner, name, caller, transaction, ledger)
     with transaction():
-        record = _release_ledger(ledger).release_deployment_get(deployment_id)
+        record = _open_ledger(ledger).release_deployment_get(deployment_id)
     try:
         live = providers.vercel_release_state(deployment_id, team)
         if live["project_id"] not in allowed:
@@ -7629,7 +7633,7 @@ def reconcile_spend(account, team, now, transaction, ledger, limit=SPEND_RECONCI
     """Settle the account's submitted reservations whose builds Vercel finished, from Vercel's billed CPU minutes.
     A finished build Vercel reports no CPU minutes for is settled at its bound. One Vercel can't read stays held."""
     with transaction():
-        rows = ledger.spend_open(account, limit)
+        rows = _open_ledger(ledger).spend_open(account, limit)
     settled = 0
     for row in rows:
         try:
@@ -7641,7 +7645,7 @@ def reconcile_spend(account, team, now, transaction, ledger, limit=SPEND_RECONCI
         measured = bill["cpu_minutes"] is not None
         cpu = bill["cpu_minutes"] if measured else row["bound_cpu_minutes"]
         with transaction():
-            ledger.spend_settle(row["reservation_key"], {
+            _open_ledger(ledger).spend_settle(row["reservation_key"], {
                 "source": "vercel" if measured else "bound", "billable_minutes": bill["billable_minutes"],
                 "cpu_minutes": cpu, "micro_usd": cpu * row["rate_micro_usd"], "recorded_at": now})
         settled += 1
@@ -7652,7 +7656,9 @@ def _spend_prepare(owner, name, sha, target, rebuild, projects, live, team, acco
                    ledger):
     """Before any decision: settle what finished, bound each build this deploy would start, and find the
     reservations an identical earlier request left. Returns {"answer"} to stop, else the plan."""
-    if ledger is None:
+    with transaction():
+        shared = _open_ledger(ledger) is not None
+    if not shared:
         return {"answer": {"decision": "REVERIFY_REQUIRED", "reason": "BUDGET_LEDGER_UNAVAILABLE",
                            "detail": "The dollar cap needs the shared PostgreSQL ledger.",
                            "remedy": "Send this to the ACP endpoint that runs on PostgreSQL."}}
@@ -7664,7 +7670,7 @@ def _spend_prepare(owner, name, sha, target, rebuild, projects, live, team, acco
             key = metering.reservation_key(account, project["id"], sha, target, "acp_deploy", rebuild) if attempt == 0 \
                 else metering.record_key("spend-attempt", account, project["id"], sha, target, rebuild, attempt)
             with transaction():
-                prior = ledger.spend_reservation_get(key)
+                prior = _open_ledger(ledger).spend_reservation_get(key)
             if prior is None or prior["state"] in ("reserved", "submitted"):
                 break
         else:
@@ -7676,7 +7682,7 @@ def _spend_prepare(owner, name, sha, target, rebuild, projects, live, team, acco
             if prior and prior["state"] == "submitted" and not prior["deployment_id"]:
                 # The deployment a lost answer hid: it is on Vercel, so the reservation settles from it.
                 with transaction():
-                    ledger.spend_attach(key, live[project["id"]]["deployment_id"], now)
+                    _open_ledger(ledger).spend_attach(key, live[project["id"]]["deployment_id"], now)
             continue
         if prior and prior["state"] == "submitted":
             # An identical request already sent this build. Vercel says whether it exists; nothing is sent again.
@@ -7688,7 +7694,7 @@ def _spend_prepare(owner, name, sha, target, rebuild, projects, live, team, acco
                                     remedy="Retry in a minute; the earlier build stays reserved meanwhile.")
             if seen and not prior["deployment_id"]:
                 with transaction():
-                    ledger.spend_attach(key, seen["deployment_id"], now)
+                    _open_ledger(ledger).spend_attach(key, seen["deployment_id"], now)
             if prior["deployment_id"] and not seen:
                 # The listing shows only in-scope deployments, so read the one the earlier request got by its id.
                 try:
@@ -7741,6 +7747,7 @@ def _spend_prepare(owner, name, sha, target, rebuild, projects, live, team, acco
 def _spend_reserve(spend, owner, name, sha, target, rebuild, account, cap, caller, now, ledger, request_id):
     """Inside the decision's transaction: hold each new build's bound against the account's day, or raise
     _SpendCapReached (which rolls the decision back) unless an owner's spend grant names this exact build."""
+    ledger = _open_ledger(ledger)
     ledger.spend_lock(account)
     day = metering.budget_day(now)
     limit = cap["usd_cents_per_day"] * metering.MICRO_USD_PER_CENT
@@ -7783,8 +7790,8 @@ def _spend_refusal(capped, owner, name, sha, target, request, caller, account, a
     evidence = {"builds": [{"provider": "vercel", "project": p["name"], "project_id": p["id"], "would_build": True,
                             "account": account} for p in projects if p["id"] in bounds]}
     with transaction():
-        metering.record_refusal(ledger, outcome, "hosted_build", request["repository_claim"], request["context"],
-                                caller, evidence, now, os.urandom(8).hex(), accounts, bounds)
+        metering.record_refusal(_open_ledger(ledger), outcome, "hosted_build", request["repository_claim"],
+                                request["context"], caller, evidence, now, os.urandom(8).hex(), accounts, bounds)
     return {"decision": outcome.decision, "reason": outcome.reason, "detail": outcome.detail,
             "remedy": outcome.remedy, "spend": {"account": account, "used_usd_cents": metering.cents(capped.used),
                                                "cap_usd_cents": capped.limit // metering.MICRO_USD_PER_CENT,

@@ -422,6 +422,47 @@ class EnrollTests(unittest.TestCase):
             admin.cmd_enroll(args)
 
 
+class PrintedMeterCommandTests(unittest.TestCase):
+    """`meter` replaces the providers, so a command ACP prints must name everything the policy already meters."""
+
+    def run_printed(self, policy, **adding):
+        import shlex
+        printed = rp.gateway.metering.meter_arguments("o", "site", policy["metered"], **adding)
+        fake = FakeStore([policy])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(admin, "keychain", return_value=KEY), \
+                patch.multiple(admin, **fake.patches()), patch.object(admin, "POLICY_FILE", Path(tmp) / "p.json"), \
+                patch.object(sys, "argv", ["policy-admin.py", *shlex.split(printed)]), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(admin.main(), 0)
+        return fake.patched[0]
+
+    def test_running_the_printed_command_adds_the_project_and_drops_nothing(self):
+        railway = {"project_id": "11111111-1111-4111-8111-111111111111",
+                   "service_ids": ["22222222-2222-4222-8222-222222222222"]}
+        vercel = {"project_ids": ["prj_a", "prj_b"], "preview_project_ids": ["prj_p"],
+                  "release_project_ids": ["prj_b"], "team_id": "team_One"}
+        metered = {"production_branches": ["release/$x", "main"], "hosted_build": {"per_day": 7},
+                   "providers": {"vercel": vercel, "railway": railway}}
+        policy = signed({"policy_id": "o-site", "version": 4, "status": "active",
+                         "repository": {"owner": "o", "name": "site"},
+                         "protected_actions": ["hosted_build", "manual_ci", "production_merge"], "metered": metered})
+        for adding, field, expected in (({"preview": ["prj_new"]}, "preview_project_ids", ["prj_p", "prj_new"]),
+                                        ({"release": ["prj_a"]}, "release_project_ids", ["prj_b", "prj_a"]),
+                                        ({"vercel": ["prj_c", "prj_a"]}, "project_ids", ["prj_a", "prj_b", "prj_c"])):
+            with self.subTest(field=field):
+                self.assertEqual(self.run_printed(policy, **adding)["metered"],
+                                 {**metered, "providers": {"vercel": {**vercel, field: expected}, "railway": railway}})
+        self.assertIn("production.deploy", self.run_printed(policy, protect=["production.deploy"])["protected_actions"])
+
+    def test_a_first_provider_keeps_the_other_one(self):
+        railway = {"project_id": "11111111-1111-4111-8111-111111111111", "service_ids": []}
+        policy = signed({"policy_id": "o-site", "version": 1, "status": "active",
+                         "repository": {"owner": "o", "name": "site"}, "protected_actions": ["hosted_build"],
+                         "metered": {"production_branches": ["main"], "providers": {"railway": railway}}})
+        self.assertEqual(self.run_printed(policy, vercel=["prj_a"])["metered"]["providers"],
+                         {"vercel": {"project_ids": ["prj_a"]}, "railway": railway})
+
+
 def metered_policy_doc(version=4, actions=("hosted_build", "manual_ci", "production_merge")):
     return signed({"policy_id": "o-site", "version": version, "status": "active",
                    "repository": {"owner": "o", "name": "site"}, "protected_actions": list(actions),
