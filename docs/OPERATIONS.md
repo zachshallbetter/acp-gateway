@@ -64,6 +64,20 @@ other deployment. `.env.example` lists the variables in this order.
 Metered actions also need a signed budget policy and read-only provider tokens;
 see [METERED_ACTIONS.md](METERED_ACTIONS.md#enabling-metered-actions-on-a-deployment).
 
+## Upgrading
+
+Deploy a release tag rather than `main`. [CHANGELOG.md](../CHANGELOG.md) says what each one changes and which
+migrations it adds.
+
+1. Read every entry between the release `GET /ready` reports and the one you want.
+2. Back up the database.
+3. Check out the tag (`git fetch --tags && git checkout v<version>`) and install its dependencies
+   (`uv sync --frozen`, or build the container image).
+4. Apply its migrations (see [Migrations](#migrations)). Additive ones leave the running release serving.
+5. Deploy it, then check that `GET /ready` answers `ready` and names the new `release`.
+
+To go back, deploy the earlier tag. It keeps working while every newer migration is additive.
+
 ## Production hardening
 
 `python3 scripts/validate-deployment.py --url "$ACP_GATEWAY_URL"` checks a
@@ -293,8 +307,8 @@ command to rerun with `ACP_DATABASE_MIGRATION_URL` added.
    to the configured service and environment, and waits for SUCCESS on the
    deployment ID returned by that upload. If the upload outcome is unknown,
    inspect the provider before retrying.
-9. **Verify.** It checks `/health` and `/ready` on both hosts, and that both
-   report the same `state_authority_id`, asking again twice, ten seconds apart,
+9. **Verify.** It checks `/health` and `/ready` on both hosts, that both run the
+   `VERSION` in `gateway.py`, and that both report the same `state_authority_id`, asking again twice, ten seconds apart,
    while a host warms up.
 
 A failure stops the release where it is and says what state each host is in.
@@ -306,6 +320,11 @@ forward with a new release. Rerunning after the merge resumes: when `main`
 already holds HEAD, the merge is skipped and the Vercel check, Railway deploy
 and health checks run again. `--dry-run` runs the plan and the migration check and
 changes nothing. `--skip-railway` releases to Vercel only.
+
+**Numbering a release.** The change that warrants one raises `VERSION` in `gateway.py` and `version` in
+`pyproject.toml` (then `uv lock`), and adds the entry at the top of `CHANGELOG.md`; a test keeps them equal. Once
+both hosts are verified, the owner tags that commit (`git tag -s v<version>`), pushes the tag and publishes the
+entry as the GitHub release.
 
 `scripts/ff-merge.py --work-item OWNER/NAME#N [--rev REV]` is the merge step on its own,
 for any governed repository whose `main` ACP guards: it refuses a revision that

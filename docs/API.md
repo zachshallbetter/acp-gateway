@@ -14,8 +14,8 @@ bearer. A request for an unknown route answers `404 NOT_FOUND` with this list in
 
 | Route | Purpose |
 |---|---|
-| `GET /health` | Liveness, for platform health checks. Answers `200` even before App credentials are configured. |
-| `GET /ready` | Readiness: the storage backend and schema are usable (and, with `ACP_REQUIRE_PRODUCTION_CONTROLS`, every policy passes the strict check). `503` otherwise. Reports `state_authority_id` when `ACP_SHARED_STATE_ID` is set. |
+| `GET /health` | Liveness, for platform health checks. Names the running `release` ([CHANGELOG.md](../CHANGELOG.md)). Answers `200` even before App credentials are configured. |
+| `GET /ready` | Readiness: the storage backend and schema are usable (and, with `ACP_REQUIRE_PRODUCTION_CONTROLS`, every policy passes the strict check). `503` otherwise. Names the running `release`, and `state_authority_id` when `ACP_SHARED_STATE_ID` is set. |
 | `GET /notice?owner=&name=` | Whether a repository is governed and whether controlled operations are permitted, so an agent working in any copy can ask. `/.well-known/acp` is an alias. |
 
 The public routes are rate limited per client address; see

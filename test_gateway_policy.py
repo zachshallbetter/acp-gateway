@@ -182,14 +182,14 @@ def test_get_and_post_share_one_error_contract():
         status, body = served.post(request("repository.read"), path="/internal/nope")
         assert status == 404 and body["error"] == "NOT_FOUND", body
         status, body = served.get("/health", token=None)
-        assert status == 200 and body["status"] == "ok", body
+        assert status == 200 and body["status"] == "ok" and body["release"] == gateway.VERSION, body
 
 
 def test_ready_reports_the_shared_state_id_clients_match_against():
     fresh()
     with env(), Served() as served:
         status, body = served.get("/ready", token=None)
-        assert status == 200 and "state_authority_id" not in body, body
+        assert status == 200 and "state_authority_id" not in body and body["release"] == gateway.VERSION, body
     with env(ACP_SHARED_STATE_ID="acp-neon-wispy-scene-19011576"), Served() as served:
         status, body = served.get("/ready", token=None)
         assert status == 200 and body["state_authority_id"] == "acp-neon-wispy-scene-19011576", body

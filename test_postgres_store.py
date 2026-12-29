@@ -940,7 +940,8 @@ class PostgresStoreTests(unittest.TestCase):
         base = f"http://127.0.0.1:{server.server_port}"
         try:
             with urlopen(base + "/ready", timeout=5) as response:
-                self.assertEqual(json.load(response), {"status": "ready", "storage": "postgres"})
+                self.assertEqual(json.load(response), {"status": "ready", "storage": "postgres",
+                                                       "release": gateway.VERSION})
             with psycopg.connect(DSN) as connection:
                 connection.execute("ALTER TABLE schema_migrations RENAME TO synthetic_missing_migrations")
             gateway._ANONYMOUS["ready"].clear()          # past the readiness cache's few seconds

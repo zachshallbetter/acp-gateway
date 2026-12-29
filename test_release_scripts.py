@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -636,25 +637,38 @@ class VerifyTests(unittest.TestCase):
         answers = {"https://a/health": (200, {"status": "ok"}), "https://a/ready": (503, {"status": "not_ready"})}
         with patch.object(acp_ops, "get_json", side_effect=lambda url: answers[url]):
             with self.assertRaisesRegex(Stop, "https://a/ready answered 503 not_ready"):
-                release.verify(["https://a"], attempts=1)
+                release.verify(["https://a"], "1.2.3", attempts=1)
 
 
     def test_hosts_reporting_different_state_ids_fail_verification(self):
         answers = {"https://a/health": (200, {"status": "ok"}), "https://b/health": (200, {"status": "ok"}),
-                   "https://a/ready": (200, {"status": "ready", "state_authority_id": "acp-one"}),
-                   "https://b/ready": (200, {"status": "ready"})}
+                   "https://a/ready": (200, {"status": "ready", "release": "1.2.3", "state_authority_id": "acp-one"}),
+                   "https://b/ready": (200, {"status": "ready", "release": "1.2.3"})}
         with patch.object(acp_ops, "get_json", side_effect=lambda url: answers[url]):
             with self.assertRaisesRegex(Stop, "different state_authority_id"):
-                release.verify(["https://a", "https://b"], attempts=1)
-        answers["https://b/ready"] = (200, {"status": "ready", "state_authority_id": "acp-one"})
+                release.verify(["https://a", "https://b"], "1.2.3", attempts=1)
+        answers["https://b/ready"] = (200, {"status": "ready", "release": "1.2.3", "state_authority_id": "acp-one"})
         with patch.object(acp_ops, "get_json", side_effect=lambda url: answers[url]):
-            release.verify(["https://a", "https://b"])
+            release.verify(["https://a", "https://b"], "1.2.3")
 
     def test_a_host_still_warming_up_is_asked_again(self):
-        answers = iter([(503, {"status": "not_ready"}), (200, {"status": "ok"}), (200, {"status": "ready"})])
+        answers = iter([(503, {"status": "not_ready"}), (200, {"status": "ok"}), (200, {"status": "ready", "release": "1.2.3"})])
         with patch.object(acp_ops, "get_json", side_effect=lambda url: (200, {"status": "ok"})
                           if url.endswith("/health") else next(answers)), patch.object(release, "sleep", lambda s: None):
-            release.verify(["https://a"], attempts=3)
+            release.verify(["https://a"], "1.2.3", attempts=3)
+
+    def test_a_host_on_another_release_fails_verification(self):
+        for running, named in (({"release": "1.2.2"}, "1.2.2"), ({}, "unknown")):
+            with patch.object(acp_ops, "get_json", side_effect=lambda url: (200, {"status": "ok"})
+                              if url.endswith("/health") else (200, {"status": "ready", **running})):
+                with self.assertRaisesRegex(Stop, f"https://a runs release {named}, not 1.2.3"):
+                    release.verify(["https://a"], "1.2.3", attempts=1)
+
+    def test_the_version_is_one_value_in_the_code_the_package_and_the_changelog(self):
+        version = release.release_version(ROOT)
+        self.assertRegex(version, r"^\d+\.\d+\.\d+$")
+        self.assertIn(f'\nversion = "{version}"\n', (ROOT / "pyproject.toml").read_text())
+        self.assertEqual(re.findall(r"^## (\S+)", (ROOT / "CHANGELOG.md").read_text(), re.M)[0], version)
 
 
 class ClientReleases(unittest.TestCase):

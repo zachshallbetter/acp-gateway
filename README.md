@@ -142,7 +142,7 @@ enrolling repositories, migrations and releases;
 [CONFIGURATION.md](docs/CONFIGURATION.md) lists every setting;
 [GITHUB_APP.md](docs/GITHUB_APP.md) covers the GitHub App and its permissions;
 [PRODUCTION_HARDENING.md](docs/PRODUCTION_HARDENING.md) is the fail-closed
-production profile.
+production profile. [CHANGELOG.md](CHANGELOG.md) lists each release.
 
 ## Repository layout
 

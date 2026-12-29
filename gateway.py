@@ -86,6 +86,8 @@ CALLER_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,63}\Z")
 REPO_PATTERN_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?:\*|[A-Za-z0-9._-]{1,100})\Z")
 _CALLERS = {"key": None, "value": None}
 
+# This release of ACP: the top entry of CHANGELOG.md, the tag v<VERSION>, and what /health and /ready report.
+VERSION = "0.2.0"
 DOCUMENT_SEEDS = {"policy": "ACP_POLICY", "callers": "ACP_CALLERS", "budget": "ACP_BUDGET_POLICY"}
 DOCUMENT_MAX_BYTES = 2 * 1024 * 1024
 _DOCUMENTS = {}
@@ -8621,7 +8623,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         route, params = urlsplit(self.path).path, parse_qs(urlsplit(self.path).query)
         first = lambda name: (params.get(name, [""])[0] or "").strip()
         if route == "/health":
-            self.reply(200, {"status": "ok", "service": "acp-gateway", "app_configured": configured()})
+            self.reply(200, {"status": "ok", "service": "acp-gateway", "release": VERSION,
+                             "app_configured": configured()})
             return
         if route in ("/ready", "/notice", "/.well-known/acp") and not getattr(self, "_db_transaction_active", False) \
                 and not authorized(self) and not anonymous_allowed(self.client_address_key()):
@@ -8646,7 +8649,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     raise postgres_store.StorageError("security state is degraded")
                 state_id = shared_state_id()
                 answer = (200, {"status": "ready", "storage": "postgres"
-                                if postgres_store.enabled() else "file",
+                                if postgres_store.enabled() else "file", "release": VERSION,
                                 **({"state_authority_id": state_id} if state_id else {})})
             except postgres_store.StorageError as exc:
                 logging.getLogger("acp_gateway").warning(

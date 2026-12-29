@@ -20,7 +20,7 @@ pending migrations also needs ACP_DATABASE_MIGRATION_URL, the owner's credential
 6. Vercel: ask ACP for the production build of that SHA (POST /internal/deploy, with the coordinator
    credential: Git-triggered builds are off in vercel.json), wait for it to be READY and the alias to point at it.
 7. Railway: confirm that decision, upload the same SHA's archive and verify the returned deployment ID.
-8. Verify: /health and /ready on both hosts.
+8. Verify: /health and /ready on both hosts, and that both run this release.
 
 Migrating before merging is the point: a build of a release whose migrations are pending
 fails the production build guard. --dry-run runs steps 1 and the migration check, prints
@@ -33,6 +33,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -322,19 +323,27 @@ def railway_deploy(checkout: Path, update: dict, token: str, work_item: str, inv
         sleep(POLL_SECONDS)
 
 
-def verify(hosts: list[str], attempts: int = 3) -> None:
-    """Health and readiness on every host. A host that just switched may still be warming up, so a
+def release_version(checkout: Path) -> str:
+    """The ACP version this checkout deploys (gateway.VERSION), read without importing the gateway."""
+    found = re.search(r'^VERSION = "([^"]+)"$', (checkout / "gateway.py").read_text(encoding="utf-8"), re.M)
+    if not found:
+        raise Stop("gateway.py names no VERSION")
+    return found.group(1)
+
+
+def verify(hosts: list[str], version: str, attempts: int = 3) -> None:
+    """Health, readiness and the running release on every host. A host that just switched may still be warming up, so a
     failing check is asked again a few times before the release is reported unhealthy."""
     for attempt in range(attempts):
         try:
-            return _verify_once(hosts)
+            return _verify_once(hosts, version)
         except Stop:
             if attempt + 1 == attempts:
                 raise
             sleep(POLL_SECONDS)
 
 
-def _verify_once(hosts: list[str]) -> None:
+def _verify_once(hosts: list[str], version: str) -> None:
     failures, state_ids = [], {}
     for base in hosts:
         for path, expect in (("/health", "ok"), ("/ready", "ready")):
@@ -343,12 +352,14 @@ def _verify_once(hosts: list[str]) -> None:
                 failures.append(f"{base}{path} answered {status} {body.get('status')}")
             elif path == "/ready":
                 state_ids[base] = body.get("state_authority_id")
+                if body.get("release") != version:
+                    failures.append(f"{base} runs release {body.get('release') or 'unknown'}, not {version}")
     if len(set(state_ids.values())) > 1:
         failures.append("hosts report different state_authority_id values: "
                         + ", ".join(f"{base}={value}" for base, value in state_ids.items()))
     if failures:
         raise Stop("the release is deployed but not healthy: " + "; ".join(failures))
-    report("verified", hosts=hosts)
+    report("verified", hosts=hosts, release=version)
 
 
 def release(args, checkout: Path) -> None:
@@ -403,6 +414,7 @@ def release(args, checkout: Path) -> None:
 
 
 def deploy(args, checkout: Path, update: dict, step, branch: str, resuming: bool, progress: dict) -> None:
+    version = release_version(checkout)
     if not resuming:
         token = acp_ops.bearer(args.token_account)
         if step:
@@ -427,7 +439,7 @@ def deploy(args, checkout: Path, update: dict, step, branch: str, resuming: bool
         deployment = railway_deploy(checkout, update, deploy_token, args.work_item, invocation, args.timeout)
         report("railway", deployment=deployment.get("id"))
         hosts.append(RAILWAY_URL)
-    verify(hosts)
+    verify(hosts, version)
 
 
 def main(argv: list[str] | None = None) -> int:

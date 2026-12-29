@@ -5,8 +5,8 @@
   "validityBasis": "aggregate-source-digest",
   "selectedPaths": [],
   "sourceSelection": {
-    "includedCount": 260,
-    "includedBytes": 3667957,
+    "includedCount": 261,
+    "includedBytes": 3674141,
     "excludedCounts": {
       "excluded-path": 1,
       "extension": 32,
@@ -19,14 +19,14 @@
     "repositories": [
       {
         "path": ".",
-        "commit": "56fb38bc59d7163e16cde8c588bcaba297984f45",
-        "branch": "fix/capped-deploy-ledger",
+        "commit": "364c7fb75abd03bf1b1d98df853265214f2349f3",
+        "branch": "feat/versioned-releases",
         "dirty": true,
         "remote": "https://github.com/zachshallbetter/acp-gateway.git"
       }
     ]
   },
-  "aggregateSourceDigest": "a1549aa34143d6295caf5ae8e736152a28c5cb2ece887c43d91cf6a086659f9b",
+  "aggregateSourceDigest": "986a5586a951e66f9871bb82103888f2d1e531265ecdf200828e74c8a544d16c",
   "sources": [
     {
       "path": ".agents/acp/README.md",
@@ -804,6 +804,11 @@
       "sha256": "bcbf6dc8ec80b7ea750a7040597393cc57b9b92f011699998a473e7213255375"
     },
     {
+      "path": "CHANGELOG.md",
+      "bytes": 2879,
+      "sha256": "04d83d0a35d519dc6597cd948ae13d1840fde2364e8f032d9e6ba5ebcaf59f7d"
+    },
+    {
       "path": "CODE_OF_CONDUCT.md",
       "bytes": 1365,
       "sha256": "dbaeca78155f65a0280fc4d26ff73b108b0fdd629272a5b4a7696b1c254fffb1"
@@ -815,8 +820,8 @@
     },
     {
       "path": "README.md",
-      "bytes": 10379,
-      "sha256": "1e72c747f21901a050cadce0b1b451fd3131041f4db9cb84c94fd25130294661"
+      "bytes": 10428,
+      "sha256": "e4866249071db49a1cd57cf9b21a5ae1ffb7b52a342d0cc6f71ff52da8fb6178"
     },
     {
       "path": "SECURITY.md",
@@ -850,8 +855,8 @@
     },
     {
       "path": "docs/API.md",
-      "bytes": 19512,
-      "sha256": "0ce36d3faf8b019b5059fdde6e2c209d9b2d9f35ae2def139c3dfb1062bead2c"
+      "bytes": 19600,
+      "sha256": "e84411e8286ef9098185ea6931c98680cfbcbbb5399968162e1e9cd79133660f"
     },
     {
       "path": "docs/AUTHORITY_MANIFEST_PROPOSAL.md",
@@ -905,8 +910,8 @@
     },
     {
       "path": "docs/OPERATIONS.md",
-      "bytes": 19321,
-      "sha256": "22142cbaac8c31463e117fe028d43523fd1bff132024713ec956e1a72bb347e5"
+      "bytes": 20422,
+      "sha256": "5ec2056c94bd036a2c8b632fbf20ad4cfb8128737df104c58ff9929d54e1e757"
     },
     {
       "path": "docs/PRODUCTION_HARDENING.md",
@@ -930,8 +935,8 @@
     },
     {
       "path": "gateway.py",
-      "bytes": 543664,
-      "sha256": "edd5ddaa21de75f58529c03792124f3befa05b8168fa6996339e442f76cd1f9e"
+      "bytes": 543861,
+      "sha256": "d3bd682976f240b0cbd482f0873dc25e0f7f8c7f7370029e65bad5e2756602e2"
     },
     {
       "path": "github-app/manifest.json",
@@ -1066,7 +1071,7 @@
     {
       "path": "pyproject.toml",
       "bytes": 193,
-      "sha256": "f98ce45724a196c02debda7361d1db8421c42d2ebee11042f051e844de6d5d15"
+      "sha256": "006bb58d75a80bf48c4923b13a892b33c7c348f82a9dd641378f17b9343f66a7"
     },
     {
       "path": "releases.py",
@@ -1120,8 +1125,8 @@
     },
     {
       "path": "scripts/release.py",
-      "bytes": 25919,
-      "sha256": "98a8f9b8aa33230bdb9b2440b279cf68e5cac1e2bd6d514950f40768c22af755"
+      "bytes": 26598,
+      "sha256": "f72f7a9561ce188b00272a2e62ddfa382843062f417df8ca7af7e87434cac993"
     },
     {
       "path": "scripts/validate-deployment.py",
@@ -1260,8 +1265,8 @@
     },
     {
       "path": "test_gateway_policy.py",
-      "bytes": 75176,
-      "sha256": "ae773c52397870f6d6483c873e8d9d08db8c8fa314fe049817b21aa5fecf05c6"
+      "bytes": 75254,
+      "sha256": "2bdd0b1156d51ef0cfb3ba35ddb31971b75dd6a5ed41828b66b243405fea2a8d"
     },
     {
       "path": "test_gateway_spend.py",
@@ -1290,8 +1295,8 @@
     },
     {
       "path": "test_postgres_store.py",
-      "bytes": 63719,
-      "sha256": "4f0582986cc640d2beffce02aa3fa567a947ebf0528be78be4b315ee042e5860"
+      "bytes": 63802,
+      "sha256": "5c2401630905844588cbe5d762c6bbcd72301df4a0532ade595989cfa279d8ad"
     },
     {
       "path": "test_providers.py",
@@ -1305,8 +1310,8 @@
     },
     {
       "path": "test_release_scripts.py",
-      "bytes": 36869,
-      "sha256": "cfe155d0e660e58aed6b40d27babeaa93e87d97c20c6695b86bd466c7598ce83"
+      "bytes": 37899,
+      "sha256": "20511d5399e145b87052e9d202290b2608ecd01384e052a9e3fb92ea0698c491"
     },
     {
       "path": "test_releases.py",
