@@ -8,7 +8,7 @@ contained resource does not get to keep borrowing ACP's GitHub credential.
 The gate is opt-in: it does nothing until a policy declares which boards belong
 to the governed resource, so an existing deployment reads exactly as it did.
 """
-import json, os, subprocess, sys
+import json, os, subprocess, sys, time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -344,7 +344,10 @@ def test_the_anonymous_notice_leaves_out_the_integrity_manifest():
 
 def test_anonymous_requests_are_rate_limited_per_address():
     fresh()
-    with governed_env(), Served() as served:
+    # The bucket refills a request a second, so on a busy machine 61 requests could all fit: hold its clock still.
+    at, limiter = time.monotonic(), gateway.anonymous_allowed
+    with governed_env(), patch.object(gateway, "anonymous_allowed", lambda client: limiter(client, now=at)), \
+            Served() as served:
         statuses = [served.get("/ready", token=None)[0] for _ in range(gateway.ANONYMOUS_PER_MINUTE + 1)]
         assert statuses[-1] == 429 and statuses[0] == 200, statuses
         status, body = served.get("/notice?owner=%s&name=%s" % (OWNER, REPO), token=TOKEN)

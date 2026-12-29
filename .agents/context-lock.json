@@ -6,7 +6,7 @@
   "selectedPaths": [],
   "sourceSelection": {
     "includedCount": 261,
-    "includedBytes": 3674141,
+    "includedBytes": 3674422,
     "excludedCounts": {
       "excluded-path": 1,
       "extension": 32,
@@ -19,14 +19,14 @@
     "repositories": [
       {
         "path": ".",
-        "commit": "364c7fb75abd03bf1b1d98df853265214f2349f3",
+        "commit": "41027b53eba32634de290e4224a952ee95774bad",
         "branch": "feat/versioned-releases",
         "dirty": true,
         "remote": "https://github.com/zachshallbetter/acp-gateway.git"
       }
     ]
   },
-  "aggregateSourceDigest": "986a5586a951e66f9871bb82103888f2d1e531265ecdf200828e74c8a544d16c",
+  "aggregateSourceDigest": "73fe479c4fdfabf6a54618afb06e768eefa9a49f11fd10d75decc7c9684ed75e",
   "sources": [
     {
       "path": ".agents/acp/README.md",
@@ -1220,8 +1220,8 @@
     },
     {
       "path": "test_gateway_board_gate.py",
-      "bytes": 16359,
-      "sha256": "03466cbc4240e645231f895020b47964b52eaac69a50d0ed29d689d885b815a5"
+      "bytes": 16640,
+      "sha256": "a5d1978a4d5829e7d09b0526114bf4c2b77b07f2943f7e561c9a4550d636bfef"
     },
     {
       "path": "test_gateway_ci_logs.py",
