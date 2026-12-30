@@ -391,6 +391,7 @@ def test_a_consumed_recovery_capability_cannot_be_replayed():
         gateway.complete_recovery({"capability_token": token}, now=2200.0)
         replay = gateway.complete_recovery({"capability_token": token}, now=2300.0)
     assert replay["decision"] == "LOCKED" and replay["reason"] == "AUTHORIZATION_REPLAYED", replay
+    assert replay["responsible_role"] == "security_administrator" and replay["remedy"], replay
     assert events("RECOVERY_REJECTED")
 
 
@@ -428,6 +429,7 @@ def test_a7_cannot_be_completed_by_self_report():
                                 verifier=verifier(available=False, installed=False), now=2300.0)
     assert out["decision"] == "VERIFY_RECOVERY", out
     assert out["reason"] == "RECOVERY_VERIFICATION_UNAVAILABLE"
+    assert out["responsible_role"] == "security_administrator" and out["remedy"], out
     assert state_of()["authorization_state"] == "VERIFY_RECOVERY", "still awaiting real evidence"
 
 

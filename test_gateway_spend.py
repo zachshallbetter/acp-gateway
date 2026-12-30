@@ -190,6 +190,7 @@ def test_a_deploy_past_the_cap_is_refused_before_vercel_and_priced_from_its_boun
         deploy(body(), vercel, ledger)
         out = deploy(body(sha=SHA2), vercel, ledger, now=NOW + 600)
     assert out["decision"] == "AUTH_REQUIRED" and out["reason"] == "SPEND_CAP_REACHED", out
+    assert out["responsible_role"] == "owner", out
     assert "spend-grant --account vercel:team_abc" in out["remedy"] and f"--sha {SHA2}" in out["remedy"]
     assert out["spend"]["used_usd_cents"] == 26 and out["spend"]["cap_usd_cents"] == 50
     assert vercel.created == ["prj_widget"]                                 # the second build never reached Vercel
@@ -255,6 +256,8 @@ def test_an_unbounded_build_is_refused_before_the_decision_and_vercel():
         elastic = deploy(body(), vercel, ledger, projects={"prj_widget": project(build_machine_selection="elastic")})
         bare = deploy(body(), vercel, ledger, projects={"prj_widget": project(build_command="next build")})
     assert elastic["reason"] == bare["reason"] == "SPEND_UNBOUNDED", (elastic, bare)
+    # The build machine is the owner's to change; a timeout in vercel.json is the agent's.
+    assert (elastic["responsible_role"], bare["responsible_role"]) == ("owner", "requesting_agent"), (elastic, bare)
     assert "timeout <N>m" in bare["remedy"]
     assert vercel.created == [] and ledger.ledger_count(DAY, ["hosted_build"]) == 0 and ledger.spend_day(DAY) == []
 

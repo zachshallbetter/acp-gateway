@@ -4,7 +4,7 @@ Every test that needs provider evidence injects a fake verifier. Nothing here
 touches the network, GitHub, or a real credential -- which is itself part of the
 point: the policy must be evaluable when GitHub is not there at all.
 """
-import contextlib, hashlib, hmac, http.client, json, os, sys, threading
+import ast, contextlib, hashlib, hmac, http.client, json, os, re, sys, threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -13,6 +13,7 @@ root = Path(__file__).parent
 sys.path.insert(0, str(root))
 os.environ.setdefault("ACP_GATEWAY_TOKEN", "test-token")
 import gateway  # noqa: E402
+import metering  # noqa: E402
 
 OWNER, REPO = "Example-Org", "Infinite-Verse"
 REMOTE = f"https://github.com/{OWNER}/{REPO}.git"
@@ -707,6 +708,92 @@ def test_owner_only_refusals_are_not_retryable():
                                 verifier=verifier())
     assert out["reason"] == "POLICY_NOT_FOUND" and out["retryable"] is False, out
     assert "ACTION_NOT_IN_POLICY" in gateway.REMEDIES and gateway.REMEDIES["ACTION_NOT_IN_POLICY"]
+
+
+# ---- who can clear a refusal (#11) -----------------------------------------
+def refusal_reasons():
+    """{reason: [has a remedy at the call]} for every refusal the gateway and metering can return, from their source."""
+    refusing = set(gateway.DECISION_CODES) - {"ALLOW", "RECOVERY_AUTHORIZED"}
+    found = {}
+
+    def strings(node):
+        if isinstance(node, ast.IfExp):
+            return strings(node.body) | strings(node.orelse)
+        return {node.value} if isinstance(node, ast.Constant) and isinstance(node.value, str) else set()
+
+    def add(reasons, remedy=True):
+        for reason in reasons:
+            found.setdefault(reason, []).append(remedy)
+
+    for module in (gateway, metering):
+        with open(module.__file__) as source:
+            tree = ast.parse(source.read())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and len(node.args) >= 2:
+                name = getattr(node.func, "id", getattr(node.func, "attr", ""))
+                if name in ("finish", "Outcome") and strings(node.args[0]) & refusing:
+                    add(strings(node.args[1]), name == "Outcome" or any(k.arg == "remedy" for k in node.keywords))
+            elif isinstance(node, ast.Dict):
+                keys = {k.value: v for k, v in zip(node.keys, node.values) if isinstance(k, ast.Constant)}
+                if "reason" in keys and strings(keys.get("decision")) & refusing:
+                    add(strings(keys["reason"]), "remedy" in keys)
+                elif module is metering and "reason" in keys and "build" in keys:            # pacing
+                    add(strings(keys["reason"]), "remedy" in keys)
+            elif isinstance(node, ast.Tuple) and len(node.elts) == 4 and strings(node.elts[0]) & refusing:
+                add(strings(node.elts[1]))                                                   # the client minimum
+            elif module is metering and isinstance(node, ast.Assign) and \
+                    getattr(node.targets[0], "id", "") == "reason":
+                add({r for r in strings(node.value) if r.isupper()})
+    return found
+
+
+def test_every_reason_has_a_role_a_remedy_and_a_docs_entry():
+    found = refusal_reasons()
+    contained = {"RECOVERY_VERIFICATION_UNAVAILABLE", "RECOVERY_VERIFICATION_FAILED", "RECOVERY_VERIFICATION_PENDING",
+                 "RECOVERY_EXECUTION_FAILED", "AUTHORIZATION_REPLAYED"}         # their decision names the role
+    allowed = {"WITHIN_BUDGET", "GRANT_APPLIED"}
+    groups = (gateway.OWNER_REASONS, gateway.AGENT_REASONS, gateway.COORDINATOR_REASONS, gateway.SECURITY_REASONS)
+    listed = [reason for group in groups for reason in group]
+    assert len(listed) == len(set(listed)), sorted(r for r in listed if listed.count(r) > 1)
+    assert set(found) - contained - allowed == set(listed), sorted((set(found) - contained - allowed) ^ set(listed))
+    bare = [r for r, remedies in found.items() if not all(remedies) and r not in gateway.REMEDIES
+            and r != "RECOVERY_VERIFICATION_FAILED"]                            # LOCKED: the containment remedy
+    assert not bare, bare
+    with open(os.path.join(os.path.dirname(os.path.abspath(gateway.__file__)), "docs", "AUTHORIZATION.md")) as doc:
+        section = doc.read().split("## Who can clear a refusal")[1].split("\n## ")[0]
+    rows = {role: set(re.findall(r"`([A-Z_]+)`", row)) for role, row in re.findall(r"^\| `([a-z_]+)` \|(.*)$", section, re.M)
+            if role != "responsible_role"}
+    assert rows == {"owner": set(gateway.OWNER_REASONS), "requesting_agent": set(gateway.AGENT_REASONS),
+                    "coordinator": set(gateway.COORDINATOR_REASONS),
+                    "security_administrator": set(gateway.SECURITY_REASONS)}, rows
+
+
+def test_the_role_follows_what_actually_clears_the_refusal():
+    def role(decision, reason, **extra):
+        return gateway.explained({"decision": decision, "reason": reason, **extra})["responsible_role"]
+
+    assert role("REVERIFY_REQUIRED", "STALE_REF_STATE") == "requesting_agent"
+    assert role("DENY", "POLICY_NOT_FOUND") == "owner"
+    assert role("AUTH_REQUIRED", "OWNER_REQUIRED", grant_request={"command": "x"}) == "coordinator"
+    # A hosted budget needs the owner's grant; the local one is cleared by using the register.
+    assert role("AUTH_REQUIRED", "BUDGET_EXCEEDED", grant_request={"command": "x"}) == "owner"
+    assert role("DENY", "BUDGET_EXCEEDED") == "requesting_agent"
+    # A wait with something behind it belongs to whoever clears that.
+    assert role("REVERIFY_REQUIRED", "BUILD_PACED") == "requesting_agent"
+    assert role("REVERIFY_REQUIRED", "BUILD_PACED", after_wait="OWNER_REQUIRED") == "coordinator"
+    assert role("REVERIFY_REQUIRED", "CI_PENDING", after_wait="BUDGET_EXCEEDED") == "owner"
+    assert role("REVERIFY_REQUIRED", "PROVIDER_EVIDENCE_UNAVAILABLE", provider_error={"kind": "TIMEOUT"}) \
+        == "requesting_agent"
+    assert role("REVERIFY_REQUIRED", "PROVIDER_EVIDENCE_UNAVAILABLE",
+                provider_error={"missing_setting": "ACP_VERCEL_TOKEN"}) == "owner"
+    # Containment names the administrator whatever its reason says.
+    assert role("QUARANTINE", "NOTICE_MISMATCH") == role("LOCKED", None) == "security_administrator"
+    fresh()
+    with env():
+        allowed = gateway.authorize(request("repository.read"), verifier=verifier())
+        refused = gateway.authorize(request("made.up"), verifier=verifier())
+    assert allowed["decision"] == "ALLOW" and "responsible_role" not in allowed, allowed
+    assert refused["responsible_role"] == "requesting_agent" and refused["remedy"], refused
 
 
 # ---- 12-14. recovery is separate from containment --------------------------

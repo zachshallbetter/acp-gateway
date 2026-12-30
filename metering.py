@@ -578,20 +578,20 @@ def spend_bound(project, config, machine, cap):
     Minutes are the install and build commands' timeouts plus the account's post-build allowance; the commit's
     vercel.json overrides the project's commands, as Vercel does. vCPUs are the cores of the project's last
     build, which must have run on a fixed machine, with the project still set to fixed selection. Returns
-    {"bound": {...}} or {"refused": (detail, remedy)}."""
+    {"bound": {...}} or {"refused": (detail, remedy, role)}, `role` being who can fix it."""
     name = project.get("name") or project.get("id")
     if project.get("build_machine_selection") != "fixed":
         return {"refused": (f"Vercel project {name} is not set to a fixed build machine "
                             f"({project.get('build_machine_selection') or 'the team default'}), so a build's cores "
                             "and cost have no upper bound.",
                             "The owner sets Project Settings > Build and Deployment > Build Machine to a fixed "
-                            "machine; ACP then deploys it under the dollar cap.")}
+                            "machine; ACP then deploys it under the dollar cap.", "owner")}
     cores = (machine or {}).get("cores")
     if not machine or machine.get("selection") != "fixed" or not isinstance(cores, int) or cores <= 0:
         return {"refused": (f"No recent build of Vercel project {name} shows a fixed machine and its cores, so ACP "
                             "cannot bound what a build costs.",
                             "The owner checks the project's build machine in Vercel; once a build on a fixed "
-                            "machine is on record, ask again.")}
+                            "machine is on record, ask again.", "owner")}
     config = config if isinstance(config, dict) else {}
     commands = {}
     for field, setting in (("install", "installCommand"), ("build", "buildCommand")):
@@ -602,7 +602,8 @@ def spend_bound(project, config, machine, cap):
             return {"refused": (f"The {field} command of Vercel project {name} ({source}) has no timeout wrapper, "
                                 "so a build can bill without limit.",
                                 f"Set {setting} to `timeout <N>m <command>` (one command, no &&, pipes or $), in "
-                                "vercel.json or Project Settings, commit it, then ask again with the new commit.")}
+                                "vercel.json or Project Settings, commit it, then ask again with the new commit.",
+                                "requesting_agent")}
         commands[field] = minutes
     minutes = commands["install"] + commands["build"] + cap["post_build_minutes"]
     cpu = minutes * cores

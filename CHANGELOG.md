@@ -4,6 +4,19 @@ Each release is a signed tag, `v<version>`, and `GET /health` and `GET /ready` r
 follow [Semantic Versioning](https://semver.org). Before 1.0 a minor release may change behavior, and its entry says
 what to do. To move between releases, see [Upgrading](docs/OPERATIONS.md#upgrading).
 
+## 0.3.0
+
+### Added
+
+- **Every refusal says who can clear it.** `responsible_role` is `requesting_agent`, `coordinator`, `owner` or
+  `security_administrator`, on every endpoint that returns a decision. Nothing else about a decision changes, and
+  clients can ignore the field. See [Who can clear a refusal](docs/AUTHORIZATION.md#who-can-clear-a-refusal).
+
+### Fixed
+
+- Answers to a finished, failed or unverified recovery now carry a `remedy`, as every other refusal does.
+- The documentation lists all the reason codes a refusal can carry; 15 were missing.
+
 ## 0.2.1
 
 ### Fixed

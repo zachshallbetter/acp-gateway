@@ -36,7 +36,9 @@ malformed or unauthenticated; see [API.md](API.md#errors).
 
 ## Read the refusal
 
-Every refusal carries `reason`, `detail` and `remedy`. `remedy` is the next step
+Every refusal carries `reason`, `detail`, `remedy` and `responsible_role`: `requesting_agent`, `coordinator`,
+`owner` or `security_administrator`. When it is not `requesting_agent`, hand the refusal to that role and do not ask
+again until it acts, or `retry_after` or `resets_at` passes ([the full list](AUTHORIZATION.md#who-can-clear-a-refusal)). `remedy` is the next step
 the caller can take itself (fetch and rebase, bound a workflow, use a lighter
 model, point `origin` at the canonical remote) or the one owner action that
 unblocks it. Show the body to the operator as it is; it is written to be acted

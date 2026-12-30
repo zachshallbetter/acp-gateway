@@ -448,6 +448,7 @@ The standard decision envelope, plus:
 | Field | When | Meaning |
 |---|---|---|
 | `remedy` | every refusal | The next step. Show it to the agent as written. |
+| `responsible_role` | every refusal | Who can clear it: `requesting_agent`, `coordinator`, `owner` or `security_administrator` ([AUTHORIZATION.md](AUTHORIZATION.md#who-can-clear-a-refusal)). |
 | `grant_request` | a refusal an owner grant would clear | `{action, repository, uses, expires, reason, command}`: `command` is complete and runnable as is, with the request's reason. Show it to the owner. |
 | `builds` | repository actions | `[{provider, project, project_id, would_build, why}]` for each connected provider and workflow. |
 | `budget` | repository actions | `{day, usage: [{scope, used, limit, limit_source?, source?, enforced?}], exceeded?}`. Scopes: `project <provider>/<name>` and `service <provider>` are enforced; the repository and deployment-wide totals carry `enforced: false`. The audit record of a decision that crossed a limit carries the same `budget.exceeded` (`scope`, `used`, `limit`, `kind`); decisions within budget carry no `budget` there. |

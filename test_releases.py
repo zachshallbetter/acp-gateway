@@ -323,6 +323,7 @@ def test_a_commit_with_no_check_run_is_neither_uploaded_nor_promoted():
         good = w.ready
         w.ready = {**good, "checks": none}
         out = w.upload()
+        assert out["responsible_role"] == "requesting_agent", out
         assert out["reason"] == "CI_MISSING" and "acp gate" in out["remedy"] and sent(w) == [], out
         w.ready = good
         w.upload()

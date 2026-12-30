@@ -87,7 +87,7 @@ REPO_PATTERN_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?:\*|[A-Za-z0-9.
 _CALLERS = {"key": None, "value": None}
 
 # This release of ACP: the top entry of CHANGELOG.md, the tag v<VERSION>, and what /health and /ready report.
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 DOCUMENT_SEEDS = {"policy": "ACP_POLICY", "callers": "ACP_CALLERS", "budget": "ACP_BUDGET_POLICY"}
 DOCUMENT_MAX_BYTES = 2 * 1024 * 1024
 _DOCUMENTS = {}
@@ -2539,6 +2539,9 @@ DECISION_EVENTS = {"ALLOW": "AUTHORIZATION_ALLOWED", "DENY": "AUTHORIZATION_DENI
                    "RECOVERY_AUTHORIZED": "RECOVERY_ATTEMPTED",
                    "VERIFY_RECOVERY": "AUTHORIZATION_DENIED"}
 
+RECOVERY_VERIFICATION_REMEDY = ("Ask again once GitHub can be read: ACP checks the recovered ref itself, and "
+                                "controlled operations return when it matches. Do not change the ref meanwhile.")
+
 # The next step for each refusal, so a caller is never left with only a stop.
 REMEDIES = {
     "POLICY_MODIFICATION_FORBIDDEN": "Policy changes are the owner's: they run scripts/policy-admin.py with the "
@@ -2548,6 +2551,7 @@ REMEDIES = {
     "SECURITY_STATE_UNAVAILABLE": "Retry in a minute. If it persists, GET /ready shows the failing store; "
                                   "tell your coordinator.",
     "RECOVERY_IN_PROGRESS": "Wait for the recovery to finish; GET /notice?owner=&name= shows the state.",
+    "RECOVERY_VERIFICATION_UNAVAILABLE": RECOVERY_VERIFICATION_REMEDY,
     "RECOVERY_PRECONDITION_FAILED": "Return the ref to the state the recovery authorization names, then retry.",
     "ACTION_NOT_IN_POLICY": "Only the owner can add this action to the repository's policy "
                             "(scripts/policy-admin.py protect OWNER/NAME ACTION --apply, which keeps its metered block). "
@@ -2594,6 +2598,55 @@ REMEDIES = {
 }
 CONTAINMENT_REMEDY = ("Stop controlled operations on this resource. Local work can continue. The owner reviews "
                       "incident_id and runs recovery; nothing will be repaired automatically.")
+
+# Who can clear each refusal (#11). A reason in no set fails test_gateway_policy.py.
+OWNER_REASONS = OWNER_ONLY_REASONS | {
+    "POLICY_MODIFICATION_FORBIDDEN", "CREDENTIAL_MODIFICATION_FORBIDDEN", "CAPABILITY_SIGNING_UNCONFIGURED",
+    "PROTECTED_ACTION_REQUIRES_VERIFICATION", "GITHUB_INSTALLATION_REMOVED", "GITHUB_PERMISSION_MISSING",
+    "RECOVERY_AUTHORIZATION_REQUIRED", "DNS_TARGET_NOT_IN_POLICY", "BUDGET_POLICY_UNAVAILABLE",
+    "PROVIDER_NOT_METERED", "PROVIDER_NOT_CONNECTED", "SPEND_CAP_REACHED", "DEPLOY_OUT_OF_SCOPE"}
+AGENT_REASONS = frozenset({
+    "INVALID_REQUEST", "MISSING_REF_CONTEXT", "SECURITY_STATE_UNAVAILABLE", "CALLER_NOT_PERMITTED",
+    "ACTION_NOT_RECOGNIZED", "REPOSITORY_MISMATCH", "REMOTE_MISMATCH", "NOTICE_MISMATCH", "IDENTITY_MISMATCH",
+    "PROTECTED_ARTIFACT_STATE_MISMATCH", "GITHUB_AUTH_REQUIRED", "SOURCE_UNVERIFIED", "STALE_REVISION",
+    "STALE_REF_STATE", "REVISION_NOT_PUBLISHED", "FAST_FORWARD_UNVERIFIED", "CLIENT_UPGRADE_REQUIRED",
+    "CLIENT_VERSION_UNREADABLE",
+    # metered; a budget or missing-credential refusal that names the owner is recognized from its own fields
+    "BUDGET_LEDGER_UNAVAILABLE", "BUDGET_EXCEEDED", "SERVICE_LIMIT_REACHED", "SERVICE_OVER_LIMIT",
+    "ACTIONS_MINUTES_REACHED", "PROVIDER_EVIDENCE_UNAVAILABLE", "PROVIDER_RESPONSE_DIVERGED", "BUILD_PACED",
+    "BUILD_IN_FLIGHT", "BUILD_BURST", "SERVICE_AT_CAPACITY", "WORKFLOW_UNBOUNDED", "INVOCATION_REUSED",
+    "SUBAGENT_LIMIT_REACHED", "BUILD_DUPLICATE", "BUILD_UNATTRIBUTED", "BUILD_PRIVATE_CACHE",
+    "PROJECT_SHARE_EXCEEDED", "CI_FAILED", "CI_PENDING", "CI_REQUIRED", "CI_MISSING", "CI_EVIDENCE_UNAVAILABLE",
+    "REPORT_STORE_UNAVAILABLE",
+    # deploys and releases
+    "DEPLOY_COMMIT_REQUIRED", "NOT_ON_PRODUCTION_BRANCH", "DEPLOY_OLDER_THAN_PRODUCTION",
+    "PRODUCTION_REVISION_UNREADABLE", "SPEND_ATTEMPTS_EXHAUSTED", "SPEND_UNBOUNDED", "DEPLOY_UNRECONCILED",
+    "DEPLOYMENT_NOT_READY", "NEVER_IN_PRODUCTION", "NOT_AN_ACP_RELEASE", "RELEASE_UPLOAD_LIMIT"})
+COORDINATOR_REASONS = frozenset({"OWNER_REQUIRED"})             # its credential reaches production; a grant also does
+SECURITY_REASONS = frozenset({"RECOVERY_IN_PROGRESS", "RECOVERY_PRECONDITION_FAILED", "STATE_CHANGED"})
+
+
+def responsible_role(body):
+    """Who can clear this refusal: requesting_agent, coordinator, owner or security_administrator."""
+    # A wait with another refusal behind it is cleared by whoever clears that one.
+    reason = body.get("after_wait") or body["reason"]
+    if body["decision"] in ("QUARANTINE", "LOCKED", "VERIFY_RECOVERY") or reason in SECURITY_REASONS:
+        return "security_administrator"
+    if reason in COORDINATOR_REASONS:
+        return "coordinator"
+    if reason in OWNER_REASONS or body.get("grant_request") or body.get("after_wait") \
+            or (body.get("provider_error") or {}).get("missing_setting"):
+        return "owner"
+    return "requesting_agent"
+
+
+def explained(body):
+    """The decision with the role that can clear it, when it refuses. Every endpoint that answers with a decision
+    returns it through here."""
+    if body["decision"] in ("ALLOW", "RECOVERY_AUTHORIZED"):
+        return body
+    return {"responsible_role": responsible_role(body), **body}
+
 
 NOTIFY_EVENTS = frozenset({"BOARD_READ_REFUSED", "NOTICE_REMOVED", "CONTROL_ARTIFACT_REMOVED", "BOOTSTRAP_MISSING",
                            "QUARANTINE_ENTERED", "LOCKED_ENTERED", "RECOVERY_AUTHORIZED",
@@ -3608,6 +3661,7 @@ def authorize(request, verifier=None, admin=False, now=None, caller=None, provid
             body["notices"] = notices
         event = extra.pop("event", None) or DECISION_EVENTS.get(decision, "AUTHORIZATION_DENIED")
         body.update(extra)
+        body = explained(body)
         if decision != "ALLOW":
             note_denial(parsed["actor_id"], trace["resource_id"], action, parsed["agent_id"], now)
         emit_event(event, now=now, request_id=trace["request_id"],
@@ -4580,10 +4634,10 @@ def complete_recovery(body, now=None):
             # A replayed recovery capability is manipulation of recovery state.
             record = escalate(keys, now, "AUTHORIZATION_REPLAYED", ["authorization_replayed"],
                               event="RECOVERY_REJECTED")
-            return {"decision": "LOCKED", "code": "A5", "reason": "AUTHORIZATION_REPLAYED",
-                    "policy_effect": DECISION_EFFECTS["LOCKED"], **containment_summary(record),
-                    "detail": "This recovery capability was already used. Replay is treated as manipulation of "
-                              "recovery state."}
+            return explained({"decision": "LOCKED", "code": "A5", "reason": "AUTHORIZATION_REPLAYED",
+                              "policy_effect": DECISION_EFFECTS["LOCKED"], **containment_summary(record),
+                              "detail": "This recovery capability was already used. Replay is treated as "
+                                        "manipulation of recovery state.", "remedy": CONTAINMENT_REMEDY})
         raise TargetError(403, "CAPABILITY_INVALID",
                           f"The recovery capability was not accepted: {checked['reason']}.",
                           remedy="Request a fresh authorization through the administrative recovery mechanism.",
@@ -4599,16 +4653,18 @@ def complete_recovery(body, now=None):
     if result == "failed":
         locked = force_lock(keys, now, "RECOVERY_EXECUTION_FAILED", event="RECOVERY_REJECTED",
                             authorization_id=grant.get("authorization_id"))
-        return {"decision": "LOCKED", "code": "A5", "reason": "RECOVERY_EXECUTION_FAILED",
-                "policy_effect": DECISION_EFFECTS["LOCKED"], **containment_summary(locked),
-                "detail": "The recovery operation did not complete. The grant is consumed and the resource "
-                          "remains locked; a new authorization is required to try again."}
+        return explained({"decision": "LOCKED", "code": "A5", "reason": "RECOVERY_EXECUTION_FAILED",
+                          "policy_effect": DECISION_EFFECTS["LOCKED"], **containment_summary(locked),
+                          "detail": "The recovery operation did not complete. The grant is consumed and the resource "
+                                    "remains locked; a new authorization is required to try again.",
+                          "remedy": CONTAINMENT_REMEDY})
     updated = begin_verify_recovery(keys, now, grant)
-    return {"decision": "VERIFY_RECOVERY", "code": "A7", "reason": "RECOVERY_VERIFICATION_PENDING",
-            "policy_effect": DECISION_EFFECTS["VERIFY_RECOVERY"], **containment_summary(updated),
-            "expected_target": updated.get("expected_target"),
-            "detail": "The grant is consumed. Controlled operations stay refused until ACP independently "
-                      "confirms that the ref carries the authorized revision."}
+    return explained({"decision": "VERIFY_RECOVERY", "code": "A7", "reason": "RECOVERY_VERIFICATION_PENDING",
+                      "policy_effect": DECISION_EFFECTS["VERIFY_RECOVERY"], **containment_summary(updated),
+                      "expected_target": updated.get("expected_target"),
+                      "detail": "The grant is consumed. Controlled operations stay refused until ACP independently "
+                                "confirms that the ref carries the authorized revision.",
+                      "remedy": RECOVERY_VERIFICATION_REMEDY})
 
 
 # ------------------------------------------------------------- report intake
@@ -7106,7 +7162,7 @@ def request_deploy(body, caller, now=None, transaction=None, ledger=DEFAULT_LEDG
         spend = _spend_prepare(owner, name, sha, target, rebuild, projects, live, team, account, cap, caller, now,
                                transaction, ledger)
         if spend.get("answer"):
-            return {**spend["answer"], "target": target, "sha": sha, "deployments": found}
+            return {**explained(spend["answer"]), "target": target, "sha": sha, "deployments": found}
         found += spend["submitted"]
     gates = _deploy_gates(projects, found, team) if target == "production" else {}
     if len(found) == len(projects) and not any(d.get("authorization", {}).get("state") == "held" for d in found):
@@ -7340,7 +7396,7 @@ def _release_answer(outcome, **extra):
     """A refusal made from the evidence, in the shape every decision has."""
     body = {"decision": outcome.decision, "reason": outcome.reason, "detail": outcome.detail, "remedy": outcome.remedy,
             **{k: v for k, v in outcome.extra.items() if k in ("release", "retry_after")}, **extra}
-    return {k: v for k, v in body.items() if v is not None}
+    return explained({k: v for k, v in body.items() if v is not None})
 
 
 def _decide_release(body, caller, owner, name, sha, branch, reason, now, transaction, ledger):
@@ -7738,8 +7794,9 @@ def _spend_prepare(owner, name, sha, target, rebuild, projects, live, team, acco
                                 remedy="Retry in a minute. No build was started.")
         bounded = metering.spend_bound(project, config, machine, cap)
         if "refused" in bounded:
-            detail, remedy = bounded["refused"]
-            return {"answer": {"decision": "DENY", "reason": "SPEND_UNBOUNDED", "detail": detail, "remedy": remedy},
+            detail, remedy, role = bounded["refused"]
+            return {"answer": {"decision": "DENY", "reason": "SPEND_UNBOUNDED", "detail": detail, "remedy": remedy,
+                               "responsible_role": role},
                     "unbounded": project}
         items[project["id"]] = {"project": project, "bound": bounded["bound"], "key": key,
                                 "held": prior is not None}
@@ -7794,11 +7851,11 @@ def _spend_refusal(capped, owner, name, sha, target, request, caller, account, a
     with transaction():
         metering.record_refusal(_open_ledger(ledger), outcome, "hosted_build", request["repository_claim"],
                                 request["context"], caller, evidence, now, os.urandom(8).hex(), accounts, bounds)
-    return {"decision": outcome.decision, "reason": outcome.reason, "detail": outcome.detail,
-            "remedy": outcome.remedy, "spend": {"account": account, "used_usd_cents": metering.cents(capped.used),
-                                               "cap_usd_cents": capped.limit // metering.MICRO_USD_PER_CENT,
-                                               "bound_usd_cents": metering.cents(bound["micro_usd"]),
-                                               "bound": bound}}
+    return explained({"decision": outcome.decision, "reason": outcome.reason, "detail": outcome.detail,
+                      "remedy": outcome.remedy,
+                      "spend": {"account": account, "used_usd_cents": metering.cents(capped.used),
+                                "cap_usd_cents": capped.limit // metering.MICRO_USD_PER_CENT,
+                                "bound_usd_cents": metering.cents(bound["micro_usd"]), "bound": bound}})
 
 
 SPEND_GRANT_FIELDS = frozenset({"account", "owner", "name", "project_id", "sha", "target", "max_usd_cents",

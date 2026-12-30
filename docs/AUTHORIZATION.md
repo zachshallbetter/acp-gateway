@@ -130,7 +130,7 @@ action and signed capability. The fields are bounded to 256, 256, 128,
 ```
 
 Read `decision` and `reason`; `detail` is for a human. Every refusal also
-carries `remedy`: the next step the caller can take itself (fetch and rebase,
+carries `responsible_role`, who can clear it, and `remedy`: the next step the caller can take itself (fetch and rebase,
 bound a workflow, use a light model, point origin at the canonical remote), or
 the one owner action that unblocks it. An `ALLOW` carries `authorized_action`
 and permits **only** that exact action, ref and SHA pair.
@@ -176,33 +176,55 @@ its client change is the next release, which no recorded release ships yet. A ta
 counts whether or not it was published. When GitHub can't be read the answer is
 `REVERIFY_REQUIRED CLIENT_VERSION_UNREADABLE`, retryable.
 
-Reason codes are stable: `POLICY_NOT_FOUND`, `POLICY_INVALID`,
-`POLICY_INACTIVE`, `OUT_OF_POLICY_SCOPE`, `REPOSITORY_EXEMPT`, `NOT_PROTECTED_ACTION`,
-`ACTION_NOT_RECOGNIZED`, `ACTION_NOT_IN_POLICY`, `REPOSITORY_MISMATCH`, `REMOTE_MISMATCH`,
-`NOTICE_MISMATCH`, `SOURCE_UNVERIFIED`, `PROTECTED_ACTION_REQUIRES_VERIFICATION`,
-`MISSING_REF_CONTEXT`, `STALE_REF_STATE`, `REVISION_NOT_PUBLISHED`,
-`FAST_FORWARD_UNVERIFIED`, `GITHUB_INSTALLATION_REMOVED`, `CLIENT_UPGRADE_REQUIRED`,
-`CLIENT_VERSION_UNREADABLE`,
-`GITHUB_PERMISSION_MISSING`, `GITHUB_AUTH_REQUIRED`,
-`RECOVERY_AUTHORIZATION_REQUIRED`, `RECOVERY_AUTHORIZED`,
-`CIRCUMVENTION_SUSPECTED`, `POLICY_MODIFICATION_FORBIDDEN`,
-`CREDENTIAL_MODIFICATION_FORBIDDEN`, `ADMINISTRATIVELY_AUTHORIZED`,
-`VERIFIED_AND_PERMITTED`, `IDENTITY_MISMATCH`, `STALE_REVISION`,
-`PROTECTED_ARTIFACT_STATE_MISMATCH`, `AUTHORIZATION_REPLAYED`. Recovery adds
-`RECOVERY_IN_PROGRESS`, `RECOVERY_PRECONDITION_FAILED`,
-`RECOVERY_VERIFICATION_PENDING`, `RECOVERY_VERIFICATION_UNAVAILABLE`,
-`RECOVERY_VERIFICATION_FAILED` and `RECOVERY_EXECUTION_FAILED`. Metered actions add `WITHIN_BUDGET`, `GRANT_APPLIED`,
-`NO_HOSTED_BUILD`, `PROVIDER_NOT_METERED`, `PROVIDER_NOT_CONNECTED`, `OVER_BUDGET_NOTED`, `BUDGET_EXCEEDED`, `BUDGET_BORROWED`, `PRIORITY_GRANTED`,
-`BUILD_PACED`, `BUILD_IN_FLIGHT`, `BUILD_BURST`, `SERVICE_AT_CAPACITY`, `SERVICE_LIMIT_REACHED`, `ACTIONS_MINUTES_REACHED`,
-`SERVICE_OVER_LIMIT`, `OWNER_REQUIRED`, `WORKFLOW_UNBOUNDED`, `INVOCATION_REUSED`,
-`DEPLOY_COMMIT_REQUIRED`, `NOT_ON_PRODUCTION_BRANCH`, `DEPLOY_OLDER_THAN_PRODUCTION`,
-`PRODUCTION_REVISION_UNREADABLE`, `CI_FAILED`, `CI_PENDING`, `CI_REQUIRED`,
-`CI_EVIDENCE_UNAVAILABLE`, `REPORT_STORE_UNAVAILABLE`,
-`SUBAGENT_LIMIT_REACHED`, `BUILD_ADMITTED`, `BUILD_DUPLICATE`, `BUILD_UNATTRIBUTED`,
-`BUILD_PRIVATE_CACHE`, `PROJECT_SHARE_EXCEEDED`, `REPOSITORY_NOT_GOVERNED`, `METERED_ACTION_NOT_ENABLED`,
-`CALLER_NOT_PERMITTED`, `PROVIDER_EVIDENCE_UNAVAILABLE`,
-`PROVIDER_RESPONSE_DIVERGED`, `BUDGET_LEDGER_UNAVAILABLE` and
-`BUDGET_POLICY_UNAVAILABLE`.
+Reason codes are stable. Those of a refusal are listed [below](#who-can-clear-a-refusal), by who can clear it. An
+`ALLOW` carries `VERIFIED_AND_PERMITTED`, `NOT_PROTECTED_ACTION`, `ADMINISTRATIVELY_AUTHORIZED`,
+`RECOVERY_AUTHORIZED`, `OUT_OF_POLICY_SCOPE` or `REPOSITORY_EXEMPT`; a metered one carries `WITHIN_BUDGET`,
+`NO_HOSTED_BUILD`, `GRANT_APPLIED`, `BUDGET_BORROWED`, `PRIORITY_GRANTED`, `OVER_BUDGET_NOTED` or `BUILD_ADMITTED`; and
+a deploy that needs nothing new carries `ALREADY_DEPLOYED`, `ALREADY_SUBMITTED` or `ALREADY_UPLOADED`. Containment
+names what caused it: `CIRCUMVENTION_SUSPECTED`, `CONTROL_PLANE_INTEGRITY_EVENT`, `TRUST_VIOLATION`,
+`REPEATED_CONTROL_BYPASS` or `NOTICE_MISMATCH`
+([CONTAINMENT.md](CONTAINMENT.md)), and recovery adds `RECOVERY_VERIFICATION_PENDING`,
+`RECOVERY_VERIFICATION_UNAVAILABLE`, `RECOVERY_VERIFICATION_FAILED`, `RECOVERY_EXECUTION_FAILED` and
+`AUTHORIZATION_REPLAYED`.
+
+## Who can clear a refusal
+
+A decision explains itself with these fields. A deploy or release refused before the policy is evaluated leaves out the
+policy and verification ones:
+
+| Question | Field |
+|---|---|
+| What was decided | `decision`, `code`, `policy_effect` |
+| Why | `reason` (stable), `detail` (for a human) |
+| What ACP checked | `verification`, `repository_trust`, and for paid work `builds`, `budget`, `release`, `merge` or `ci` |
+| What is unmet | `reason`, plus what applies: `missing`, `expected_revision` and `observed_revision`, `integrity`, `after_wait` |
+| Who can clear it | `responsible_role` |
+| What to do next | `remedy`, plus `retry_after`, `grant_request` or `owner_command` |
+
+`responsible_role` is on every refusal and on no `ALLOW` or `RECOVERY_AUTHORIZED`. It tells failed evidence, which the
+agent fixes, from a policy refusal or an exception, which only a person can grant. It names who acts; it grants nothing.
+
+| `responsible_role` | Reasons |
+|---|---|
+| `requesting_agent` | `ACTIONS_MINUTES_REACHED`, `ACTION_NOT_RECOGNIZED`, `BUDGET_EXCEEDED`, `BUDGET_LEDGER_UNAVAILABLE`, `BUILD_BURST`, `BUILD_DUPLICATE`, `BUILD_IN_FLIGHT`, `BUILD_PACED`, `BUILD_PRIVATE_CACHE`, `BUILD_UNATTRIBUTED`, `CALLER_NOT_PERMITTED`, `CI_EVIDENCE_UNAVAILABLE`, `CI_FAILED`, `CI_MISSING`, `CI_PENDING`, `CI_REQUIRED`, `CLIENT_UPGRADE_REQUIRED`, `CLIENT_VERSION_UNREADABLE`, `DEPLOYMENT_NOT_READY`, `DEPLOY_COMMIT_REQUIRED`, `DEPLOY_OLDER_THAN_PRODUCTION`, `DEPLOY_UNRECONCILED`, `FAST_FORWARD_UNVERIFIED`, `GITHUB_AUTH_REQUIRED`, `IDENTITY_MISMATCH`, `INVALID_REQUEST`, `INVOCATION_REUSED`, `MISSING_REF_CONTEXT`, `NEVER_IN_PRODUCTION`, `NOTICE_MISMATCH`, `NOT_AN_ACP_RELEASE`, `NOT_ON_PRODUCTION_BRANCH`, `PRODUCTION_REVISION_UNREADABLE`, `PROJECT_SHARE_EXCEEDED`, `PROTECTED_ARTIFACT_STATE_MISMATCH`, `PROVIDER_EVIDENCE_UNAVAILABLE`, `PROVIDER_RESPONSE_DIVERGED`, `RELEASE_UPLOAD_LIMIT`, `REMOTE_MISMATCH`, `REPORT_STORE_UNAVAILABLE`, `REPOSITORY_MISMATCH`, `REVISION_NOT_PUBLISHED`, `SECURITY_STATE_UNAVAILABLE`, `SERVICE_AT_CAPACITY`, `SERVICE_LIMIT_REACHED`, `SERVICE_OVER_LIMIT`, `SOURCE_UNVERIFIED`, `SPEND_ATTEMPTS_EXHAUSTED`, `SPEND_UNBOUNDED`, `STALE_REF_STATE`, `STALE_REVISION`, `SUBAGENT_LIMIT_REACHED`, `WORKFLOW_UNBOUNDED` |
+| `coordinator` | `OWNER_REQUIRED` |
+| `owner` | `ACTION_NOT_IN_POLICY`, `BUDGET_POLICY_UNAVAILABLE`, `CAPABILITY_SIGNING_UNCONFIGURED`, `CREDENTIAL_MODIFICATION_FORBIDDEN`, `DEPLOY_OUT_OF_SCOPE`, `DNS_TARGET_NOT_IN_POLICY`, `GITHUB_INSTALLATION_REMOVED`, `GITHUB_PERMISSION_MISSING`, `METERED_ACTION_NOT_ENABLED`, `POLICY_INACTIVE`, `POLICY_INVALID`, `POLICY_MODIFICATION_FORBIDDEN`, `POLICY_NOT_FOUND`, `PROTECTED_ACTION_REQUIRES_VERIFICATION`, `PROVIDER_NOT_CONNECTED`, `PROVIDER_NOT_METERED`, `RECOVERY_AUTHORIZATION_REQUIRED`, `REPOSITORY_NOT_GOVERNED`, `SPEND_CAP_REACHED` |
+| `security_administrator` | `RECOVERY_IN_PROGRESS`, `RECOVERY_PRECONDITION_FAILED`, `STATE_CHANGED` |
+
+The facts in the answer can move it:
+
+- `QUARANTINE`, `LOCKED` and `VERIFY_RECOVERY` are always `security_administrator`, whatever the reason.
+- With `after_wait`, it is whoever clears the refusal behind the wait.
+- With `grant_request`, or a `provider_error` naming a `missing_setting`, it is the `owner` (`OWNER_REQUIRED` stays
+  `coordinator`: a coordinator's credential is enough).
+- `SPEND_UNBOUNDED` is the `owner` when the project's build machine has to change.
+
+A request ACP cannot evaluate gets an [error](API.md#errors) instead of a decision. When ACP does not answer at all,
+nothing is authorized ([CLIENTS.md](CLIENTS.md#fail-closed)). A board's configured `gate_mode` is not a block: only
+`gate_blocked` with an `active_block` is ([BOARDS.md](BOARDS.md)).
+
+The contract is versioned by the ACP release (`release` on `/health`). Fields and reason codes are added, not
+repurposed, so a client should ignore fields it does not know and treat an unknown refusal as a refusal.
 
 ## Correcting a request after refusal
 
