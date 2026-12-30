@@ -87,7 +87,7 @@ REPO_PATTERN_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?:\*|[A-Za-z0-9.
 _CALLERS = {"key": None, "value": None}
 
 # This release of ACP: the top entry of CHANGELOG.md, the tag v<VERSION>, and what /health and /ready report.
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 DOCUMENT_SEEDS = {"policy": "ACP_POLICY", "callers": "ACP_CALLERS", "budget": "ACP_BUDGET_POLICY"}
 DOCUMENT_MAX_BYTES = 2 * 1024 * 1024
 _DOCUMENTS = {}

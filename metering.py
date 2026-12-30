@@ -956,17 +956,25 @@ def evaluate_repo(action, policy, claim, context, caller, limits, evidence, ledg
             if not w.get("has_concurrency"):
                 lines.append(f"{w['path']}: add at the top level `concurrency: {{group: ${{{{ github.workflow }}}}-"
                              f"${{{{ github.ref }}}}, cancel-in-progress: true}}`")
+        behind = [w["path"] for w in unbounded if w.get("merged_from") in ("base", "both")]
+        first = f"{', '.join(behind)} changed on {branch} since your branch started, so rebase onto {branch} first. " \
+            if behind else ""
         return Outcome("DENY", "WORKFLOW_UNBOUNDED",
                        "A GitHub Actions workflow this would run has no timeout or no concurrency group, so one "
                        "push can run without limit.",
-                       "Commit these changes on your branch, then ask again with the new commit: " + "; ".join(lines) + ".",
+                       first + "Commit these changes on your branch, then ask again with the new commit: "
+                       + "; ".join(lines) + ".",
                        workflows=[{"path": w["path"], "jobs_without_timeout": w.get("jobs_without_timeout", []),
-                                   "has_concurrency": w.get("has_concurrency")} for w in unbounded],
-                       builds=evidence["builds"], advice=advice)
+                                   "has_concurrency": w.get("has_concurrency"),
+                                   **({"merged_from": w["merged_from"]} if w.get("merged_from") else {})}
+                                  for w in unbounded],
+                       builds=evidence["builds"], advice=advice,
+                       **({"merge": evidence["merge"]} if evidence.get("merge") else {}))
 
     day = budget_day(now)
     priority = context.get("priority") if action == "hosted_build" else None
     common = {"builds": evidence["builds"], "advice": advice,
+              **({"merge": evidence["merge"]} if evidence.get("merge") else {}),
               **({"actions_spend": evidence["actions_spend"]} if evidence.get("actions_spend") else {})}
 
     # Pacing comes before anything is spent: a request pacing defers takes no grant and no priority

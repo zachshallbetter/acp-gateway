@@ -4,6 +4,13 @@ Each release is a signed tag, `v<version>`, and `GET /health` and `GET /ready` r
 follow [Semantic Versioning](https://semver.org). Before 1.0 a minor release may change behavior, and its entry says
 what to do. To move between releases, see [Upgrading](docs/OPERATIONS.md#upgrading).
 
+## 0.2.1
+
+### Fixed
+
+- **Merges are checked as they will land.** A branch behind `main` is no longer refused with `WORKFLOW_UNBOUNDED` for
+  limits `main` already has, and a workflow only `main` has is now checked too. Clients send nothing new.
+
 ## 0.2.0
 
 The first numbered release since 0.1.0. In between, the hosted gateway ran straight from `main`, so this entry covers

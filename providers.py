@@ -1503,6 +1503,51 @@ def github_commit_order(owner, name, base, head, token_for, fetch=_fetch):
     return status
 
 
+def github_merge_sides(owner, name, branch, head, token_for, fetch=_fetch):
+    """The three commits a merge of `head` into `branch` is made from: {base, head, merge_base}, or None when there
+    is nothing to work out: the head already contains the branch or is already in it, or GitHub lacks either.
+
+    GitHub's own test merge is not used: it does not exist for a pull request that conflicts, and it can stay on an
+    older branch head while the pull request reads as mergeable."""
+    base = _github_ref_sha(owner, name, branch, token_for, fetch)
+    if base is None:
+        return None
+    try:
+        raw = _github(f"/repos/{quote(owner)}/{quote(name)}/compare/{quote(base)}...{quote(head)}{COMPARE_STATUS_ONLY}",
+                      token_for, owner, fetch)
+    except ProviderError as exc:
+        if exc.detail in ("HTTP 404", "HTTP 422"):               # no such commit, or no common history
+            return None
+        raise
+    fork = _need("github_actions", _need("github_actions", raw, "merge_base_commit", dict, "compare"), "sha", str,
+                 "compare.merge_base_commit")
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", fork):
+        raise ProviderError("github_actions", "DIVERGED", "compare.merge_base_commit.sha is not an object id")
+    return None if fork in (base, head) else {"base": base, "head": head, "merge_base": fork}
+
+
+def merged_workflows(owner, name, sides, token_for, fetch=_fetch):
+    """The workflows a merge leaves on the branch, each marked with the side it comes from (`merged_from`).
+
+    A side that left a workflow as it was at the merge base gives way to the other. Sides are compared by what ACP
+    checks (triggers, limits, runners), so an edit to a step counts as no change. When both sides changed one, the
+    result is not known before the merge, so the head's copy is checked."""
+    base, head, fork = ({a["path"]: a for a in github_workflows(owner, name, sides[side], token_for, fetch)}
+                        for side in ("base", "head", "merge_base"))
+    out = []
+    for path in sorted({*base, *head}):
+        ours, theirs, before = base.get(path), head.get(path), fork.get(path)
+        if ours == theirs or ours == before:
+            kept, side = theirs, "head"
+        elif theirs == before:
+            kept, side = ours, "base"
+        else:
+            kept, side = theirs or ours, "both"
+        if kept is not None:                                     # None: one side deleted it, the other left it alone
+            out.append({**kept, "merged_from": side})
+    return out
+
+
 MAX_COMMIT_FILE_PAGES = 3    # 300 files: past GitHub's own diff limit a path filter no longer skips a run
 
 
@@ -1771,8 +1816,11 @@ def build_evidence(action, policy, claim, context, token_for, now=None, fetch=_f
     if action == "production_merge":
         branch = (metered.get("production_branches") or ["main"])[0] if not branch else branch
     providers = metered.get("providers") or {}
-    builds, workflows = [], []
+    builds, workflows, sides = [], [], None
     try:
+        if action == "production_merge" and trigger == "merge":
+            # A merge builds its result, not the head: a branch behind its base keeps the base's newer files (#115).
+            sides = github_merge_sides(owner, name, branch, sha, token_for, fetch)
         if trigger in ("push", "merge", "promote", "cli_deploy", "acp_deploy") and providers.get("vercel"):
             vercel = providers["vercel"]
             config_path = "vercel.json"
@@ -1787,6 +1835,8 @@ def build_evidence(action, policy, claim, context, token_for, now=None, fetch=_f
                 if project.get("root_directory"):
                     config_path = project["root_directory"].strip("/") + "/vercel.json"
                 config = github_json_file(owner, name, config_path, sha, token_for, fetch, fallback_ref=branch or "")
+                if sides and config == github_json_file(owner, name, config_path, sides["merge_base"], token_for, fetch):
+                    config = github_json_file(owner, name, config_path, sides["base"], token_for, fetch)
                 runs, why = vercel_would_build(project, config, claim, branch, trigger)
                 builds.append({"provider": "vercel", "project": project["name"], "project_id": project["id"],
                                "would_build": runs, "why": why,
@@ -1801,7 +1851,8 @@ def build_evidence(action, policy, claim, context, token_for, now=None, fetch=_f
                            **({"account": _account("railway", project["workspace_id"])} if project.get("workspace_id") else {})})
         if trigger in ("push", "merge", "promote", "workflow_dispatch", "rerun", "pull_request"):
             event = "push" if trigger in ("merge", "promote") else trigger
-            analyses = github_workflows(owner, name, sha, token_for, fetch, fallback_ref=branch)
+            analyses = merged_workflows(owner, name, sides, token_for, fetch) if sides else \
+                github_workflows(owner, name, sha, token_for, fetch, fallback_ref=branch)
             # Read only when a workflow could run on a pull request: most pushes need no extra call.
             pr_bases = github_open_pull_request_bases(owner, name, branch, token_for, fetch) \
                 if trigger == "push" and branch and any(has_pull_request_trigger(a) for a in analyses) else []
@@ -1857,6 +1908,8 @@ def build_evidence(action, policy, claim, context, token_for, now=None, fetch=_f
             "workflows": [{k: v for k, v in w.items() if k != "triggers"} for w in workflows]}
     if release is not None:
         body["release"] = release
+    if sides:
+        body["merge"] = sides
     return {"available": True, **body, "digest": digest(body)}
 
 

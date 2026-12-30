@@ -1239,6 +1239,102 @@ def test_the_months_bill_is_read_beside_the_estimate():
     assert estimated([])[0]["actions_spend"] == {"readable": False}
 
 
+# ---- merges are checked as they will land (#115) ------------------------------
+BASE, FORK = "b" * 40, "f" * 40
+CI = ".github/workflows/ci.yml"
+
+
+class Repo:
+    """GitHub for one repository whose files differ by commit: main is at BASE, the pull request's head is SHA."""
+
+    def __init__(self, base, head, fork, merge_base=FORK, compare=None):
+        self.commits = {BASE: base, SHA: head, FORK: fork}
+        self.merge_base, self.compare, self.read = merge_base, compare, []
+
+    def __call__(self, provider, url, token, body=None, method=None):
+        if provider == "vercel":
+            return VERCEL_PROJECT
+        path = url.split("/repos/Example-Org/Widget", 1)[1]
+        if path == "":
+            return {"private": True}
+        if path.startswith("/commits?sha="):
+            ref = path.split("sha=")[1].split("&")[0]
+            return [{"sha": BASE if ref == "main" else ref}]
+        if path.startswith(f"/compare/{BASE}...{SHA}"):
+            if self.compare:
+                raise self.compare
+            return {"status": "diverged", "merge_base_commit": {"sha": self.merge_base}}
+        name, ref = path.removeprefix("/contents/").split("?ref=")
+        files = self.commits[ref]
+        self.read.append((name, ref))
+        if name == ".github/workflows":
+            return [{"type": "file", "path": p} for p in files if p.startswith(name)]
+        if name in files:
+            return content(files[name])
+        raise providers.ProviderError(provider, "UNAVAILABLE", "HTTP 404")
+
+
+def merge_evidence(repo, connected=None, trigger="merge"):
+    with creds():
+        fresh()
+        policy = {"repository": POLICY["repository"],
+                  "metered": {"production_branches": ["main"], "providers": connected or {}}}
+        return providers.build_evidence("production_merge", policy, CLAIM,
+                                        {"trigger": trigger, "ref": "refs/heads/main", "new_sha": SHA}, token_for, NOW,
+                                        repo)
+
+
+def test_a_stale_branch_is_checked_with_the_limits_main_already_has():
+    seen = merge_evidence(Repo(base={CI: CI_BOUNDED}, head={CI: CI_UNBOUNDED}, fork={CI: CI_UNBOUNDED}))
+    [ci] = seen["workflows"]
+    assert ci["has_concurrency"] and not ci["jobs_without_timeout"] and ci["merged_from"] == "base", ci
+    assert seen["merge"] == {"base": BASE, "head": SHA, "merge_base": FORK}, seen
+
+
+def test_a_merge_that_leaves_an_unbounded_workflow_is_still_seen():
+    loosened = merge_evidence(Repo(base={CI: CI_BOUNDED}, head={CI: CI_UNBOUNDED}, fork={CI: CI_BOUNDED}))
+    assert loosened["workflows"][0]["jobs_without_timeout"] == ["test"], "the branch removed the limits"
+    assert loosened["workflows"][0]["merged_from"] == "head"
+    new = ".github/workflows/new.yml"
+    added = merge_evidence(Repo(base={CI: CI_BOUNDED, new: CI_UNBOUNDED}, head={CI: CI_BOUNDED}, fork={CI: CI_BOUNDED}))
+    assert [(w["path"], w["merged_from"]) for w in added["workflows"]] == [(CI, "head"), (new, "base")], added
+    both = merge_evidence(Repo(base={CI: CI_BOUNDED}, head={CI: CI_UNBOUNDED}, fork={CI: PR_ONLY}))
+    assert both["workflows"][0]["jobs_without_timeout"] == ["test"] and both["workflows"][0]["merged_from"] == "both"
+
+
+def test_a_workflow_one_side_deleted_does_not_land():
+    for base, head in (({}, {CI: CI_UNBOUNDED}), ({CI: CI_UNBOUNDED}, {})):
+        assert merge_evidence(Repo(base, head, fork={CI: CI_UNBOUNDED}))["workflows"] == []
+
+
+def test_the_head_is_checked_when_there_is_no_separate_result():
+    stale = {"base": {CI: CI_BOUNDED}, "head": {CI: CI_UNBOUNDED}, "fork": {CI: CI_UNBOUNDED}}
+    missing = providers.ProviderError("github_actions", "UNAVAILABLE", "HTTP 404")
+    for repo, trigger in ((Repo(**stale, merge_base=BASE), "merge"), (Repo(**stale, merge_base=SHA), "merge"),
+                          (Repo(**stale, compare=missing), "merge"), (Repo(**stale), "promote")):
+        seen = merge_evidence(repo, trigger=trigger)
+        assert "merge" not in seen and seen["workflows"][0]["jobs_without_timeout"] == ["test"], seen
+        assert {ref for _, ref in repo.read} == {SHA}, "nothing else is read"
+
+
+def test_an_unreadable_comparison_is_unavailable_never_a_guess():
+    files = {CI: CI_BOUNDED}
+    down = Repo(files, files, files, compare=providers.ProviderError("github_actions", "UNAVAILABLE", "HTTP 503"))
+    assert merge_evidence(down)["kind"] == "UNAVAILABLE"
+    assert merge_evidence(Repo(files, files, files, merge_base="main"))["kind"] == "DIVERGED"
+
+
+def test_vercel_json_is_read_from_the_side_that_changed_it():
+    off, on = json.dumps({"git": {"deploymentEnabled": False}}), json.dumps({"git": {"deploymentEnabled": True}})
+
+    def builds(base, head, fork):
+        repo = Repo({"vercel.json": base}, {"vercel.json": head}, {"vercel.json": fork})
+        seen = merge_evidence(repo, connected={"vercel": {"project_ids": ["prj_widget"]}})
+        return seen["builds"][0]["would_build"]
+    assert builds(base=off, head=on, fork=on) is False, "main turned Git builds off after the branch started"
+    assert builds(base=off, head=on, fork=off) is True, "the branch turns them on"
+
+
 if __name__ == "__main__":
     fns = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in fns:

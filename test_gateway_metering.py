@@ -840,6 +840,27 @@ def test_unbounded_workflow_is_refused_with_the_exact_change():
         assert "timeout-minutes: 15" in result["remedy"] and "concurrency" in result["remedy"]
 
 
+def test_an_unbounded_workflow_from_the_base_says_to_rebase_first():
+    ci = ".github/workflows/ci.yml"
+    sides = {"base": "b" * 40, "head": SHA, "merge_base": "f" * 40}
+
+    def provide(side):
+        def seen(*args):
+            return {**evidence(
+                builds=[{"provider": "github_actions", "project": ci, "would_build": True, "why": "runs on pushes"}],
+                workflows=[{"path": ci, "would_run": True, "jobs_without_timeout": ["test"], "has_concurrency": True,
+                            "merged_from": side}])(*args), "merge": sides}
+        return seen
+    with env():
+        fresh()
+        for side, rebase in (("base", True), ("both", True), ("head", False)):
+            out = decide(request("production_merge", ref="refs/heads/main"), metering.MemoryLedger(),
+                         caller=COORDINATOR, provide=provide(side))
+            assert out["reason"] == "WORKFLOW_UNBOUNDED" and out["merge"] == sides, out
+            assert ("rebase onto main first" in out["remedy"]) is rebase, out["remedy"]
+            assert out["workflows"][0]["merged_from"] == side and "timeout-minutes: 15" in out["remedy"], out
+
+
 def test_missing_provider_evidence_refuses_the_paid_build():
     with env():
         fresh()
